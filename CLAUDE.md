@@ -938,8 +938,10 @@ Things to keep true about the stack:
   own, logs in to every `*-vault` connection, asking only about the
   destinations.
 - `stack/e2e/e2e_integration_test.go` (`TestEndToEnd`) is siphon as a
-  person uses it: users of the test's own (`t_e2e_siphon`, on `maria-dst`
-  with ed25519) with a password made up for the run, kept with `secret set
+  person uses it: users of the test's own (`t_e2e_siphon`; on `maria-dst`
+  with ed25519, on `pg-src` a member of `pg_read_all_data`, so nothing is
+  granted inside `shop`, whose dumps other tests compare) with a password
+  made up for the run, kept with `secret set
   --for` through `cli.Run` and a terminal of the test's own, `agent run`
   with an approver written in the test, then for MariaDB and PostgreSQL
   conn test, inspect, sql, a transfer, a backup, verify and a restore, all

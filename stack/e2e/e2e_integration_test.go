@@ -156,32 +156,22 @@ func pgExec(t *testing.T, conn *pgx.Conn, statements ...string) {
 	}
 }
 
-// dropPgRole removes the user from a server: what it was granted in shop
-// (on the source), and then the role.
-func dropPgRole(t *testing.T, host string, shop bool) {
-	ctx := context.Background()
-	admin := pgAdmin(t, host, "postgres")
-	var exists bool
-	require.NoError(t, admin.QueryRow(ctx, "SELECT EXISTS (SELECT FROM pg_roles WHERE rolname = $1)", user).Scan(&exists))
-	if !exists {
-		return
-	}
-	if shop {
-		_, _ = pgAdmin(t, host, "shop").Exec(ctx, "DROP OWNED BY "+user)
-	}
-	_, _ = admin.Exec(ctx, "DROP ROLE IF EXISTS "+user)
+// dropPgRole removes the user from a server.
+func dropPgRole(t *testing.T, host string) {
+	_, _ = pgAdmin(t, host, "postgres").Exec(context.Background(), "DROP ROLE IF EXISTS "+user)
 }
 
-// preparePostgres makes the user on pg-src, allowed to read shop, and on
-// pg-dst, allowed to make databases (SCRAM on both).
+// preparePostgres makes the user on pg-src, allowed to read every table
+// as a member of pg_read_all_data (so nothing is granted in shop itself,
+// whose dumps other tests compare), and on pg-dst, allowed to make
+// databases. Both log in with SCRAM.
 func preparePostgres(t *testing.T, password string, databases []string) {
-	dropPgRole(t, "pg-src", true)
-	pgExec(t, pgAdmin(t, "pg-src", "postgres"), "CREATE ROLE "+user+" LOGIN PASSWORD '"+password+"'")
-	pgExec(t, pgAdmin(t, "pg-src", "shop"),
-		"GRANT SELECT ON ALL TABLES IN SCHEMA public TO "+user,
-		"GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO "+user,
+	dropPgRole(t, "pg-src")
+	pgExec(t, pgAdmin(t, "pg-src", "postgres"),
+		"CREATE ROLE "+user+" LOGIN PASSWORD '"+password+"'",
+		"GRANT pg_read_all_data TO "+user,
 	)
-	t.Cleanup(func() { dropPgRole(t, "pg-src", true) })
+	t.Cleanup(func() { dropPgRole(t, "pg-src") })
 
 	admin := pgAdmin(t, "pg-dst", "postgres")
 	drop := func() {
@@ -190,11 +180,11 @@ func preparePostgres(t *testing.T, password string, databases []string) {
 		}
 	}
 	drop()
-	dropPgRole(t, "pg-dst", false)
+	dropPgRole(t, "pg-dst")
 	pgExec(t, admin, "CREATE ROLE "+user+" LOGIN CREATEDB PASSWORD '"+password+"'")
 	t.Cleanup(func() {
 		drop()
-		dropPgRole(t, "pg-dst", false)
+		dropPgRole(t, "pg-dst")
 	})
 }
 
