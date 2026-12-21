@@ -97,6 +97,7 @@ func openProgram(ctx context.Context, rt *toolkit.Runtime, opts Options, program
 	cmd.Stdout = nil
 	stderr := newWatchedBuffer()
 	cmd.Stderr = stderr
+	cmd.SysProcAttr = masterProcAttr(opts.Interactive)
 	// Ask ssh to exit instead of killing it outright, so it can take its
 	// control socket and any proxy command with it; it is killed if it
 	// does not.
@@ -129,6 +130,21 @@ func openProgram(ctx context.Context, rt *toolkit.Runtime, opts Options, program
 		return nil, err
 	}
 	return h, nil
+}
+
+// masterProcAttr puts the master in a process group of its own when nobody
+// is at the terminal. A Ctrl-C (or Ctrl-Z, Ctrl-\) reaches every process
+// in the terminal's foreground group, and ssh -N quits on it: the hop would
+// be gone before siphon's own handling of the interrupt could use it, to
+// cancel what runs and clean up behind it. In its own group only Close ends
+// it, as with siphon's own client. With a person at the terminal it stays
+// in siphon's group, where it may read the terminal to prompt: a process in
+// a background group that reads the terminal is stopped.
+func masterProcAttr(interactive bool) *syscall.SysProcAttr {
+	if interactive {
+		return nil
+	}
+	return &syscall.SysProcAttr{Setpgid: true}
 }
 
 // masterArgs is the master's command line. The host always comes after

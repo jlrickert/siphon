@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -186,6 +187,24 @@ func TestProgram_HalfClose(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = tool.Close() }()
 	requireHalfClose(t, tool)
+}
+
+// An interrupt at the terminal goes to its foreground process group; the
+// master is in a group of its own when nobody is at the terminal, so only
+// Close ends it.
+func TestProgram_MasterHasItsOwnProcessGroup(t *testing.T) {
+	t.Parallel()
+	f := newSSHFixture(t)
+	hop := f.openProgramHop(t, f.far)
+
+	pid := hop.cmd.Process.Pid
+	group, err := syscall.Getpgid(pid)
+	require.NoError(t, err)
+	require.Equal(t, pid, group)
+	require.NotEqual(t, syscall.Getpgrp(), group)
+
+	// With a person there it stays in siphon's group, to prompt.
+	require.Nil(t, masterProcAttr(true))
 }
 
 func TestProgram_RefusedThroughTheToolSocketIsExplained(t *testing.T) {

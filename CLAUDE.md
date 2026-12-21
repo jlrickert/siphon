@@ -213,6 +213,10 @@ port as an SSH host sees it. Things to keep true:
   set them, and with a pipe for each direction `CloseWrite` passes the end
   on and still reads the answer, as the program carrier's socket does.
   Nothing that cannot half-close is closed whole by `CloseWrite`.
+- Unless `Options.Interactive`, the master runs in a process group of its
+  own, so an interrupt at the terminal does not end it before siphon has
+  cancelled and cleaned up through the hop; only `Close` ends it. When
+  interactive it stays in siphon's group, where it can prompt.
 - Socket directories are made with the `os` package and the SSH host is
   dialed with `net`: the sanctioned exception to the runtime rule, since ssh
   and client tools need real, short host paths. Keys, `known_hosts` and ssh
