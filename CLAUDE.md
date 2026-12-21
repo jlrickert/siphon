@@ -6,14 +6,15 @@ Guidance for working in this repository.
 
 siphon moves databases around: transfer between databases, and backup and
 restore, for MariaDB, PostgreSQL and SQLite. It is being rebuilt on the
-`next` branch. So far there is the binary with `version`, the development
-stack, the checks, the contracts in `engine/`, reading the configuration
-(`config/`), SSH hops (`transport/`), the vault, the login proxy and
-the password agent (`secret/`, `login/`, `agent/`), which no command uses
-yet, the library's core (ping, inspect, query, transfer, backup and
-restore), proven on a fake engine and run by the SQLite engine
-(`engine/sqlite/`), the MariaDB engine (`engine/mariadb/`) and the PostgreSQL
-engine (`engine/postgres/`); **no command for them is written yet**. This file describes
+`next` branch. So far there is the development stack, the checks, the
+contracts in `engine/`, reading the configuration (`config/`), SSH hops
+(`transport/`), the vault, the login proxy and the password agent
+(`secret/`, `login/`, `agent/`), the library's core (ping, inspect, query,
+transfer, backup and restore), proven on a fake engine and run by the
+SQLite engine (`engine/sqlite/`), the MariaDB engine (`engine/mariadb/`)
+and the PostgreSQL engine (`engine/postgres/`), the operations over all of
+it (`ops/`), and the command line, every command of it (`cli/`); **no MCP
+server is written yet**. This file describes
 only what exists in the tree. Update it when code lands, never ahead of it.
 
 ## Branches
@@ -73,7 +74,7 @@ and a password agent for all three engines. It is there to read.
 | Path | Holds |
 | --- | --- |
 | `cmd/siphon/` | Binary entrypoint: builds the runtime and calls `cli.Run` with the version and the license text. |
-| `cli/` | Cobra commands. `App` is what every command shares, made once per run. Currently `version` only. |
+| `cli/` | Cobra commands over `ops`: `App` (made once per run, `Option`s for tests), `Console` (streams, whether a person is there, a secret read without echo), `bindRequest` (a command's flags from its ops request), `finish` (text, or the envelope with `--json`), `view` (the live line: steps, and waits for the agent), completions, and `agent start`'s detaching. |
 | `engine/` | The contracts the rest is built against, and no behaviour: `Kind` and `Caps`; `Target` (what config resolves, plain data); `Link`, `Login`, `ToolAccess` and `Connector`; `Hopper` and `Hop` (an SSH hop); `Engine`, `Session`, `Planner`; the move model (`Spec`, `DumpPlan`, `Step`, `Coverage`, `Loader`, `Notice`) and `Event`. |
 | `config/` | The configuration file (`Config`, `ConnectionConfig`, `SSHConfig`, `TableGroup`, `Profile`), strict parsing (`ParseConfig`, `DecodeStrict`, `retiredKeys`), merging (`MergeConfig`), validation (`Validate`, problems as `*Error`), `Service` (tiers, `ProjectRoot`, `EditTier`, the backup directory and backup references), `UpdateConfig` (keeps comments), and `Resolver`, which turns a reference into an `engine.Target`. |
 | `transport/` | SSH hops: `New(rt, Options)` is the `engine.Hopper`. The ssh program's carrier (`program_unix.go`, and `mux_unix.go`, the client side of OpenSSH's multiplexing protocol), siphon's own client (`builtin.go`, its connections in `channelconn.go`), what it reads from ssh configuration (`ResolveSSH`, `sshconfig.go`), tool sockets (`relay.go`), and socket directories (`sockdir.go`). |
@@ -94,6 +95,9 @@ and a password agent for all three engines. It is there to read.
 | `internal/pool/`, `internal/topo/`, `internal/sqlclass/`, `internal/format/` | A bounded worker pool; a deterministic topological sort; whether SQL plainly writes; query results as a table, CSV or JSON (`columns` and `rows`). |
 | `internal/fakeengine/` | A complete engine for unit tests, server (`StartServer`) and file (`Options{Files: true}`) kinds, whose dump and load tools are real processes: the test binary run again (`RunToolIfAsked`, `LookPath`). `Shop()` is the stack's dataset. |
 | `internal/conformance/` | The cases every engine must pass (`Run(t, Harness)`), run on the fake engine as unit tests. |
+| `ops/` | One request and result type per operation (`PingRequest`, `TransferRequest`, `SecretSetRequest`, ...), each run by a method of `Ops` with an `Invocation` (the caller's command line, whether it may write, who can be asked, what is shown while it runs). Resolving references, default ports, default names, the recovery backup, the write policy, profiles (`Overlay`), the connector per target (direct, or the agent's sessions), typed errors with a `Code`, and the versioned JSON `Envelope`. |
+| `internal/configschema/` | Makes `schemas/siphon-config.json` from config's types and `ops.TransferRequest` (`go generate ./internal/configschema`). A development tool. |
+| `schemas/` | The configuration file's JSON schema, generated. |
 | `internal/outdated/` | The program behind `mise run outdated`. A development tool, no part of siphon. |
 | `stack/` | Development stack: compose file, forwarding-only sshd image, the `tools` image (Go and every engine's client tools), scripts. |
 | `engine/mariadb/` | The MariaDB engine: `New()` (`Caps`, `ToolAliases`, `ToolWarnings`), the session over a link (`session.go`), `Facts` (`facts.go`), the pure `Planner` (`plan.go`) and `StripDefiner` (`definer.go`). |
@@ -468,6 +472,9 @@ true about `config/`:
 - `UpdateConfig` and `EditTier` keep comments, key order and the style of
   values that did not change (`syncNode`). A new file is written 0600, an
   existing one keeps its mode.
+- Every field of the file has a `jsonschema` tag, its description in
+  `schemas/siphon-config.json`. A change to the file's types is followed by
+  `go generate ./internal/configschema`; a test fails until it is.
 
 ## SSH hops
 
@@ -609,6 +616,66 @@ has logged in to the database itself. Things to keep true:
 - The agent does not call `broker.Harden`; the process that runs it does,
   before it is unlocked.
 
+## Operations
+
+`ops` is what the command line and the MCP server call; neither decides
+anything an operation decides. Things to keep true:
+
+- A request type is the one definition of what an operation takes. Its
+  `json` key names it everywhere: the flag (`_` as `-`, unless a `flag`
+  tag names another; `flag:"-"` is an argument; `flag:",array"` does not
+  split on commas), the MCP tool's input, and, for a transfer, the profile
+  key (`yaml`, `-` when a profile may not set it). The `jsonschema` tag is
+  its one description: flag help, tool schema, config schema. The zero
+  value of every field is the default.
+- A transfer profile is decoded into a `TransferRequest` and overlays only
+  what the caller did not give (`Given`, the keys the caller set, or else
+  the fields that are not zero).
+- Each call reads the configuration again (under `Ops.mu`) and makes its
+  own client and connectors, so a `password_command` runs once per call.
+  A target's port is filled from the engine's `Caps.DefaultPort` right
+  after it is resolved.
+- The write policy is the invocation's: without `AllowWrites` a query is
+  read-only and a transfer or restore must be a dry run
+  (`ErrWritesNotAllowed`). A backup only makes a new directory and is
+  always allowed. The command line allows writes.
+- A transfer into a database backs up first what it would lose, into
+  `recovery-<backup name>` in the backup directory, unless `no_backup`,
+  rows are only appended, or the destination is a file. Backups are named
+  `<connection>-<database>-<date>-<time>` unless `backup_name_format` says
+  otherwise, by the runtime's clock; a name taken gets `-2`, `-3`.
+- A target whose password is a vault `secret` is reached through the
+  agent: `agentConnector` asks for a session (`Sessions`), dials its
+  socket, and logs in as nobody (`Preauthenticated`). The password never
+  passes through ops. Every other target goes through `connect.Direct`.
+  The purpose the agent shows is the invocation's command line and `Via`.
+- Passphrases and passwords are read only through `Invocation.AskSecret`;
+  without one the call is refused (`ErrNoTerminal`). The vault is
+  `SIPHON_VAULT` or `vault` in the data directory, the agent's socket
+  `SIPHON_AGENT_SOCK` or `agent/agent.sock` in the state directory.
+- Every error a call returns is an `*ops.Error` with a stable `Code`
+  (`CodeOf`); agent errors are `agent-<code>`. `NewEnvelope` is the JSON
+  of a result: `{"siphon": 1, "op", "ok", "result", "error"}`.
+- `ops.Engines()` is mariadb and sqlite; an engine is added there when it
+  is merged.
+
+## The command line
+
+Things to keep true about `cli/`:
+
+- It imports `ops`, and below it only `engine`'s types where a result
+  carries them. A command binds its flags with `bindRequest`, calls one
+  method of `Ops` with `App.invocation`, and renders with `finish`.
+- Results go to standard output; progress, waits, notices and errors to
+  standard error. `--json` prints the envelope, the error included, and
+  shows no step lines.
+- A secret is read only from a terminal (`Console.AskSecret`, both ends a
+  terminal, without echo), never from arguments, the environment or a
+  pipe. Tests give `WithSecretReader`.
+- `agent run` hardens the process (`broker.Harden`) before it serves, and
+  asks a dialog and, when it has one, its terminal. `agent start` runs
+  `agent run --log` detached and waits for its socket.
+
 ## Commands
 
 ```sh
@@ -619,6 +686,9 @@ mise run test              # unit tests, with the race detector
 go test ./internal/conformance/ -run TestConformance_FakeServer -v  # shared cases, fake engine
 go test ./ -run 'TestBackup|TestRestore' -v  # backups on the fake engine
 go test ./cli/ -run TestRun_Version -v   # one test
+go test ./ops/ ./cli/ -race      # operations and commands, on the fake engine
+go generate ./internal/configschema  # write schemas/siphon-config.json again
+stack/stack.sh run go test -race -tags integration -count=1 ./ops/... ./cli/...  # both on the stack
 stack/stack.sh run go test -race -tags integration -count=1 ./engine/mariadb/...  # MariaDB on the stack
 mise run stack             # build and start the development stack
 mise run doctor            # the container engine, and the tools in the image
@@ -745,3 +815,15 @@ Things to keep true about the stack:
   `login.Serve`.
 - Tests that pipe programs use `/bin/sh` and are built only off windows
   (`//go:build !windows`).
+- `ops` is tested on the fake engine, which passes for MariaDB and SQLite
+  (`as` in `ops/harness_test.go`: config reads only the engines siphon
+  has), through a configuration written in the sandbox. Waits and sessions
+  are tested with a `Sessions` of the test's own that passes connections
+  on to a fake server that asks for no password; a real agent runs on a
+  socket under `/tmp` with an approver written in the test. Its stack
+  tests (`ops_integration_test.go`) read `shop` on maria-src through a
+  readonly connection and write only databases of their own on maria-dst.
+- `cli` is tested through `cli.Run` with `fakeOps` (`cli/harness_test.go`),
+  secrets from `WithSecretReader`, editors from `WithEditor`, approvals
+  from `WithApprover`. `agent run` runs in a sandbox of its own and is
+  worked from another. A test approves only for the agent it started.
