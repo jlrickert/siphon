@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha1" //nolint:gosec // mysql_native_password is defined with SHA-1
 	"crypto/sha512"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -32,7 +33,8 @@ const (
 
 // What the proxy takes away from a server's offer before a client sees it:
 // the bytes that follow the login are copied, not understood, so nothing may
-// change their framing.
+// change their framing. TLS to the server is the proxy's own, under the
+// copied bytes.
 const capNotOffered = capSSL | capCompress | capZstdCompression
 
 const (
@@ -58,23 +60,28 @@ const (
 // The greeting offers no TLS and no compression, so the bytes after the
 // login keep the framing the proxy copies: MariaDB's tools must be given
 // --skip-ssl, or they refuse a server that does not offer TLS.
+//
+// To the server the proxy speaks TLS whenever its greeting offers it, before
+// anything of the login is sent; the server's certificate is not verified
+// ([serverTLS]). A server that offers none is spoken to in the clear.
 func MariaDB(ctx context.Context, client net.Conn, s Server) (net.Conn, error) {
-	server, err := s.Dial(ctx)
+	raw, err := s.Dial(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if deadline, ok := ctx.Deadline(); ok {
-		_ = server.SetDeadline(deadline)
+		_ = raw.SetDeadline(deadline)
 	}
 	// A server that says nothing holds the login only until ctx ends.
-	stopWatching := context.AfterFunc(ctx, func() { _ = server.Close() })
+	stopWatching := context.AfterFunc(ctx, func() { _ = raw.Close() })
 	defer stopWatching()
 	ok := false
 	defer func() {
 		if !ok {
-			_ = server.Close()
+			_ = raw.Close()
 		}
 	}()
+	server := raw
 
 	payload, _, err := readPacket(server)
 	if err != nil {
@@ -123,11 +130,26 @@ func MariaDB(ctx context.Context, client net.Conn, s Server) (net.Conn, error) {
 	if err != nil {
 		return nil, refuse(client, err)
 	}
-	if err := writePacket(server, 1, answer.forServer(s.User, greeting.plugin, proof)); err != nil {
+	seq = 1
+	if greeting.caps&capSSL != 0 {
+		// SSLRequest: the answer's first 32 bytes, saying TLS follows.
+		answer.caps |= capSSL
+		binary.LittleEndian.PutUint32(answer.fixed, answer.caps)
+		if err := writePacket(server, seq, answer.fixed); err != nil {
+			return nil, err
+		}
+		secured := tls.Client(raw, serverTLS())
+		if err := secured.HandshakeContext(ctx); err != nil {
+			return nil, refuse(client, fmt.Errorf("mariadb: TLS to the server: %w", err))
+		}
+		server = secured
+		seq++
+	}
+	if err := writePacket(server, seq, answer.forServer(s.User, greeting.plugin, proof)); err != nil {
 		return nil, err
 	}
 
-	next := byte(3)
+	next := seq + 2
 	for {
 		payload, _, err := readPacket(server)
 		if err != nil {

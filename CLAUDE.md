@@ -283,8 +283,17 @@ has logged in to the database itself. Things to keep true:
   database, and a later `USE` is the server's grants' business. Cancel
   requests are passed on.
 - A session's socket offers no TLS: MariaDB's tools need `--skip-ssl`, the
-  drivers no TLS, any user and no password. The proxy connects to the
-  server without TLS.
+  drivers no TLS, any user and no password. To the server the proxy speaks
+  TLS whenever it offers it, unverified (`serverTLS`), and in the clear
+  when it does not: PostgreSQL asks first and dials again on a no, as
+  libpq's `sslmode=prefer`; MariaDB sends its SSLRequest when the greeting
+  offers TLS, so its login goes one sequence number on.
+- The PostgreSQL login takes nothing from the agent's environment or the
+  user's files: `pgConnString` names every key a `PG*` variable could set,
+  and `pgServerConfig` sets every field again. A `PGSERVICE` that names no
+  service is the one thing that still fails it.
+- `secret.Entry` leaves its password out of JSON; only the vault's own
+  stored form writes it.
 - Session sockets are in a new 0700 directory under `/tmp`, made with the
   `os` package, and the server is dialed with `net`; `PeerCaller` reads
   `/proc` directly on Linux. These are exceptions to the runtime rule, like

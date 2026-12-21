@@ -8,6 +8,9 @@
 // The client is never sent the password, nor anything made from it it could
 // replay: the challenge it answers is the proxy's own.
 //
+// Nothing of the proxy's own environment or files changes how it logs in:
+// not PostgreSQL's PG* variables nor ~/.pgpass (see [Postgres]).
+//
 // Only login methods that prove the password without sending it are
 // spoken: PostgreSQL's SCRAM, MariaDB's mysql_native_password and ed25519.
 // A server that asks for the password in the clear is refused, and the
@@ -18,7 +21,9 @@
 //   - Any user name will do and no password is asked for; one that is sent
 //     is ignored.
 //   - The socket offers no TLS: it is local, and what runs between the
-//     proxy and the server is the proxy's business. MariaDB's clients
+//     proxy and the server is the proxy's business. The proxy speaks TLS
+//     to a server that offers it, unverified, and in the clear to one that
+//     does not. MariaDB's clients
 //     insist on TLS unless told otherwise, so the tools get --skip-ssl
 //     (and the Go driver tls=false, its default); PostgreSQL's ask, are
 //     told no, and go on, or are given sslmode=disable.
@@ -28,6 +33,7 @@ package login
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -66,6 +72,17 @@ func For(kind engine.Kind) (Handshake, error) {
 		return Postgres, nil
 	}
 	return nil, fmt.Errorf("siphon cannot log in for a client of %s", kind)
+}
+
+// serverTLS is the TLS the proxy speaks to a server that offers it. The
+// certificate is not verified: a binding names no certificate authority,
+// and most servers have certificates of their own making. What TLS gives is
+// that nobody listening on the way reads the session or the login.
+func serverTLS() *tls.Config {
+	return &tls.Config{
+		InsecureSkipVerify: true, //nolint:gosec // unverified on purpose: see the comment above
+		MinVersion:         tls.VersionTLS12,
+	}
 }
 
 // handshakeTime is how long a client has to finish logging in. A client

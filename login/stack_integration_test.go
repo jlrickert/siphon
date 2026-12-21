@@ -152,6 +152,23 @@ func TestMariaDB_ClientsLogInWithoutAPassword(t *testing.T) {
 	}
 }
 
+// The stack's MariaDB servers offer TLS, so the proxy logs in over it, and
+// the server says its side of the session is encrypted. The client's socket
+// is not.
+func TestMariaDB_TheServerIsSpokenToOverTLS(t *testing.T) {
+	for _, server := range mariaServers {
+		t.Run(server.name, func(t *testing.T) {
+			socket, failures := serve(t, MariaDB, server.name+":3306", "mysql.sock", stackUser, stackPassword, "shop")
+			out, err := tool(t, nil, "mariadb", mariadb(socket, "-N", "-e", "SHOW SESSION STATUS LIKE 'Ssl_cipher'", "shop")...)
+			require.NoError(t, err)
+			name, cipher, _ := strings.Cut(strings.TrimSpace(out), "\t")
+			require.Equal(t, "Ssl_cipher", name)
+			require.NotEmpty(t, cipher, "the server's side of the session is TLS")
+			require.Empty(t, failures())
+		})
+	}
+}
+
 // A session for the server names no database.
 func TestMariaDB_ServerSession(t *testing.T) {
 	for _, server := range mariaServers {
@@ -242,6 +259,22 @@ func TestMariaDB_AWrongPasswordIsTheServersRefusal(t *testing.T) {
 
 func pgTarget(socket, database string) string {
 	return "host=" + filepath.Dir(socket) + " port=5432 user=whoever dbname=" + database
+}
+
+// The proxy speaks TLS to a PostgreSQL server exactly when the server has
+// it, and the client's socket has none either way.
+func TestPostgres_TLSWhenTheServerHasIt(t *testing.T) {
+	for _, server := range pgServers {
+		t.Run(server.name, func(t *testing.T) {
+			socket, failures := serve(t, Postgres, server.name+":5432", ".s.PGSQL.5432", stackUser, stackPassword, "shop")
+			out, err := tool(t, nil, "psql", "-X", "-At", "-c",
+				"SELECT current_setting('ssl') = 'on', ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()", pgTarget(socket, "shop"))
+			require.NoError(t, err)
+			has, used, _ := strings.Cut(strings.TrimSpace(out), "|")
+			require.Equal(t, has, used, "the server has TLS (%s) and the proxy used it (%s)", has, used)
+			require.Empty(t, failures())
+		})
+	}
 }
 
 func TestPostgres_ClientsLogInWithoutAPassword(t *testing.T) {

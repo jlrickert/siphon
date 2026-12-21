@@ -34,30 +34,30 @@ func (r recorded) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// fakeServer gives a Dialer whose server is play. sent waits for that server
-// to finish and returns everything it was sent. dialed counts the dials.
+// fakeServer gives a Dialer whose server is play, once for each dial. sent
+// waits for every dial's server to finish and returns everything they were
+// sent. dialed counts the dials.
 func fakeServer(t *testing.T, play func(server net.Conn)) (dial Dialer, sent func() string, dialed func() int) {
 	t.Helper()
 	var (
-		mu       sync.Mutex
-		got      = &bytes.Buffer{}
-		count    int
-		finished = make(chan struct{})
+		mu      sync.Mutex
+		got     = &bytes.Buffer{}
+		count   int
+		playing sync.WaitGroup
 	)
 	dial = func(context.Context) (net.Conn, error) {
 		mu.Lock()
 		count++
 		mu.Unlock()
 		near, far := net.Pipe()
-		go func() {
-			defer close(finished)
+		playing.Go(func() {
 			defer func() { _ = far.Close() }()
 			play(recorded{Conn: far, mu: &mu, got: got})
-		}()
+		})
 		return near, nil
 	}
 	return dial, func() string {
-			<-finished
+			playing.Wait()
 			mu.Lock()
 			defer mu.Unlock()
 			return got.String()
@@ -66,6 +66,31 @@ func fakeServer(t *testing.T, play func(server net.Conn)) (dial Dialer, sent fun
 			defer mu.Unlock()
 			return count
 		}
+}
+
+// pgServerStartup reads a PostgreSQL client's first message as a server
+// without TLS does. It returns the startup message, or nil when the client
+// asked for TLS and was told no: pgconn then dials again.
+func pgServerStartup(t *testing.T, server net.Conn) *pgproto3.StartupMessage {
+	t.Helper()
+	var size [4]byte
+	if _, err := io.ReadFull(server, size[:]); err != nil {
+		return nil
+	}
+	body := make([]byte, binary.BigEndian.Uint32(size[:])-4)
+	if _, err := io.ReadFull(server, body); err != nil {
+		return nil
+	}
+	if binary.BigEndian.Uint32(body) == pgSSLRequest {
+		_, _ = server.Write([]byte{'N'})
+		return nil
+	}
+	var startup pgproto3.StartupMessage
+	if err := startup.Decode(body); err != nil {
+		t.Errorf("startup message: %v", err)
+		return nil
+	}
+	return &startup
 }
 
 func server(dial Dialer, database string) Server {
@@ -102,11 +127,7 @@ func pgStartupMessage(t *testing.T, params map[string]string) []byte {
 func TestPostgres_RefusesACleartextPassword(t *testing.T) {
 	t.Parallel()
 	dial, sent, _ := fakeServer(t, func(server net.Conn) {
-		var size [4]byte
-		if _, err := io.ReadFull(server, size[:]); err != nil {
-			return
-		}
-		if _, err := io.CopyN(io.Discard, server, int64(binary.BigEndian.Uint32(size[:])-4)); err != nil {
+		if pgServerStartup(t, server) == nil {
 			return
 		}
 		// AuthenticationCleartextPassword.

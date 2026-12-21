@@ -34,6 +34,9 @@ const pgServerDatabase = "postgres"
 // another is refused before the server is dialed; one that names none gets
 // the session's. A session for the server works in its postgres database.
 // Replication connections are not passed on.
+//
+// The server is asked for TLS first, unverified, and spoken to in the clear
+// when it has none, as libpq's sslmode=prefer does; see [pgServerConfig].
 func Postgres(ctx context.Context, client net.Conn, s Server) (net.Conn, error) {
 	startup, err := pgStartup(ctx, client, s.Dial)
 	if err != nil {
@@ -50,31 +53,11 @@ func Postgres(ctx context.Context, client net.Conn, s Server) (net.Conn, error) 
 		return nil, fmt.Errorf("postgres: %w", err)
 	}
 
-	// Built from a connection string so nothing comes from the proxy's own
-	// environment or its user's files.
-	config, err := pgconn.ParseConfig("host=database port=5432 sslmode=disable")
-	if err != nil {
-		return nil, err
-	}
-	config.User, config.Password, config.Database = s.User, string(s.Password), database
-	config.Fallbacks = nil
-	config.DialFunc = func(ctx context.Context, _, _ string) (net.Conn, error) { return s.Dial(ctx) }
-	config.LookupFunc = func(_ context.Context, host string) ([]string, error) { return []string{host}, nil }
-	// The password is only ever proven, never sent: a server that asks for it
-	// in the clear, or by md5, is refused. One that trusts the connection
-	// and asks for nothing is taken as it is: nothing is sent to it either.
-	config.RequireAuth = "scram-sha-256,none"
-	config.RuntimeParams = map[string]string{}
-	for name, value := range startup.Parameters {
-		switch name {
-		case "user", "database", "replication":
-		default:
-			config.RuntimeParams[name] = value
-		}
-	}
 	wantsNewer := startup.ProtocolVersion > pgproto3.ProtocolVersion30
-	if wantsNewer {
-		config.MaxProtocolVersion = "3.2"
+	config, err := pgServerConfig(s, database, startup.Parameters, wantsNewer)
+	if err != nil {
+		pgRefuse(client, err)
+		return nil, err
 	}
 
 	conn, err := pgconn.ConnectConfig(ctx, config)
@@ -111,6 +94,73 @@ func Postgres(ctx context.Context, client net.Conn, s Server) (net.Conn, error) 
 		return nil, err
 	}
 	return server.Conn, nil
+}
+
+// pgConnString is what [pgServerConfig] parses. pgconn merges the PG*
+// environment and the user's ~/.pgpass and service file into whatever it
+// parses, and a key named here is not taken from them. Every key the
+// environment can set is named, so a bad value there fails nothing, and
+// sslmode=disable and sslcertmode=disable keep pgconn from reading
+// certificate files. Each field is set again after parsing all the same.
+//
+// PGSERVICE is the one thing this cannot hold off: pgconn reads the service
+// it names whatever the string says, so one that names no service fails
+// every PostgreSQL login with "failed to read service". What the service
+// sets is overridden like the rest.
+const pgConnString = "host=database port=5432 user=siphon dbname=postgres password='' passfile='' " +
+	"sslmode=disable sslcertmode=disable sslkey='' sslcert='' sslrootcert='' sslpassword='' sslsni=0 " +
+	"sslnegotiation=postgres connect_timeout=0 target_session_attrs=any channel_binding=prefer " +
+	"min_protocol_version=3.0 max_protocol_version=3.0 require_auth=scram-sha-256,none " +
+	"application_name='' options='' krbsrvname='' krbspn=''"
+
+// pgServerConfig is how the proxy logs in to s's server: as s's user, with
+// its password, to database, with the client's run-time parameters (params,
+// less those that say who and where), and in protocol 3.2 when the client
+// asked for something newer than 3.0.
+//
+// Nothing in it comes from the proxy's own environment or its user's files
+// (see [pgConnString]): every field pgconn would fill from them is set here.
+//
+// TLS is tried first and not verified, as libpq's sslmode=prefer: the
+// server's certificate is taken as it is, and a server that has no TLS is
+// spoken to in the clear on a second connection. With TLS, SCRAM binds the
+// login to the channel when the server offers SCRAM-SHA-256-PLUS, which a
+// man in the middle cannot pass on.
+func pgServerConfig(s Server, database string, params map[string]string, wantsNewer bool) (*pgconn.Config, error) {
+	config, err := pgconn.ParseConfig(pgConnString)
+	if err != nil {
+		return nil, fmt.Errorf("postgres: the server's settings: %w", err)
+	}
+	config.Host, config.Port = "database", 5432
+	config.User, config.Password, config.Database = s.User, string(s.Password), database
+	config.DialFunc = func(ctx context.Context, _, _ string) (net.Conn, error) { return s.Dial(ctx) }
+	config.LookupFunc = func(_ context.Context, host string) ([]string, error) { return []string{host}, nil }
+	config.TLSConfig = serverTLS()
+	config.Fallbacks = []*pgconn.FallbackConfig{{Host: config.Host, Port: config.Port}}
+	config.SSLNegotiation = "postgres"
+	config.SSLCertMode = "disable"
+	config.ChannelBinding = "prefer"
+	config.ConnectTimeout = 0
+	config.ValidateConnect, config.AfterConnect, config.AfterNetConnect = nil, nil, nil
+	config.KerberosSrvName, config.KerberosSpn = "", ""
+	config.OAuthTokenProvider = nil
+	config.MinProtocolVersion, config.MaxProtocolVersion = "3.0", "3.0"
+	if wantsNewer {
+		config.MaxProtocolVersion = "3.2"
+	}
+	// The password is only ever proven, never sent: a server that asks for it
+	// in the clear, or by md5, is refused. One that trusts the connection
+	// and asks for nothing is taken as it is: nothing is sent to it either.
+	config.RequireAuth = "scram-sha-256,none"
+	config.RuntimeParams = map[string]string{}
+	for name, value := range params {
+		switch name {
+		case "user", "database", "replication":
+		default:
+			config.RuntimeParams[name] = value
+		}
+	}
+	return config, nil
 }
 
 // pgStartup reads what a client sends first, exactly and no further, until
