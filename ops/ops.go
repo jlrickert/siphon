@@ -39,6 +39,7 @@ import (
 	"github.com/jlrickert/siphon/connect"
 	"github.com/jlrickert/siphon/engine"
 	"github.com/jlrickert/siphon/engine/mariadb"
+	"github.com/jlrickert/siphon/engine/postgres"
 	"github.com/jlrickert/siphon/engine/sqlite"
 	"github.com/jlrickert/siphon/secret"
 	"github.com/jlrickert/siphon/transport"
@@ -61,7 +62,7 @@ const DefaultChunkRows = 100_000
 
 // Engines returns every engine siphon has, for Options.Engines.
 func Engines() []engine.Engine {
-	return []engine.Engine{mariadb.New(), sqlite.New()}
+	return []engine.Engine{mariadb.New(), postgres.New(), sqlite.New()}
 }
 
 // Options configure Ops.

@@ -656,8 +656,8 @@ anything an operation decides. Things to keep true:
 - Every error a call returns is an `*ops.Error` with a stable `Code`
   (`CodeOf`); agent errors are `agent-<code>`. `NewEnvelope` is the JSON
   of a result: `{"siphon": 1, "op", "ok", "result", "error"}`.
-- `ops.Engines()` is mariadb and sqlite; an engine is added there when it
-  is merged.
+- `ops.Engines()` is mariadb, postgres and sqlite; an engine is added
+  there when it is merged.
 
 ## The command line
 
@@ -821,8 +821,9 @@ Things to keep true about the stack:
   are tested with a `Sessions` of the test's own that passes connections
   on to a fake server that asks for no password; a real agent runs on a
   socket under `/tmp` with an approver written in the test. Its stack
-  tests (`ops_integration_test.go`) read `shop` on maria-src through a
-  readonly connection and write only databases of their own on maria-dst.
+  tests (`ops_integration_test.go`) read `shop` on maria-src and pg-src
+  through readonly connections and write only databases of their own on
+  maria-dst and pg-dst.
 - `cli` is tested through `cli.Run` with `fakeOps` (`cli/harness_test.go`),
   secrets from `WithSecretReader`, editors from `WithEditor`, approvals
   from `WithApprover`. `agent run` runs in a sandbox of its own and is

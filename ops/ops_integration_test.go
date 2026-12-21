@@ -15,17 +15,19 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5"
 	"github.com/jlrickert/cli-toolkit/broker"
 	"github.com/jlrickert/cli-toolkit/toolkit"
+	"github.com/jlrickert/siphon/engine"
 	"github.com/jlrickert/siphon/internal/conformance"
 	"github.com/jlrickert/siphon/ops"
 	"github.com/stretchr/testify/require"
 )
 
 // These tests run ops with the real engines in the stack's tools
-// container. They read the seeded shop on maria-src through a readonly
-// connection, and write only into databases of their own on maria-dst,
-// named after the test, made and dropped as root.
+// container. They read the seeded shop on maria-src and pg-src through
+// readonly connections, and write only into databases of their own on
+// maria-dst and pg-dst, named after the test and dropped when it ends.
 const (
 	stackUser     = "siphon"
 	stackPassword = "siphonpass"
@@ -60,6 +62,28 @@ func stackDatabase(t *testing.T, suffix string) string {
 	return name
 }
 
+// pgDatabase names a database of t's own on pg-dst, with suffix, that does
+// not exist yet; it is dropped when t ends. The stack's user owns pg-dst,
+// so the transfer itself creates it.
+func pgDatabase(t *testing.T, suffix string) string {
+	t.Helper()
+	name := conformance.Name(t, suffix)
+	drop := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		cfg, err := pgx.ParseConfig("host=pg-dst port=5432 user=" + stackUser + " password=" + stackPassword + " dbname=postgres sslmode=disable")
+		require.NoError(t, err)
+		conn, err := pgx.ConnectConfig(ctx, cfg)
+		require.NoError(t, err)
+		defer func() { _ = conn.Close(ctx) }()
+		_, err = conn.Exec(ctx, "DROP DATABASE IF EXISTS "+pgx.Identifier{name}.Sanitize()+" WITH (FORCE)")
+		require.NoError(t, err)
+	}
+	drop()
+	t.Cleanup(drop)
+	return name
+}
+
 // stackOps is ops with the real engines, on a runtime of the machine's
 // files with a home of its own, reading only the configuration written
 // here.
@@ -87,6 +111,17 @@ func stackOps(t *testing.T) (*ops.Ops, *toolkit.Runtime) {
     host: maria-dst
     user: siphon
     secret: stack
+  pgsrc:
+    engine: postgresql
+    host: pg-src
+    user: siphon
+    password_env: STACK_PASSWORD
+    readonly: true
+  pgdst:
+    engine: postgresql
+    host: pg-dst
+    user: siphon
+    password_env: STACK_PASSWORD
   file:
     engine: sqlite
     path: ` + filepath.Join(home, "app.db") + `
@@ -190,6 +225,41 @@ func TestStack_TransferBackupRestore(t *testing.T) {
 
 	_, err = o.Restore(ctx(t), writes, ops.RestoreRequest{From: "copy", To: "dst:" + restored})
 	requireCode(t, err, ops.CodeNotEmpty)
+}
+
+// TestStack_Postgres pings, inspects and copies shop from pg-src into a
+// database of the test's own on pg-dst, through the PostgreSQL engine
+// ops.Engines() gives.
+func TestStack_Postgres(t *testing.T) {
+	t.Parallel()
+	o, _ := stackOps(t)
+	name := pgDatabase(t, "copy")
+
+	r, err := o.Ping(ctx(t), reads, ops.PingRequest{Targets: []string{"pgsrc:shop", "pgdst"}})
+	require.NoError(t, err)
+	for _, c := range r.Connections {
+		require.True(t, c.OK, "%s: %+v", c.Ref, c.Error)
+		require.Equal(t, engine.PostgreSQL, c.Engine)
+		require.NotEmpty(t, c.Version)
+	}
+
+	in, err := o.Inspect(ctx(t), reads, ops.InspectRequest{Target: "pgsrc:shop"})
+	require.NoError(t, err)
+	require.NotEmpty(t, in.Inventory.Tables)
+
+	_, err = o.Query(ctx(t), writes, ops.QueryRequest{Target: "pgsrc:shop", SQL: "DELETE FROM customers"})
+	requireCode(t, err, ops.CodeReadOnly)
+
+	tr, err := o.Transfer(ctx(t), writes, ops.TransferRequest{From: "pgsrc:shop", To: "pgdst:" + name, CreateDatabase: true})
+	require.NoError(t, err)
+	require.Empty(t, tr.Failed())
+
+	count := func(target string) string {
+		q, err := o.Query(ctx(t), reads, ops.QueryRequest{Target: target, SQL: "SELECT COUNT(*) FROM orders"})
+		require.NoError(t, err)
+		return q.Rows[0][0]
+	}
+	require.Equal(t, count("pgsrc:shop"), count("pgdst:"+name))
 }
 
 // yes is the test's approver: it says yes, and keeps what it was shown.
