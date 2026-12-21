@@ -10,11 +10,11 @@ restore, for MariaDB, PostgreSQL and SQLite. It is being rebuilt on the
 stack, the checks, the contracts in `engine/`, reading the configuration
 (`config/`), SSH hops (`transport/`), the vault, the login proxy and
 the password agent (`secret/`, `login/`, `agent/`), which no command uses
-yet, and the library's core (ping, inspect, query and transfer), proven
-on a fake engine and run by the SQLite engine (`engine/sqlite/`); **no
-other real engine and no command for them is written yet**. This file
-describes only what exists in the tree. Update it when code lands, never
-ahead of it.
+yet, the library's core (ping, inspect, query and transfer), proven
+on a fake engine and run by the SQLite engine (`engine/sqlite/`), and the
+MariaDB engine (`engine/mariadb/`); **no other real engine and no command
+for them is written yet**. This file describes only what exists in the
+tree. Update it when code lands, never ahead of it.
 
 ## Branches
 
@@ -93,7 +93,8 @@ and a password agent for all three engines. It is there to read.
 | `internal/conformance/` | The cases every engine must pass (`Run(t, Harness)`), run on the fake engine as unit tests. |
 | `internal/outdated/` | The program behind `mise run outdated`. A development tool, no part of siphon. |
 | `stack/` | Development stack: compose file, forwarding-only sshd image, the `tools` image (Go and every engine's client tools), scripts. |
-| `fixtures/<engine>/` | Seed SQL for the stack. Dates in it are fixed, never relative to now. |
+| `engine/mariadb/` | The MariaDB engine: `New()` (`Caps`, `ToolAliases`), the session over a link (`session.go`), `Facts` (`facts.go`), the pure `Planner` (`plan.go`) and `StripDefiner` (`definer.go`). |
+| `fixtures/<engine>/` | Seed SQL for the stack, and the fixtures tests load into databases of their own (`fixtures/mariadb/`: `objects`, `app`, `edge`, `large`). Dates in it are fixed, never relative to now. |
 
 ## The contracts
 
@@ -199,6 +200,65 @@ load tool. Things to keep true about `engine/sqlite/`:
   tables or the tables they keep their content in are selected.
 - Known losses, both the shell's: text is cut at a NUL character, and a
   definition loses its carriage returns (the shell would print them as `^M`).
+
+## MariaDB
+
+`engine/mariadb` runs `mariadb-dump` into `mariadb` (once `mysqldump` and
+`mysql`, its `ToolAliases`). Things to keep true:
+
+- The Go driver dials every connection through the link, with no TLS.
+  Over an agent session (`Login.Preauthenticated`) it sends the link's user
+  and no password.
+- A tool that logs in itself reads one option file, a plan file given with
+  `--defaults-file` first on its command line, and none of the user's. The
+  password goes there, never into `MYSQL_PWD` (given only that, clients
+  take the login for one without a password and stop verifying TLS). The
+  file also has `loose-ssl-verify-server-cert=OFF`: TLS is used when the
+  server offers it, unverified. A tool on an agent session's socket gets
+  `--no-defaults --skip-ssl` and no file at all.
+- Every dump starts from `--skip-opt` and names each behaviour it wants.
+  Some defaults are outside that group and on: every step names
+  `--triggers` or `--skip-triggers`, and every step with rows
+  `--no-autocommit` or `--skip-no-autocommit`.
+- Phases: `clear` (rows replaced: `TRUNCATE`), `schema`, `data`,
+  `triggers`, `routines`, `events`, `views`, or one `snapshot`. Triggers
+  follow the rows so they do not fire while rows load; views are last
+  because they may call routines. Only data steps are `Parallel`.
+- Routines and events are dumped all together, and their `DROP`
+  statements are written only with `--add-drop-table`. A snapshot of
+  routines or events alone names no table and so has `--no-create-info
+  --no-data`, or it would dump every table.
+- One step holds every view, and the dump first creates a stand-in for
+  each, so views that use each other load in any order. Its `Cleanup`
+  (`dropStandIns`) drops the views still a stand-in after a load that
+  stopped part way.
+- The planner is pure; what it knows beyond the inventory comes from
+  `Facts`: the key range of each table it splits (a key beyond a signed
+  64-bit integer is `Unsplit`, and the table moves whole with a
+  `not-chunked` notice), the functions called by views that move without
+  routines (`functions-missing`), and, for rows only, the tables that have
+  triggers, which fire at the destination (`triggers-fire`).
+- A table with more estimated rows than `ChunkRows` and a single integer
+  primary key is split into key ranges, the first and last open-ended.
+  Chunks run with `--skip-no-autocommit`; a table in one piece with
+  `--no-autocommit`. The first chunk of a split table loads alone, before
+  the other data steps: a server that finds a table empty (the dump turns
+  unique and foreign key checks off) loads it in bulk under a table lock,
+  and chunks that all find it empty deadlock.
+- The load client gets `--comments`, or it drops the comments in routine
+  and trigger bodies before the server sees them.
+- `StripDefiner` (the `strip-definer` rewrite, unless `KeepDefiner`)
+  rewrites only lines that start with `CREATE` or `/*!`: the word also
+  occurs in data and in routine bodies.
+- `ReduceError` keeps the client's `ERROR` lines and drops the statement
+  it quotes, rows included.
+- Read-only queries run in a READ ONLY transaction on a session set READ
+  ONLY, and the connection is set back (or dropped) before it is pooled.
+- `CreateDatabase` asks for the source's character set and collation and,
+  when the server has not got them, asks again without and says so in a
+  notice (`charset-not-kept`, `collation-not-kept`). It does not look the
+  names up first: 11.x lists `utf8mb4_uca1400_ai_ci` in no `COLLATIONS`
+  row.
 
 ## Configuration
 
@@ -410,6 +470,7 @@ mise run outdated          # what has a newer release
 mise run test              # unit tests, with the race detector
 go test ./internal/conformance/ -run TestConformance_FakeServer -v  # shared cases, fake engine
 go test ./cli/ -run TestRun_Version -v   # one test
+stack/stack.sh run go test -race -tags integration -count=1 ./engine/mariadb/...  # MariaDB on the stack
 mise run stack             # build and start the development stack
 mise run doctor            # the container engine, and the tools in the image
 mise run seed              # load the base dataset into the sources
@@ -496,5 +557,19 @@ Things to keep true about the stack:
 - A behaviour every engine shares is a case in `internal/conformance/`, not
   a test of one engine. `Run` takes a `Harness` (a client, the engine, and
   targets that are seeded, empty and missing), so it is tied to no engine.
+- `engine/mariadb`'s planner is tested on the commands it produces, with
+  `Facts` given directly (`plan_test.go`). Its integration tests make
+  databases of their own on `maria-src` and `maria-dst`, named after the
+  test (`conformance.Name`), as root, grant them to `siphon`, who moves
+  them, and drop them and the grant at the end (`server.database`,
+  `server.grant` in `harness_integration_test.go`). Fixtures go in through
+  the `mariadb` client, then `ANALYZE TABLE`, so row estimates decide
+  chunking as they would. The shared cases get the shop alone; the objects
+  fixture's trigger would fire in their rows-only cases. Beside them:
+  objects, awkward data and a split table in parallel, a snapshot, a file
+  in load order, views apart from routines, rows only, `KeepDefiner` (as
+  root), facts, read-only queries, created databases, the `app` fixture's
+  definitions compared, both SSH carriers through `remote`, and sessions
+  served by `login` as the agent serves them.
 - Tests that pipe programs use `/bin/sh` and are built only off windows
   (`//go:build !windows`).
