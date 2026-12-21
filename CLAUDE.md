@@ -369,7 +369,10 @@ filters when it is partial. Things to keep true:
   (`Facts.Excluded`); without, a `--table` per table and view, and the
   types, functions and tables they need are not taken: such a move goes
   into a database that has them (`Harness.TablesAlone`). Triggers go with
-  their tables, so triggers alone are refused.
+  their tables, so triggers alone are refused. `only routines` is the
+  database less every table and view, and drops what it replaces like any
+  move: it fails where a trigger or view of a table left out uses one of
+  the functions.
 - pg_dump cannot filter rows. A filtered or chunked table is read by
   `psql`: a `COPY … FROM stdin` line, the rows of
   `COPY (SELECT … FROM ONLY …) TO STDOUT` without generated columns, the
