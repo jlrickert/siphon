@@ -27,19 +27,19 @@ const (
 // value stay apart when tiers are merged.
 type Config struct {
 	// DefaultConnection is the connection a reference that names none means.
-	DefaultConnection *string                      `yaml:"default_connection,omitempty" json:"default_connection,omitempty"`
-	Connections       map[string]*ConnectionConfig `yaml:"connections,omitempty" json:"connections,omitempty"`
+	DefaultConnection *string                      `yaml:"default_connection,omitempty" json:"default_connection,omitempty" jsonschema:"the connection a reference that names none means"`
+	Connections       map[string]*ConnectionConfig `yaml:"connections,omitempty" json:"connections,omitempty" jsonschema:"connections by name"`
 	// BackupDir is where backups are written and looked up by name: relative
 	// to the project root, and by default backups under siphon's data
 	// directory (Service.BackupRoot).
-	BackupDir *string `yaml:"backup_dir,omitempty" json:"backup_dir,omitempty"`
+	BackupDir *string `yaml:"backup_dir,omitempty" json:"backup_dir,omitempty" jsonschema:"where backups are written and looked up by name: relative to the project root, ~ for the home directory; by default backups in siphon's data directory"`
 	// BackupNameFormat is how a new backup's directory is named. Naming is
 	// not config's: it is passed on as written.
-	BackupNameFormat *string                `yaml:"backup_name_format,omitempty" json:"backup_name_format,omitempty"`
-	TableGroups      map[string]*TableGroup `yaml:"table_groups,omitempty" json:"table_groups,omitempty"`
+	BackupNameFormat *string                `yaml:"backup_name_format,omitempty" json:"backup_name_format,omitempty" jsonschema:"a Go template for a new backup's name, of .Connection, .Database, .Engine, .Date and .Time; by default {{.Connection}}-{{.Database}}-{{.Date}}-{{.Time}}"`
+	TableGroups      map[string]*TableGroup `yaml:"table_groups,omitempty" json:"table_groups,omitempty" jsonschema:"named sets of tables, which a transfer or a backup takes by name"`
 	// Transfers are transfer profiles by name, kept as written: the transfer
 	// request they decode into is not config's (Profile.Decode).
-	Transfers map[string]*Profile `yaml:"transfers,omitempty" json:"transfers,omitempty"`
+	Transfers map[string]*Profile `yaml:"transfers,omitempty" json:"transfers,omitempty" jsonschema:"transfer profiles by name: the settings of a transfer, which the command line overrides"`
 }
 
 // ConnectionConfig is one named connection.
@@ -53,63 +53,63 @@ type Config struct {
 type ConnectionConfig struct {
 	// URL gives engine, host, port, user and database in one value
 	// (mariadb://app@db:3306/shop). It never holds a password.
-	URL *string `yaml:"url,omitempty" json:"url,omitempty"`
+	URL *string `yaml:"url,omitempty" json:"url,omitempty" jsonschema:"engine, host, port, user and database in one value (mariadb://app@db:3306/shop, sqlite:///data/app.db), never with a password; not given with those fields"`
 
-	Engine *engine.Kind `yaml:"engine,omitempty" json:"engine,omitempty"`
+	Engine *engine.Kind `yaml:"engine,omitempty" json:"engine,omitempty" jsonschema:"the database engine"`
 	// Host and Port are a server on the network; behind ssh, the server as
 	// the SSH host sees it. Port is left to the engine when absent.
-	Host *string `yaml:"host,omitempty" json:"host,omitempty"`
-	Port *int    `yaml:"port,omitempty" json:"port,omitempty"`
+	Host *string `yaml:"host,omitempty" json:"host,omitempty" jsonschema:"the server's host; with ssh, as the SSH host sees it"`
+	Port *int    `yaml:"port,omitempty" json:"port,omitempty" jsonschema:"the server's port; the engine's when not given"`
 	// Socket is a unix socket on this machine.
-	Socket *string `yaml:"socket,omitempty" json:"socket,omitempty"`
+	Socket *string `yaml:"socket,omitempty" json:"socket,omitempty" jsonschema:"a unix socket on this machine, instead of host and port"`
 	// Path is the database file of a SQLite connection.
-	Path *string `yaml:"path,omitempty" json:"path,omitempty"`
-	User *string `yaml:"user,omitempty" json:"user,omitempty"`
+	Path *string `yaml:"path,omitempty" json:"path,omitempty" jsonschema:"the database file of a sqlite connection"`
+	User *string `yaml:"user,omitempty" json:"user,omitempty" jsonschema:"the user who logs in"`
 	// Database makes the connection that one database. Without it the
 	// connection is a server, and a reference names the database (dev:shop).
-	Database *string `yaml:"database,omitempty" json:"database,omitempty"`
+	Database *string `yaml:"database,omitempty" json:"database,omitempty" jsonschema:"the one database of the connection; without it the connection is a server, and a reference names the database (NAME:DATABASE)"`
 
-	Password *string `yaml:"password,omitempty" json:"password,omitempty"`
+	Password *string `yaml:"password,omitempty" json:"password,omitempty" jsonschema:"the password, written here; password_env, password_command or secret keep it out of the file"`
 	// PasswordEnv names the environment variable that holds the password.
-	PasswordEnv *string `yaml:"password_env,omitempty" json:"password_env,omitempty"`
+	PasswordEnv *string `yaml:"password_env,omitempty" json:"password_env,omitempty" jsonschema:"the environment variable that holds the password"`
 	// PasswordCommand is a program and its arguments, run without a shell
 	// when the connection is used, whose first line of output is the
 	// password.
-	PasswordCommand []string `yaml:"password_command,omitempty" json:"password_command,omitempty"`
+	PasswordCommand []string `yaml:"password_command,omitempty" json:"password_command,omitempty" jsonschema:"a program and its arguments, run without a shell, whose first line of output is the password"`
 	// Secret names the vault entry the agent logs in with. Whether a person
 	// is asked first is the entry's to say, not the configuration's.
-	Secret *string `yaml:"secret,omitempty" json:"secret,omitempty"`
+	Secret *string `yaml:"secret,omitempty" json:"secret,omitempty" jsonschema:"the vault entry the agent logs in with (siphon secret set NAME --for CONNECTION)"`
 
 	// Databases, when set, are the only databases a reference may name:
 	// names and globs (app_*).
-	Databases []string `yaml:"databases,omitempty" json:"databases,omitempty"`
+	Databases []string `yaml:"databases,omitempty" json:"databases,omitempty" jsonschema:"the only databases a reference may name: names and globs (app_*)"`
 	// ReadOnly: nothing is written through this connection.
-	ReadOnly *bool `yaml:"readonly,omitempty" json:"readonly,omitempty"`
+	ReadOnly *bool `yaml:"readonly,omitempty" json:"readonly,omitempty" jsonschema:"refuse every write through this connection"`
 	// SSH is the host the database is reached through.
-	SSH *SSHConfig `yaml:"ssh,omitempty" json:"ssh,omitempty"`
+	SSH *SSHConfig `yaml:"ssh,omitempty" json:"ssh,omitempty" jsonschema:"the SSH host the database is reached through"`
 	// Tools overrides where a client program is found, by its canonical
 	// name.
-	Tools map[string]string `yaml:"tools,omitempty" json:"tools,omitempty"`
+	Tools map[string]string `yaml:"tools,omitempty" json:"tools,omitempty" jsonschema:"where a client program is found, by its name (mariadb-dump: /opt/bin/mariadb-dump)"`
 }
 
 // SSHConfig is the SSH host a connection is reached through. The
 // connection's host and port are then the database as that host sees it.
 type SSHConfig struct {
-	Host         *string `yaml:"host,omitempty" json:"host,omitempty"`
-	Port         *int    `yaml:"port,omitempty" json:"port,omitempty"`
-	User         *string `yaml:"user,omitempty" json:"user,omitempty"`
-	IdentityFile *string `yaml:"identity_file,omitempty" json:"identity_file,omitempty"`
-	ConfigFile   *string `yaml:"config_file,omitempty" json:"config_file,omitempty"`
+	Host         *string `yaml:"host,omitempty" json:"host,omitempty" jsonschema:"the SSH host, or a Host of the ssh configuration"`
+	Port         *int    `yaml:"port,omitempty" json:"port,omitempty" jsonschema:"the SSH host's port"`
+	User         *string `yaml:"user,omitempty" json:"user,omitempty" jsonschema:"the user on the SSH host"`
+	IdentityFile *string `yaml:"identity_file,omitempty" json:"identity_file,omitempty" jsonschema:"the private key to log in with"`
+	ConfigFile   *string `yaml:"config_file,omitempty" json:"config_file,omitempty" jsonschema:"the ssh configuration file to read instead of ~/.ssh/config"`
 	// Client is auto, ssh or builtin (engine.SSHClient).
-	Client *string `yaml:"client,omitempty" json:"client,omitempty"`
+	Client *string `yaml:"client,omitempty" json:"client,omitempty" jsonschema:"what carries the connection: auto (the ssh program when there is one, the default), ssh or builtin"`
 }
 
 // TableGroup is a named set of tables: a list of names, a regular
 // expression (Match), or both, less Exclude.
 type TableGroup struct {
-	Tables  []string `yaml:"tables,omitempty" json:"tables,omitempty"`
-	Match   *string  `yaml:"match,omitempty" json:"match,omitempty"`
-	Exclude []string `yaml:"exclude,omitempty" json:"exclude,omitempty"`
+	Tables  []string `yaml:"tables,omitempty" json:"tables,omitempty" jsonschema:"table names and globs"`
+	Match   *string  `yaml:"match,omitempty" json:"match,omitempty" jsonschema:"a regular expression that table names match"`
+	Exclude []string `yaml:"exclude,omitempty" json:"exclude,omitempty" jsonschema:"tables to leave out: names and globs"`
 }
 
 // addressFields lists the address fields the connection sets, by key.

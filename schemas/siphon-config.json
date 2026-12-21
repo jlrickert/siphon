@@ -1,0 +1,331 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/jlrickert/siphon/schemas/siphon-config.json",
+  "title": "siphon configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "default_connection": {
+      "type": "string",
+      "description": "the connection a reference that names none means"
+    },
+    "connections": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/ConnectionConfig"
+      },
+      "description": "connections by name"
+    },
+    "backup_dir": {
+      "type": "string",
+      "description": "where backups are written and looked up by name: relative to the project root, ~ for the home directory; by default backups in siphon's data directory"
+    },
+    "backup_name_format": {
+      "type": "string",
+      "description": "a Go template for a new backup's name, of .Connection, .Database, .Engine, .Date and .Time; by default {{.Connection}}-{{.Database}}-{{.Date}}-{{.Time}}"
+    },
+    "table_groups": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/TableGroup"
+      },
+      "description": "named sets of tables, which a transfer or a backup takes by name"
+    },
+    "transfers": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/TransferProfile"
+      },
+      "description": "transfer profiles by name: the settings of a transfer, which the command line overrides"
+    }
+  },
+  "$defs": {
+    "SSHConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "type": "string",
+          "description": "the SSH host, or a Host of the ssh configuration"
+        },
+        "port": {
+          "type": "integer",
+          "description": "the SSH host's port"
+        },
+        "user": {
+          "type": "string",
+          "description": "the user on the SSH host"
+        },
+        "identity_file": {
+          "type": "string",
+          "description": "the private key to log in with"
+        },
+        "config_file": {
+          "type": "string",
+          "description": "the ssh configuration file to read instead of ~/.ssh/config"
+        },
+        "client": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "ssh",
+            "builtin"
+          ],
+          "description": "what carries the connection: auto (the ssh program when there is one, the default), ssh or builtin"
+        }
+      }
+    },
+    "ConnectionConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "url": {
+          "type": "string",
+          "description": "engine, host, port, user and database in one value (mariadb://app@db:3306/shop, sqlite:///data/app.db), never with a password; not given with those fields"
+        },
+        "engine": {
+          "type": "string",
+          "enum": [
+            "mariadb",
+            "postgresql",
+            "sqlite"
+          ],
+          "description": "the database engine"
+        },
+        "host": {
+          "type": "string",
+          "description": "the server's host; with ssh, as the SSH host sees it"
+        },
+        "port": {
+          "type": "integer",
+          "description": "the server's port; the engine's when not given"
+        },
+        "socket": {
+          "type": "string",
+          "description": "a unix socket on this machine, instead of host and port"
+        },
+        "path": {
+          "type": "string",
+          "description": "the database file of a sqlite connection"
+        },
+        "user": {
+          "type": "string",
+          "description": "the user who logs in"
+        },
+        "database": {
+          "type": "string",
+          "description": "the one database of the connection; without it the connection is a server, and a reference names the database (NAME:DATABASE)"
+        },
+        "password": {
+          "type": "string",
+          "description": "the password, written here; password_env, password_command or secret keep it out of the file"
+        },
+        "password_env": {
+          "type": "string",
+          "description": "the environment variable that holds the password"
+        },
+        "password_command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "a program and its arguments, run without a shell, whose first line of output is the password"
+        },
+        "secret": {
+          "type": "string",
+          "description": "the vault entry the agent logs in with (siphon secret set NAME --for CONNECTION)"
+        },
+        "databases": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "the only databases a reference may name: names and globs (app_*)"
+        },
+        "readonly": {
+          "type": "boolean",
+          "description": "refuse every write through this connection"
+        },
+        "ssh": {
+          "$ref": "#/$defs/SSHConfig",
+          "description": "the SSH host the database is reached through"
+        },
+        "tools": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "where a client program is found, by its name (mariadb-dump: /opt/bin/mariadb-dump)"
+        }
+      }
+    },
+    "TableGroup": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tables": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "table names and globs"
+        },
+        "match": {
+          "type": "string",
+          "description": "a regular expression that table names match"
+        },
+        "exclude": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "tables to leave out: names and globs"
+        }
+      }
+    },
+    "TransferProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "from": {
+          "type": "string",
+          "description": "the source: NAME, NAME:DATABASE or a URL"
+        },
+        "to": {
+          "type": "string",
+          "description": "the destination: NAME, NAME:DATABASE or a URL, or a file ending in .sql, .sql.gz or .sql.zst to write"
+        },
+        "tables": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "tables to take: names, globs (log_*) or /regular expressions/"
+        },
+        "exclude": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "tables to leave out, in the same forms"
+        },
+        "groups": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "table groups of the configuration to take"
+        },
+        "include": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "views",
+              "routines",
+              "events",
+              "triggers"
+            ]
+          },
+          "description": "also take these when tables are named: views, routines, events, triggers"
+        },
+        "skip": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "views",
+              "routines",
+              "events",
+              "triggers"
+            ]
+          },
+          "description": "leave these out: views, routines, events, triggers"
+        },
+        "only": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "views",
+              "routines",
+              "events",
+              "triggers"
+            ]
+          },
+          "description": "take just these and no tables: views, routines, events, triggers"
+        },
+        "limit": {
+          "type": "integer",
+          "description": "take at most this many rows of each table, the newest"
+        },
+        "since": {
+          "type": "string",
+          "description": "take rows at or after this time: a date (2026-12-01), a timestamp, or an age (7d, 36h)"
+        },
+        "until": {
+          "type": "string",
+          "description": "take rows before this time, in the same forms"
+        },
+        "time_column": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "the time column of since, until and limit: COLUMN for every table that has it, or TABLE=COLUMN"
+        },
+        "where": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "a condition on one table's rows, as TABLE=SQL; the SQL is used as written"
+        },
+        "structure_only": {
+          "type": "boolean",
+          "description": "create the objects without their rows"
+        },
+        "data_only": {
+          "type": "boolean",
+          "description": "replace the rows of tables that exist, and nothing else"
+        },
+        "append": {
+          "type": "boolean",
+          "description": "add the rows to those the tables hold, and nothing else"
+        },
+        "keep_definer": {
+          "type": "boolean",
+          "description": "keep each object's definer instead of creating it as the user who loads it"
+        },
+        "snapshot": {
+          "type": "boolean",
+          "description": "read the source in one transaction: no row filters, one step"
+        },
+        "lock": {
+          "type": "boolean",
+          "description": "lock each table while it is read"
+        },
+        "create_database": {
+          "type": "boolean",
+          "description": "create the destination database when its server does not have it"
+        },
+        "jobs": {
+          "type": "integer",
+          "description": "steps to run at once; 0 chooses"
+        },
+        "chunk_rows": {
+          "type": "integer",
+          "description": "split tables larger than this many rows; 0 is 100000, -1 never"
+        },
+        "on_error": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "description": "after a step fails: stop (the default) or continue with the steps that can still succeed"
+        }
+      }
+    }
+  }
+}
