@@ -81,7 +81,7 @@ and a password agent for all three engines. It is there to read.
 | `secret/` | The vault, format 2: entries (`Entry`: a password, the `Binding` it may be used for, and a `Policy`) under one passphrase, as bytes in and out (argon2id, XChaCha20-Poly1305). No file I/O. |
 | `login/` | Logs in to a server for a client that holds no password: the PostgreSQL and MariaDB handshakes, and `Serve`, which serves them on a listener. |
 | `agent/` | The password agent: `Keyring` (the unlocked vault), `Decide` (the policy), a queue of requests waiting, sessions served with `login`, the audit log, and the HTTP protocol on its socket. `Client` is the other side. `DefaultApprover` asks with a dialog on a Mac and at the agent's terminal. |
-| `siphon.go`, `inspect.go`, `query.go`, `transfer.go`, `selection.go`, `database.go`, `errors.go` | The library (package `siphon`): `New(Options)` gives a `Client` with `Ping`, `Inspect`, `Query` and `PrepareTransfer`, which returns a `*Job` (`Steps`, `Notices`, `Pending`, `Recovery`) to `Run` once and `Close`. Requests are sum types (`Destination` is `ToDatabase` or `ToFile`; `Selection` is `Objects` or `Only`); `Rows` filters rows. Errors are `*OpError` around sentinels (`ErrNoSuchDatabase`, `ErrReadOnly`, `ErrSameDatabase`, ...); a run that fails wraps `ErrTransferFailed` and a `*Failure`. |
+| `siphon.go`, `inspect.go`, `query.go`, `transfer.go`, `selection.go`, `database.go`, `errors.go` | The library (package `siphon`): `New(Options)` gives a `Client` with `Ping`, `Inspect`, `Query` and `PrepareTransfer`, which returns a `*Job` (`Steps`, `Notices`, `Pending`, `Recovery`, a `RecoveryPlan`) to `Run` once and `Close`. Requests are sum types (`Destination` is `ToDatabase` or `ToFile`; `Selection` is `Objects` or `Only`); `Rows` filters rows. Errors are `*OpError` around sentinels (`ErrNoSuchDatabase`, `ErrReadOnly`, `ErrSameDatabase`, ...); a run that fails wraps `ErrTransferFailed` and a `*Failure`. |
 | `backup.go`, `restore.go`, `units.go`, `plan.go` | Backups in the library: `PrepareBackup` (a `*BackupJob`), `PrepareRestore` (a `*RestoreJob`), `VerifyBackup`, `ListBackups`, `ExtractBackup`, and a transfer's recovery backup (`prepareRecovery`, over the destination's own link). `unitSink` and `unitSource` are the `job.Sink` and `job.Source` of a backup's files; `restoreUnits` is what a restore's `Selection` keeps. `plan.go` reads a source for a transfer and a backup alike (`openSource`, `planSource`). |
 | `archive/` | The backup format: `Manifest` (format 2) and its `Unit`s with their `engine.Coverage`, `Create`, `CreateUnit`, `WriteManifest`, `ReadManifest`, `OpenUnit`, `Verify`, `List`, `Extract`, and `Compression`, the one place siphon compresses (a dump into a `.gz` or `.zst` file too). |
 | `engine/sqlite/` | The SQLite engine (`New()`): a session on the file through `modernc.org/sqlite` (`sqlite.go`), one statement at a time by SQLite's own rule (`countStatements`, `query.go`), and the pure planner over the `sqlite3` shell (`planner.go`), with `Facts` gathered first. |
@@ -322,7 +322,9 @@ filters when it is partial. Things to keep true:
   directory not looked at, when there is nothing to lose (`recovers`, and
   `Job.Recovery` nil): the destination holds none of them or is missing,
   is a file, or rows are only appended. A recovery backup that fails stops
-  the transfer before anything is written.
+  the transfer before anything is written. `Job.Recovery` is a
+  `RecoveryPlan`, a description for a dry run; the `BackupJob` behind it
+  is in an unexported field, run only by the transfer, on its connections.
 - Backups are not named here: the caller gives the directory.
 
 ## Configuration

@@ -565,6 +565,8 @@ func TestTransfer_RecoveryBackup(t *testing.T) {
 		"the recovery backup reads over the destination's link")
 	require.NotNil(t, job.Recovery)
 	require.Equal(t, "/backups/recovery", job.Recovery.Dir)
+	require.NotEmpty(t, job.Recovery.Steps, "a dry run shows what the recovery backup reads")
+	require.Positive(t, job.Recovery.Jobs)
 	require.Equal(t, []siphon.Action{{
 		Kind: siphon.ActionRecoveryBackup, Subject: "/backups/recovery",
 		Text: "what dst holds that the transfer replaces will be backed up into /backups/recovery first",

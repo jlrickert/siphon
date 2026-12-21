@@ -109,11 +109,13 @@ type Job struct {
 	Pending []Action `json:"pending,omitempty"`
 	// Jobs is how many steps will run at once.
 	Jobs int `json:"jobs"`
-	// Recovery is the backup Run takes first of what the destination would
-	// lose (TransferRequest.RecoveryDir); nil when none is taken.
-	Recovery *BackupJob `json:"recovery,omitempty"`
+	// Recovery describes the backup Run takes first of what the destination
+	// would lose (TransferRequest.RecoveryDir); nil when none is taken. It is
+	// only a description: the backup is the transfer's to run.
+	Recovery *RecoveryPlan `json:"recovery,omitempty"`
 
-	c       *Client
+	recovery *BackupJob
+	c        *Client
 	engine  engine.Engine
 	sc      *scope.Scope
 	req     TransferRequest
@@ -233,10 +235,11 @@ func (c *Client) prepareTransfer(ctx context.Context, req TransferRequest) (_ *J
 		}
 	}
 	if recovers(req) && !j.dst.missing {
-		if j.Recovery, err = c.prepareRecovery(ctx, j, spec); err != nil {
+		if j.recovery, err = c.prepareRecovery(ctx, j, spec); err != nil {
 			return nil, fmt.Errorf("planning the backup of what %s would lose: %w", to.Label(), err)
 		}
-		if j.Recovery != nil {
+		if j.recovery != nil {
+			j.Recovery = j.recovery.plan()
 			j.Pending = append(j.Pending, Action{
 				Kind: ActionRecoveryBackup, Subject: req.RecoveryDir,
 				Text: fmt.Sprintf("what %s holds that the transfer replaces will be backed up into %s first", to.Label(), req.RecoveryDir),
@@ -424,8 +427,8 @@ func (j *Job) run(ctx context.Context, onEvent func(engine.Event)) (*TransferRes
 	var sink job.Sink
 	files := j.plan.Files
 	var closeOut func(failed bool) error
-	if j.Recovery != nil {
-		recovery, err := j.Recovery.Run(ctx, nil)
+	if j.recovery != nil {
+		recovery, err := j.recovery.Run(ctx, nil)
 		if err != nil {
 			return nil, fmt.Errorf("backing up what %s would lose, before anything is written: %w", j.To, err)
 		}

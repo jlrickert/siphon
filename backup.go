@@ -287,6 +287,26 @@ func (j *BackupJob) Close() error {
 	return j.sc.Close()
 }
 
+// RecoveryPlan describes the backup a transfer takes first of what its
+// destination would lose (Job.Recovery), for a dry run to show. It cannot
+// be run on its own: the transfer runs it, and its connections are the
+// transfer's.
+type RecoveryPlan struct {
+	// Dir is the directory the backup is made in.
+	Dir string `json:"dir"`
+	// Steps are its plan, in the order they run; each becomes one file of
+	// the backup.
+	Steps   []engine.Step   `json:"steps"`
+	Notices []engine.Notice `json:"notices,omitempty"`
+	// Jobs is how many steps will run at once.
+	Jobs int `json:"jobs"`
+}
+
+// plan describes j for a dry run, in copies a caller cannot change j by.
+func (j *BackupJob) plan() *RecoveryPlan {
+	return &RecoveryPlan{Dir: j.Dir, Steps: slices.Clone(j.Steps), Notices: slices.Clone(j.Notices), Jobs: j.Jobs}
+}
+
 // prepareRecovery plans the backup a transfer takes first of what its
 // destination would lose: the tables and views of the destination the
 // transfer replaces, with their triggers, and its routines or events when
