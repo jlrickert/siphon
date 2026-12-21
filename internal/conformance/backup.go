@@ -57,6 +57,22 @@ func (s *suite) restore(t *testing.T, req siphon.RestoreRequest) *siphon.Restore
 	return result
 }
 
+// restoreTables restores dir, a backup of the shop's orders and
+// order_items alone, into dst, which is empty, and returns the tables dst
+// then holds. Where tables move alone (Harness.TablesAlone) the backup
+// lacks what they need, so dst first gets the rest of src's shop and the
+// restore is forced over it.
+func (s *suite) restoreTables(t *testing.T, dir string, src, dst engine.Target) (*siphon.RestoreResult, []string) {
+	t.Helper()
+	if !s.h.TablesAlone {
+		return s.restore(t, siphon.RestoreRequest{Dir: dir, To: dst}), []string{"order_items", "orders"}
+	}
+	s.transfer(t, whole(src, dst))
+	s.query(t, dst, "DROP TABLE order_items")
+	s.query(t, dst, "DROP TABLE orders")
+	return s.restore(t, siphon.RestoreRequest{Dir: dir, To: dst, Force: true}), ShopTables
+}
+
 // restoreErr is the error preparing req gives.
 func (s *suite) restoreErr(t *testing.T, req siphon.RestoreRequest) error {
 	t.Helper()
@@ -158,9 +174,9 @@ func (s *suite) partialRestore(t *testing.T) {
 		require.Equal(t, archive.Filter{Limit: 100}, m.Filters["orders"])
 		require.Len(t, m.Tables, 2)
 		dst := s.h.Empty(t)
-		restored := s.restore(t, siphon.RestoreRequest{Dir: dir, To: dst})
+		restored, tables := s.restoreTables(t, dir, src, dst)
 		require.True(t, hasNotice(restored.Notices, siphon.NoticeBackupPartial))
-		require.ElementsMatch(t, []string{"order_items", "orders"}, tableNames(s.inventory(t, dst)))
+		require.ElementsMatch(t, tables, tableNames(s.inventory(t, dst)))
 		require.EqualValues(t, 100, s.count(t, dst, "orders"))
 	})
 }
@@ -307,8 +323,8 @@ func (s *suite) recoverSeeded(t *testing.T, src engine.Target) {
 
 	// The recovery backup holds the destination as it was.
 	was := s.h.Empty(t)
-	s.restore(t, siphon.RestoreRequest{Dir: recovery, To: was})
-	require.ElementsMatch(t, []string{"order_items", "orders"}, tableNames(s.inventory(t, was)))
+	_, tables = s.restoreTables(t, recovery, src, was)
+	require.ElementsMatch(t, tables, tableNames(s.inventory(t, was)))
 	require.EqualValues(t, 7, s.count(t, was, "order_items"))
 	require.EqualValues(t, 400, s.count(t, was, "orders"))
 
