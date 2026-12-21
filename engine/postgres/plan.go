@@ -133,7 +133,9 @@ func (Planner) Rewrite(id engine.RewriteID) (engine.Rewrite, error) {
 var messagePrefix = regexp.MustCompile(`^psql:[^ ]*:\d+: `)
 
 // ReduceError keeps the lines that say what went wrong and drops those that
-// show where: a COPY's context and a statement's text carry rows.
+// show where: a COPY's context and a statement's text carry rows. What is
+// kept is cut down like any long message, as a DETAIL can list every object
+// that depends on another.
 func (Planner) ReduceError(stderr string) string {
 	var kept []string
 	for line := range strings.SplitSeq(stderr, "\n") {
@@ -156,7 +158,7 @@ func (Planner) ReduceError(stderr string) string {
 		})
 		kept = append(kept, "(a data-only move replaces a table's rows without dropping it)")
 	}
-	return strings.Join(kept, " ")
+	return engine.Excerpt(strings.Join(kept, " "))
 }
 
 // factsOf is the session's facts, or none.

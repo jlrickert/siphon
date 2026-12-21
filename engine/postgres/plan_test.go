@@ -397,6 +397,11 @@ func TestPlan_Refusals(t *testing.T) {
 	require.ErrorContains(t, err, "another engine")
 	_, err = Planner{}.Rewrite("strip-definer")
 	require.Error(t, err)
+	for _, id := range []engine.RewriteID{RewriteFixHeader, RewriteKeepDrops, RewriteUncheckKeys, RewriteRowsHeader} {
+		rewrite, err := Planner{}.Rewrite(id)
+		require.NoError(t, err, id)
+		require.NotNil(t, rewrite, id)
+	}
 
 	// Facts by pointer serve as well.
 	p, err := Planner{}.Dump(engine.Spec{Tables: []engine.TableWork{{Table: orders}}, Others: true},
@@ -444,6 +449,9 @@ func TestReduceError(t *testing.T) {
 	require.Equal(t, `pg_dump: error: connection to server failed: FATAL: password authentication failed for user "app"`,
 		reduce("pg_dump: error: connection to server failed: FATAL:  password authentication failed for user \"app\"\n"))
 	require.Equal(t, "something else", reduce(" something else\n"))
+	long := reduce("ERROR:  cannot drop type x because other objects depend on it\nDETAIL:  " + strings.Repeat("column c of table t depends on type x\n", 200))
+	require.Less(t, len(long), 1300)
+	require.True(t, strings.HasSuffix(long, "without dropping it)"))
 }
 
 func TestQuoting(t *testing.T) {
