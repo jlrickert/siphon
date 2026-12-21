@@ -135,3 +135,28 @@ func TestChunkKey(t *testing.T) {
 	_, ok = chunkKey(engine.Spec{Read: engine.Snapshot{}}, engine.TableWork{Table: ordersTable})
 	require.False(t, ok, "a snapshot")
 }
+
+func TestToolWarnings(t *testing.T) {
+	t.Parallel()
+	e := New()
+	require.Empty(t, e.ToolWarnings("mariadb-dump from 13.1.2-MariaDB, client 10.20 for osx10.23 (arm64)", "11.8.10-MariaDB-ubu2404"))
+	require.Empty(t, e.ToolWarnings("mysqldump  Ver 10.19 Distrib 10.11.6-MariaDB, for debian-linux-gnu", "10.11.20-MariaDB"))
+	require.Empty(t, e.ToolWarnings("mysqldump  Ver 8.4.3 for macos14 on arm64 (Homebrew)", "8.0.36"))
+	require.Empty(t, e.ToolWarnings("something unexpected", "8.0.36"))
+
+	// The client's own numbering (Ver 10.19) is not the release.
+	older := e.ToolWarnings("mysqldump  Ver 10.19 Distrib 10.11.6-MariaDB, for debian-linux-gnu", "11.8.10-MariaDB-ubu2404")
+	require.Len(t, older, 1)
+	require.Equal(t, NoticeToolOlder, older[0].Code)
+	require.Equal(t, DumpTool, older[0].Subject)
+	require.Contains(t, older[0].Text, "(10.11) is older than the server (11.8.10-MariaDB-ubu2404)")
+
+	mixed := e.ToolWarnings("mysqldump  Ver 8.4.3 for macos14 on arm64 (Homebrew)", "11.8.10-MariaDB-ubu2404")
+	require.Len(t, mixed, 1)
+	require.Equal(t, NoticeToolOtherFamily, mixed[0].Code)
+	require.Contains(t, mixed[0].Text, "from MySQL but the server is MariaDB")
+
+	other := e.ToolWarnings("mariadb-dump from 13.1.2-MariaDB, client 10.20", "8.4.3")
+	require.Len(t, other, 1)
+	require.Contains(t, other[0].Text, "from MariaDB but the server is MySQL")
+}

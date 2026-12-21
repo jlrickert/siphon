@@ -3,6 +3,7 @@
 package mariadb_test
 
 import (
+	"os/exec"
 	"testing"
 
 	"github.com/jlrickert/siphon"
@@ -197,4 +198,22 @@ func TestTransfer_CreatesTheDatabaseLikeTheSource(t *testing.T) {
 	require.Equal(t, []string{"latin1 latin1_general_ci"}, column(t, root,
 		"SELECT CONCAT(DEFAULT_CHARACTER_SET_NAME, ' ', DEFAULT_COLLATION_NAME) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?", newDB))
 	require.Equal(t, []string{"é"}, column(t, dstServer.open(t, stackUser, stackPassword, newDB), "SELECT note FROM t"))
+}
+
+// The stack's dump tool is of the sources' release, so it warns about
+// neither server: what it and the servers print is read as it is.
+func TestToolWarnings_TheStacksTool(t *testing.T) {
+	t.Parallel()
+	out, err := exec.CommandContext(testContext(t), mariadb.DumpTool, "--version").Output()
+	require.NoError(t, err)
+	for _, srv := range []server{srcServer, dstServer} {
+		s := session(t, target(srv.host, srv.database(t, "db")))
+		version, err := s.Version(testContext(t))
+		require.NoError(t, err)
+		require.Empty(t, mariadb.New().ToolWarnings(string(out), version), srv.host)
+		// The same tool a release behind is older than the source.
+		if srv.host == source {
+			require.NotEmpty(t, mariadb.New().ToolWarnings("mariadb-dump from 11.8.0-MariaDB, client 10.19", version))
+		}
+	}
 }

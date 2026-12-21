@@ -93,7 +93,7 @@ and a password agent for all three engines. It is there to read.
 | `internal/conformance/` | The cases every engine must pass (`Run(t, Harness)`), run on the fake engine as unit tests. |
 | `internal/outdated/` | The program behind `mise run outdated`. A development tool, no part of siphon. |
 | `stack/` | Development stack: compose file, forwarding-only sshd image, the `tools` image (Go and every engine's client tools), scripts. |
-| `engine/mariadb/` | The MariaDB engine: `New()` (`Caps`, `ToolAliases`), the session over a link (`session.go`), `Facts` (`facts.go`), the pure `Planner` (`plan.go`) and `StripDefiner` (`definer.go`). |
+| `engine/mariadb/` | The MariaDB engine: `New()` (`Caps`, `ToolAliases`, `ToolWarnings`), the session over a link (`session.go`), `Facts` (`facts.go`), the pure `Planner` (`plan.go`) and `StripDefiner` (`definer.go`). |
 | `fixtures/<engine>/` | Seed SQL for the stack, and the fixtures tests load into databases of their own (`fixtures/mariadb/`: `objects`, `app`, `edge`, `large`). Dates in it are fixed, never relative to now. |
 
 ## The contracts
@@ -253,6 +253,12 @@ load tool. Things to keep true about `engine/sqlite/`:
   occurs in data and in routine bodies.
 - `ReduceError` keeps the client's `ERROR` lines and drops the statement
   it quotes, rows included.
+- `ToolWarnings(toolVersion, serverVersion)` (in `tools.go`) gives a
+  notice when the dump tool's `--version` is of the other family (MySQL's
+  against MariaDB, or the other way round) or of an older release than the
+  server's `VERSION()`. A MariaDB tool's release is the one after "from" or
+  "Distrib", not its client numbering. Nothing calls it yet: it is an
+  optional method of the engine, and no contract asks for it.
 - Read-only queries run in a READ ONLY transaction on a session set READ
   ONLY, and the connection is set back (or dropped) before it is pooled.
 - `CreateDatabase` asks for the source's character set and collation and,
