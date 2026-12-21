@@ -13,8 +13,11 @@ contracts in `engine/`, reading the configuration (`config/`), SSH hops
 transfer, backup and restore), proven on a fake engine and run by the
 SQLite engine (`engine/sqlite/`), the MariaDB engine (`engine/mariadb/`)
 and the PostgreSQL engine (`engine/postgres/`), the operations over all of
-it (`ops/`), the command line, every command of it (`cli/`), and the MCP
-server (`mcp/`, `siphon mcp`). This file describes
+it (`ops/`), the command line, every command of it (`cli/`), the MCP
+server (`mcp/`, `siphon mcp`), and the development stack wired to all of
+it: its connections (`.siphon/config.yaml`), a vault seed
+(`stack/seedvault`) and an end-to-end test through the agent
+(`stack/e2e`). This file describes
 only what exists in the tree. Update it when code lands, never ahead of it.
 
 ## Branches
@@ -100,9 +103,12 @@ and a password agent for all three engines. It is there to read.
 | `internal/configschema/` | Makes `schemas/siphon-config.json` from config's types and `ops.TransferRequest` (`go generate ./internal/configschema`). A development tool. |
 | `schemas/` | The configuration file's JSON schema, generated. |
 | `internal/outdated/` | The program behind `mise run outdated`. A development tool, no part of siphon. |
-| `stack/` | Development stack: compose file, forwarding-only sshd image, the `tools` image (Go and every engine's client tools), scripts. |
+| `stack/` | Development stack: compose file, forwarding-only sshd image, the `tools` image (Go and every engine's client tools), scripts (`stack.sh`, `load`, `doctor`, `shell`). |
+| `stack/seedvault/` | The stack's own tool (`mise run seed:vault`): keeps the stack's passwords for the `*-vault` connections in the stack's vault, through `ops.SecretSet`. Not part of siphon. |
+| `stack/e2e/` | The end-to-end test (`e2e_integration_test.go`): the command line and an agent of the test's own on the stack, checking that the password is in no process, file under `/tmp` or output. No code of its own. |
+| `.siphon/config.yaml` | The development stack's connections, by service name on its network, with paths in its state volume (`/state`), and `backup_dir: /state/backups`. |
 | `engine/mariadb/` | The MariaDB engine: `New()` (`Caps`, `ToolAliases`, `ToolWarnings`), the session over a link (`session.go`), `Facts` (`facts.go`), the pure `Planner` (`plan.go`) and `StripDefiner` (`definer.go`). |
-| `fixtures/<engine>/` | Seed SQL for the stack, and the fixtures tests load into databases of their own (`fixtures/mariadb/`: `objects`, `app`, `edge`, `large`). Dates in it are fixed, never relative to now. |
+| `fixtures/<engine>/` | Seed SQL for the stack, and the fixtures tests load into databases of their own (`objects`, `edge`, `large` for every engine, and MariaDB's `app`), which `stack/load` also loads into the stack's sources. Dates in it are fixed, never relative to now. |
 
 ## The contracts
 
@@ -745,9 +751,13 @@ stack/stack.sh run go test -race -tags integration -count=1 ./ops/... ./cli/... 
 stack/stack.sh run go test -race -tags integration -count=1 ./engine/mariadb/...  # MariaDB on the stack
 mise run stack             # build and start the development stack
 mise run doctor            # the container engine, and the tools in the image
-mise run seed              # load the base dataset into the sources
+mise run seed              # load the base dataset into the sources and the SQLite file
+mise run seed:vault        # the stack's passwords into its vault (passphrase siphon)
+mise run fixture:<name>    # objects, large, edge, app: more data in the sources
 mise run test:integration  # integration tests, in the tools container
+mise run siphon -- conn test src   # siphon in the tools container
 mise run shell             # a shell there, siphon built and completing
+stack/stack.sh run go test -race -tags integration -count=1 -v ./stack/...  # end to end, and the stack's own configuration
 stack/stack.sh run CMD...  # one command there
 stack/stack.sh run go test -race -tags integration -count=1 ./engine/postgres/...  # PostgreSQL on the stack
 mise run stack:down        # stop; stack:reset also removes its volumes
@@ -764,7 +774,8 @@ Things to keep true about the stack:
 - The `state` volume is mounted at `/state`, outside the source tree, and the
   tools container is told so in `SIPHON_STACK_STATE`. It holds the SSH hop's
   keys (written once by the `keys` service) and an ssh config naming the hop
-  `siphon-remote`.
+  `siphon-remote` (`/state/ssh`), the SQLite file (`/state/sqlite/shop.db`),
+  backups (`/state/backups`), the vault and the agent's socket.
 - `remote` is an sshd that only forwards to `localhost:3306` and
   `localhost:5432`. The databases behind it share its network namespace and
   listen on loopback only, so they can be reached no other way.
@@ -775,7 +786,30 @@ Things to keep true about the stack:
 - The compose project is `siphon-dev` unless `SIPHON_STACK` names another.
   The reference's stack is `siphon`, so both can run.
 - Fixtures go in through each database container's own client
-  (`compose exec`).
+  (`compose exec`), and the SQLite file's through `sqlite3` in the tools
+  container. `stack/load NAME` loads `fixtures/<engine>/NAME.sql` into
+  `shop` on the sources (`maria-src`, `remote-maria`, `pg-src`,
+  `remote-pg`) and into `/state/sqlite/shop.db`; a fixture that is a
+  database of its own (`app`) goes into a database of its name, made again
+  on the sources and made empty on `maria-dst`. Never into a destination's
+  `shop` or a test's database.
+- `.siphon/config.yaml` names services (`maria-src:3306`), which resolve
+  only on the stack's network, and paths in `/state`. The sources'
+  connections are `readonly`: the integration tests read their `shop`. The
+  `*-vault` connections name a `secret`; every other one keeps the stack's
+  throwaway password in the file.
+- The tools container sets `SIPHON_VAULT` (`/state/vault`) and
+  `SIPHON_AGENT_SOCK` (`/state/agent/agent.sock`), so siphon run there uses
+  the stack's vault and agent; tests set both to directories of their own.
+  The socket is on the volume, so an agent run in one tools container
+  serves another (each `mise run shell` is a container of its own).
+- `stack/seedvault` keeps each password with `ops.SecretSet`, so an entry
+  is bound exactly as `siphon secret set NAME --for CONNECTION` binds it,
+  under the passphrase `siphon`: the sources' entries `allow`, the
+  destinations' `ask`. It writes only a vault inside `SIPHON_STACK_STATE`
+  and refuses any other, keeps a vault the passphrase opens (and its other
+  entries), and replaces one it does not open. It is the stack's tool,
+  never a way into the `siphon` binary.
 
 ## Testing
 
@@ -785,7 +819,9 @@ Things to keep true about the stack:
 - A command is tested through `cli.Run`, with standard output and standard
   error apart (`run` in `cli/cli_test.go`).
 - Tests that need the stack carry `//go:build integration` and run in the
-  tools container.
+  tools container, after `mise run stack` and `mise run seed`. They make
+  databases and users of their own, named after the test, and only read the
+  seeded `shop`.
 - Configuration is tested on files in the sandbox (`newService` and
   `writeTier` in `config/service_test.go`); `Resolver` on a `Config` built
   in the test, with its own `Getenv`.
@@ -830,10 +866,11 @@ Things to keep true about the stack:
 - A behaviour every engine shares is a case in `internal/conformance/`, not
   a test of one engine. `Run` takes a `Harness` (a client, the engine, and
   targets that are seeded, empty and missing), so it is tied to no engine.
-  The harness names a test's databases after it (`Name`, which keeps a
-  hash of a long name, so cases whose names differ only in the middle do
-  not share one); a case that needs a second seeded or empty database makes
-  it in a subtest (`step`). Backups go in the test's `t.TempDir()`. The
+  The harness names a test's databases after it and its package (`Name`:
+  the packages' tests run at once, and ops and mcp have tests of the same
+  name on the same servers), keeping a hash of a long name, so cases whose
+  names differ only in the middle do not share one; a case that needs a
+  second seeded or empty database makes it in a subtest (`step`). Backups go in the test's `t.TempDir()`. The
   backup cases: a round trip, some tables and a partial backup, a snapshot
   restored whole, a tampered backup refused before connecting, a database
   that is not empty refused, a missing database made, and a transfer's
@@ -893,3 +930,24 @@ Things to keep true about the stack:
   worked from another. A test approves only for the agent it started.
   Failed runs are tested with `noTools` (a `LookPath` that finds nothing)
   and a cancelled context (`runContext`).
+- `stack/seedvault/main_test.go` seeds a vault in a sandbox from the
+  repository's own `.siphon/config.yaml` and checks every binding, policy,
+  and that no other vault is written. On the stack
+  (`seedvault_integration_test.go`) every connection of that file answers,
+  and an agent on a vault the seed filled, in a directory of the test's
+  own, logs in to every `*-vault` connection, asking only about the
+  destinations.
+- `stack/e2e/e2e_integration_test.go` (`TestEndToEnd`) is siphon as a
+  person uses it: users of the test's own (`t_e2e_siphon`, on `maria-dst`
+  with ed25519) with a password made up for the run, kept with `secret set
+  --for` through `cli.Run` and a terminal of the test's own, `agent run`
+  with an approver written in the test, then for MariaDB and PostgreSQL
+  conn test, inspect, sql, a transfer, a backup, verify and a restore, all
+  through the agent, a refused approval (`agent-refused`, nothing done) and
+  a locked agent (`agent-timeout`). While they run it reads every process's
+  `/proc/PID/cmdline` and `environ` and every file under `/tmp` (but go's
+  own `go-build*`), and fails if the password is in any, in anything siphon
+  printed or in the agent's log, or if no client tool was seen running.
+  `TestWatcherFindsALeak` proves the watcher finds a planted one. Its
+  runtimes use the machine's clock (`clock.OsClock`): a test runtime's
+  clock stands still, and the agent's waits would never run out.

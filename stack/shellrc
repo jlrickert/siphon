@@ -10,4 +10,4 @@ rebuild() { (cd /src && go build -o /usr/local/bin/siphon ./cmd/siphon); }
 
 PS1='siphon-stack:\w\$ '
 echo "siphon is built from the working tree; run 'rebuild' after changing it."
-siphon version
+siphon conn list
