@@ -12,8 +12,8 @@ stack, the checks, the contracts in `engine/`, reading the configuration
 the password agent (`secret/`, `login/`, `agent/`), which no command uses
 yet, the library's core (ping, inspect, query, transfer, backup and
 restore), proven on a fake engine and run by the SQLite engine
-(`engine/sqlite/`), and the MariaDB engine (`engine/mariadb/`); **no other
-real engine and no command for them is written yet**. This file describes
+(`engine/sqlite/`), the MariaDB engine (`engine/mariadb/`) and the PostgreSQL
+engine (`engine/postgres/`); **no command for them is written yet**. This file describes
 only what exists in the tree. Update it when code lands, never ahead of it.
 
 ## Branches
@@ -86,6 +86,7 @@ and a password agent for all three engines. It is there to read.
 | `archive/` | The backup format: `Manifest` (format 2) and its `Unit`s with their `engine.Coverage`, `Create`, `CreateUnit`, `WriteManifest`, `ReadManifest`, `OpenUnit`, `Verify`, `List`, `Extract`, and `Compression`, the one place siphon compresses (a dump into a `.gz` or `.zst` file too). |
 | `engine/sqlite/` | The SQLite engine (`New()`): a session on the file through `modernc.org/sqlite` (`sqlite.go`), one statement at a time by SQLite's own rule (`countStatements`, `query.go`), and the pure planner over the `sqlite3` shell (`planner.go`), with `Facts` gathered first. |
 | `engine/filter.go`, `chunk.go`, `excerpt.go` | Helpers engines share: `RowFilter.Render` and `SelectTail` (a `Rows` filter as SQL in an engine's `FilterSyntax`), `SplitRange` (key ranges for chunks, at most `MaxChunks`), `Excerpt` (a tool's error cut down). |
+| `engine/postgres/` | The PostgreSQL engine (`New()`): `Session` on pgx over a link (`postgres.go`, `session.go`), `Facts` (`facts.go`), the pure `Planner` (`plan.go`: pg_dump and psql calls, `Loader`, `ReduceError`) and its stream rewrites (`dump.go`: `fixHeader`, `keepDrops`, `uncheckKeys`, `keepSearchPath`). |
 | `proc/` | Running client programs: `Find` (a target's override, else the injected `LookFunc`; by the tool's name, then its aliases), `Prepare` (a `ToolCall` with `{file:...}` refs made paths), `Pipe.Run` (source into sink, through an optional rewrite, counting bytes), `Output`, `ToolError` (program, exit, stderr tail). |
 | `connect/` | `Direct(rt, hopper)`: the connector that dials a target itself, over TCP, a unix socket, or an SSH hop, and runs a `password_command` (once per connector, by its argv). It refuses an agent `Secret` (`ErrNeedsAgent`). |
 | `internal/job/` | Runs a plan's steps (`Run`): parallel groups on a pool, largest first, a failed table's later steps skipped, cleanups always run, progress events on the runtime's clock, plan files written private. |
@@ -327,6 +328,77 @@ filters when it is partial. Things to keep true:
   is in an unexported field, run only by the transfer, on its connections.
 - Backups are not named here: the caller gives the directory.
 
+## PostgreSQL
+
+`engine/postgres` is the engine for PostgreSQL. Things to keep true:
+
+- A session dials only through its link and looks no name up (pgx's
+  `DialFunc` and `LookupFunc`). Its settings are parsed from a string that
+  names every key the `PG*` environment, `~/.pgpass` or a service file
+  could set (`connString`), so none of them changes where or how it logs
+  in. A server without a database is its `postgres` database, which
+  `Databases` never lists, nor templates.
+- A `Preauthenticated` link (an agent session) logs in as any user, with
+  no password and no TLS. Otherwise TLS is asked for only when the link's
+  first connection is TCP, unverified, and a server without it is spoken
+  to in the clear on a new connection (libpq's `sslmode=prefer`, what psql
+  does). A unix socket or an SSH channel carries no TLS, as for the tools.
+- `Query` runs one statement in the extended protocol, which refuses
+  several, and gives values as the server writes them in text. Read-only
+  is a `READ ONLY` transaction, rolled back.
+- `CreateDatabase` takes the server's encoding and locale, and says where
+  they differ from the source's (`charset-not-kept`, `collation-not-kept`).
+- `Caps.Lock` is false: pg_dump reads one state of a table without
+  blocking writers, so a lock would change nothing and is refused.
+- The planner is pure; `Session.Facts` gathers what it needs: what a move
+  with `Others` leaves out, key ranges, generated columns, owned
+  sequences, foreign keys between the chosen tables, and their triggers.
+- Phases: `drop`, `pre-data`, `data`, `post-data` (and `clear`,
+  `snapshot`). The definitions are one `pg_dump` per section for the whole
+  selection (`Covers` `CoverAll`): only pg_dump knows an order they load
+  in. So is a snapshot, and the `clear` step, one `TRUNCATE` of every
+  table, as tables tied by foreign keys must be emptied together.
+- `drop` is a `--schema-only --clean --if-exists` dump cut after its
+  removals (`keepDrops`), which writes `\unrestrict` for the dump's
+  `\restrict`. Everything goes before anything is created. Nothing is
+  dropped with `CASCADE`: a table something left out depends on fails the
+  step, and `ReduceError` swaps the server's CASCADE hint for a data-only
+  move.
+- pg_dump only picks tables. With `Others` a dump is the whole database
+  less `--exclude-table` for each table and view left out
+  (`Facts.Excluded`); without, a `--table` per table and view, and the
+  types, functions and tables they need are not taken: such a move goes
+  into a database that has them (`Harness.TablesAlone`). Triggers go with
+  their tables, so triggers alone are refused.
+- pg_dump cannot filter rows. A filtered or chunked table is read by
+  `psql`: a `COPY … FROM stdin` line, the rows of
+  `COPY (SELECT … FROM ONLY …) TO STDOUT` without generated columns, the
+  end marker, then `setval` for its owned sequences (first chunk only),
+  with `PGDATESTYLE`, `PGTZ` and `PGOPTIONS` fixed as pg_dump fixes them.
+- When rows are filtered, `post-data` adds foreign keys `NOT VALID`
+  (`uncheckKeys`), with a notice (`keys-not-valid`).
+- Rows alone (no structure) load into the destination's tables with its
+  keys and triggers in force: serial, in foreign-key order
+  (`internal/topo`, a circle keeps the given order with a notice), never
+  chunked, and a notice when the source has triggers on them
+  (`triggers-fire`); only a superuser could turn them off. Their pg_dump
+  steps keep the destination's search path (`keepSearchPath`), by which
+  a trigger's function finds what it uses.
+- Every load is `psql --single-transaction` with `ON_ERROR_STOP`, so a
+  failed step leaves nothing of itself.
+- A password is in a `PGPASSFILE` written as a plan file (empty when there
+  is none, so `~/.pgpass` is not read); an agent session gets no file.
+  Every call has `--no-password`, and `PGPASSWORD` and `PGHOSTADDR`
+  emptied, so the environment cannot log a tool in otherwise or send it
+  elsewhere.
+- pg_dump 17 and later write `SET transaction_timeout`, which older
+  servers reject; every rewrite replaces it, at the top of a dump only,
+  with a statement that checks the server's version (`fixHeader`).
+  `\restrict` lines need `psql` 17.6 or later to load.
+- Owners and privileges are left out unless `KeepDefiner`.
+- A socket for the tools is named `.s.PGSQL.<port>` (`ToolSocket`); the
+  tools are given its directory as their host.
+
 ## Configuration
 
 Tiers, most specific last: user (`~/.config/siphon/config.yaml`), project
@@ -545,6 +617,7 @@ mise run seed              # load the base dataset into the sources
 mise run test:integration  # integration tests, in the tools container
 mise run shell             # a shell there, siphon built and completing
 stack/stack.sh run CMD...  # one command there
+stack/stack.sh run go test -race -tags integration -count=1 ./engine/postgres/...  # PostgreSQL on the stack
 mise run stack:down        # stop; stack:reset also removes its volumes
 ```
 
@@ -650,5 +723,15 @@ Things to keep true about the stack:
 - Backups are tested on the fake engine (`backup_test.go`); what a restore
   keeps of a manifest written by hand (`restore_units_test.go`), and the
   format on its own in the sandbox (`archive/archive_test.go`).
+- `engine/postgres` plans are tested on the calls they produce
+  (`plan_test.go`) and its rewrites on text (`dump_test.go`), with no
+  database. On the stack, each test makes databases of its own on pg-src
+  and pg-dst (`newDatabase`, loading `fixtures/postgresql/` and running
+  `ANALYZE`) and drops them; the conformance cases run from pg-src to
+  pg-dst, and its own tests cover the inventory, queries, `NOT VALID`
+  keys, a drop that dependents refuse, `only routines`, a dump file psql
+  loads, both SSH carriers to remote-pg (a database made there, the
+  `large` table in chunks), and agent sessions stood in for by
+  `login.Serve`.
 - Tests that pipe programs use `/bin/sh` and are built only off windows
   (`//go:build !windows`).
