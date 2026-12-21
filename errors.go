@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/jlrickert/siphon/archive"
 	"github.com/jlrickert/siphon/engine"
 	"github.com/jlrickert/siphon/internal/job"
 	"github.com/jlrickert/siphon/proc"
@@ -43,16 +44,38 @@ var (
 	ErrTransferFailed = errors.New("transfer failed")
 	// ErrJobUsed: a job was run twice, or after it was closed.
 	ErrJobUsed = errors.New("the job has already run or been closed")
+	// ErrBackupFailed: a backup did not finish. Nothing of it is left
+	// behind. When steps of it failed, the error also wraps a *Failure.
+	ErrBackupFailed = errors.New("backup failed")
+	// ErrBackupExists: a backup, or a transfer's recovery backup, was given
+	// a directory that is there already. A backup is written only into a
+	// new one.
+	ErrBackupExists = errors.New("the backup directory already exists")
+	// ErrRestoreFailed: a restore ran and steps of it failed. The error also
+	// wraps a *Failure that names them.
+	ErrRestoreFailed = errors.New("restore failed")
+	// ErrNotEmpty: a restore would load into a database that holds
+	// something, and was not forced to.
+	ErrNotEmpty = errors.New("the destination is not empty")
+	// ErrRestoreWhole: a restore of part of a backup that can only be
+	// restored whole, as one unit of it belongs to all it holds.
+	ErrRestoreWhole = errors.New("the backup can only be restored whole")
+	// ErrNotBackup: a directory holds no finished backup.
+	ErrNotBackup = archive.ErrNotBackup
+	// ErrCorrupt: a backup's files do not match its manifest.
+	ErrCorrupt = archive.ErrCorrupt
 	// ErrToolNotFound: a client program is not installed.
 	ErrToolNotFound = proc.ErrToolNotFound
 )
 
 // OpError is the error of an operation: which, on what, and why.
 type OpError struct {
-	// Op is the operation: ping, inspect, query, transfer.
+	// Op is the operation: ping, inspect, query, transfer, backup, restore,
+	// verify, list, extract.
 	Op string
-	// Target names what it failed on, as Target.Label does; empty when the
-	// failure is not about one target.
+	// Target names what it failed on, as Target.Label does, or the backup
+	// directory of verify, list and extract; empty when the failure is not
+	// about one target.
 	Target string
 	Err    error
 }

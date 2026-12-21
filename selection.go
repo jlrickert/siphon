@@ -208,6 +208,7 @@ func checkSelection(sel Selection, content engine.Content, rows Rows) error {
 		if _, err := compilePatterns(s.Exclude); err != nil {
 			return err
 		}
+	case exactly:
 	default:
 		return fmt.Errorf("%w: unknown selection %T", ErrInvalidRequest, sel)
 	}
@@ -224,8 +225,12 @@ func resolveSpec(inv *engine.Inventory, sel Selection, rows Rows, content engine
 	if err := checkSelection(sel, content, rows); err != nil {
 		return spec, nil, err
 	}
-	if only, ok := sel.(Only); ok {
-		return spec, nil, resolveOnly(&spec, inv, only, caps)
+	switch s := sel.(type) {
+	case Only:
+		return spec, nil, resolveOnly(&spec, inv, s, caps)
+	case exactly:
+		resolveExactly(&spec, inv, s, caps)
+		return spec, nil, nil
 	}
 	objects, _ := sel.(Objects)
 	include, _ := compilePatterns(objects.Tables)

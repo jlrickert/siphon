@@ -1,21 +1,20 @@
 package siphon
 
 import (
-	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
+	"github.com/jlrickert/siphon/archive"
 	"github.com/jlrickert/siphon/engine"
 	"github.com/jlrickert/siphon/internal/job"
 	"github.com/jlrickert/siphon/internal/scope"
-	"github.com/klauspost/compress/zstd"
 )
 
 // Destination is where a transfer writes: [ToDatabase] or [ToFile].
@@ -67,6 +66,14 @@ type TransferRequest struct {
 	// ContinueOnError carries on with the steps that can still succeed
 	// after one fails.
 	ContinueOnError bool
+	// RecoveryDir, when set, is a directory to make and back up into,
+	// before anything is written, what the destination holds that the
+	// transfer replaces: the tables and views of the same names, with their
+	// triggers, and its routines or events when those are replaced. The
+	// directory must not exist. No backup is taken, and the directory is not
+	// looked at, when there is nothing to lose: the destination holds none
+	// of them, it is missing, it is a file, or rows are only appended.
+	RecoveryDir string
 }
 
 // Action is something a job does besides moving data, which a dry run
@@ -79,7 +86,10 @@ type Action struct {
 
 // The kinds of Action, and codes of notices a transfer gives.
 const (
-	ActionCreateDatabase  = "create-database"
+	ActionCreateDatabase = "create-database"
+	// ActionRecoveryBackup: what the destination would lose is backed up
+	// first (TransferRequest.RecoveryDir).
+	ActionRecoveryBackup  = "recovery-backup"
 	NoticeCreatedDatabase = "created-database"
 	NoticeToolMissing     = "tool-missing"
 )
@@ -99,6 +109,9 @@ type Job struct {
 	Pending []Action `json:"pending,omitempty"`
 	// Jobs is how many steps will run at once.
 	Jobs int `json:"jobs"`
+	// Recovery is the backup Run takes first of what the destination would
+	// lose (TransferRequest.RecoveryDir); nil when none is taken.
+	Recovery *BackupJob `json:"recovery,omitempty"`
 
 	c       *Client
 	engine  engine.Engine
@@ -128,6 +141,9 @@ type TransferResult struct {
 	// Bytes is what moved, uncompressed.
 	Bytes   int64         `json:"bytes"`
 	Elapsed time.Duration `json:"elapsed"`
+	// Recovery is the backup taken first of what the destination lost; nil
+	// when none was taken.
+	Recovery *BackupResult `json:"recovery,omitempty"`
 }
 
 // PrepareTransfer plans a transfer of a database, or part of one, into
@@ -170,20 +186,12 @@ func (c *Client) prepareTransfer(ctx context.Context, req TransferRequest) (_ *J
 	}
 
 	srcNeed := engine.Need{Database: from.Database, Tools: true, ToolSocket: e.ToolSocket(from.Address.Port), Purpose: purpose}
-	src, srcLink, err := c.open(ctx, j.sc, e, from, srcNeed)
+	src, err := c.openSource(ctx, j.sc, e, from, srcNeed, req.Selection, req.Rows, req.Content, req.Read, req.KeepDefiner)
 	if err != nil {
 		return nil, err
 	}
-	inventory, err := src.Inventory(ctx)
-	if err != nil {
-		return nil, err
-	}
-	spec, notices, err := resolveSpec(inventory, req.Selection, req.Rows, req.Content, caps)
-	if err != nil {
-		return nil, err
-	}
-	spec.Read, spec.KeepDefiner = req.Read, req.KeepDefiner
-	j.Notices = append(j.Notices, notices...)
+	spec := src.spec
+	j.Notices = append(j.Notices, src.notices...)
 
 	if dst, ok := req.To.(ToDatabase); ok {
 		if j.dst, err = c.openDestination(ctx, j.sc, e, to, dst.CreateDatabase, purpose); err != nil {
@@ -200,34 +208,17 @@ func (c *Client) prepareTransfer(ctx context.Context, req TransferRequest) (_ *J
 				Text: fmt.Sprintf("database %s does not exist on %s and will be created", databaseName(to), to.Label()),
 			})
 			if caps.Servers {
-				j.like = describeDatabase(ctx, src, from.Database)
+				j.like = describeDatabase(ctx, src.session, from.Database)
 			}
 		}
 	}
 
-	facts, err := src.Facts(ctx, spec)
-	if err != nil {
+	if err := c.planSource(ctx, src); err != nil {
 		return nil, err
 	}
-	if j.plan, err = j.planner.Dump(spec, facts, srcLink.Tools()); err != nil {
-		return nil, err
-	}
+	j.plan, j.dumps, j.toolErr = src.plan, src.dumps, src.toolErr
 	j.Steps, j.Jobs = j.plan.Steps, c.jobCount(req, caps)
-	j.Notices = append(j.Notices, j.plan.Notices...)
-
-	// Find the programs last, so a plan can be shown where they are not
-	// installed. Running it then fails.
-	j.dumps = map[string]string{}
-	for _, step := range j.plan.Steps {
-		if tool := step.Dump.Tool; tool != "" && j.dumps[tool] == "" {
-			path, err := c.findTool(e, tool, from.Tools)
-			if err != nil {
-				j.toolMissing(tool, err)
-				continue
-			}
-			j.dumps[tool] = path
-		}
-	}
+	j.Notices = append(j.Notices, src.planNotices...)
 	if j.dst != nil {
 		loader, err := j.planner.Loader(j.dst.access)
 		if err != nil {
@@ -241,14 +232,30 @@ func (c *Client) prepareTransfer(ctx context.Context, req TransferRequest) (_ *J
 			j.toolMissing(loader.Call.Tool, err)
 		}
 	}
+	if recovers(req) && !j.dst.missing {
+		if j.Recovery, err = c.prepareRecovery(ctx, j, spec); err != nil {
+			return nil, fmt.Errorf("planning the backup of what %s would lose: %w", to.Label(), err)
+		}
+		if j.Recovery != nil {
+			j.Pending = append(j.Pending, Action{
+				Kind: ActionRecoveryBackup, Subject: req.RecoveryDir,
+				Text: fmt.Sprintf("what %s holds that the transfer replaces will be backed up into %s first", to.Label(), req.RecoveryDir),
+			})
+		}
+	}
 	return j, nil
 }
 
 func (j *Job) toolMissing(tool string, err error) {
+	for _, n := range j.Notices {
+		if n.Code == NoticeToolMissing && n.Subject == tool {
+			return
+		}
+	}
 	if j.toolErr == nil {
 		j.toolErr = err
 	}
-	j.Notices = append(j.Notices, engine.Notice{Code: NoticeToolMissing, Subject: tool, Text: err.Error()})
+	j.Notices = append(j.Notices, toolMissingNotice(tool, err))
 }
 
 // checkTransfer refuses a request that cannot be carried out, before
@@ -283,6 +290,11 @@ func (c *Client) checkTransfer(req *TransferRequest) (from, to engine.Target, e 
 		return from, to, nil, err
 	}
 
+	if recovers(*req) {
+		if err := c.requireNoDir(req.RecoveryDir); err != nil {
+			return from, to, nil, err
+		}
+	}
 	switch dst := req.To.(type) {
 	case ToFile:
 		if dst.Path == "" {
@@ -412,6 +424,13 @@ func (j *Job) run(ctx context.Context, onEvent func(engine.Event)) (*TransferRes
 	var sink job.Sink
 	files := j.plan.Files
 	var closeOut func(failed bool) error
+	if j.Recovery != nil {
+		recovery, err := j.Recovery.Run(ctx, nil)
+		if err != nil {
+			return nil, fmt.Errorf("backing up what %s would lose, before anything is written: %w", j.To, err)
+		}
+		result.Recovery = recovery
+	}
 	if j.dst != nil {
 		if j.dst.missing {
 			created, err := j.dst.create(ctx, j.c, j.sc, j.like)
@@ -480,7 +499,7 @@ func (j *Job) openFile() (io.Writer, func(failed bool) error, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("creating %s: %w", j.file, err)
 	}
-	compressed, err := compressor(j.file, file)
+	compressed, err := archive.ForFile(j.file).Writer(file)
 	if err != nil {
 		_ = file.Close()
 		_ = rt.Remove(j.file, false)
@@ -496,20 +515,23 @@ func (j *Job) openFile() (io.Writer, func(failed bool) error, error) {
 	}, nil
 }
 
-// compressor wraps w as the file name's extension says.
-func compressor(name string, w io.Writer) (io.WriteCloser, error) {
-	switch strings.ToLower(filepath.Ext(name)) {
-	case ".gz":
-		return gzip.NewWriter(w), nil
-	case ".zst":
-		return zstd.NewWriter(w)
-	}
-	return nopCloser{w}, nil
+// recovers reports whether req may take a recovery backup: it names a
+// directory for one, writes into a database, and replaces what is there.
+// Rows only appended replace nothing, and a file has no database to keep.
+func recovers(req TransferRequest) bool {
+	_, toDatabase := req.To.(ToDatabase)
+	return req.RecoveryDir != "" && toDatabase && req.Content != engine.ContentDataAppend
 }
 
-type nopCloser struct{ io.Writer }
-
-func (nopCloser) Close() error { return nil }
+// requireNoDir refuses a directory to be made that is there already.
+func (c *Client) requireNoDir(dir string) error {
+	if _, err := c.rt.Stat(dir, false); err == nil {
+		return fmt.Errorf("%w: %s", ErrBackupExists, dir)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
 
 // Close lets go of everything the job holds open: sessions, links, private
 // directories. A job that is closed cannot run.
