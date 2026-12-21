@@ -15,8 +15,9 @@ type Entry struct {
 	// Bound is the one address the password may be used for. The agent logs
 	// in there and nowhere else, whatever a request names.
 	Bound Binding `json:"bound"`
-	// Password is the password itself.
-	Password []byte `json:"password"`
+	// Password is the password itself. It is left out of JSON, so an entry
+	// marshalled anywhere but the sealed vault gives nothing away.
+	Password []byte `json:"-"`
 	// Policy says when a person is asked. The zero value asks every time.
 	Policy Policy `json:"policy"`
 }

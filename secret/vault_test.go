@@ -217,3 +217,24 @@ func TestEntry_NeverPrintsItsPassword(t *testing.T) {
 		require.NotContains(t, text, "104") // 'h', as a byte slice would print
 	}
 }
+
+func TestEntry_LeavesItsPasswordOutOfJSON(t *testing.T) {
+	t.Parallel()
+	e := secret.Entry{Bound: prodBinding, Password: []byte("hunter2"), Policy: secret.PolicyOnce}
+	for _, v := range []any{e, &e, []secret.Entry{e}, map[string]secret.Entry{"prod": e}} {
+		out, err := json.Marshal(v)
+		require.NoError(t, err)
+		require.NotContains(t, string(out), "hunter2")
+		require.NotContains(t, string(out), "aHVudGVyMg") // base64 of it
+		require.NotContains(t, string(out), "password")
+	}
+
+	// The sealed vault still holds it, and opens with it.
+	data := sealed(t, passphrase, map[string]secret.Entry{"prod": e})
+	v, err := secret.Open(data, passphrase)
+	require.NoError(t, err)
+	defer v.Close()
+	got, ok := v.Get("prod")
+	require.True(t, ok)
+	require.Equal(t, []byte("hunter2"), got.Password)
+}

@@ -76,8 +76,18 @@ type file struct {
 	Data  []byte `json:"data"`
 }
 
+// contents is what is encrypted. Its entries are stored, not [Entry]: an
+// Entry leaves its password out of JSON, and only here is it written.
 type contents struct {
-	Entries map[string]Entry `json:"entries"`
+	Entries map[string]stored `json:"entries"`
+}
+
+// stored has Entry's fields, so each converts to the other, and writes the
+// password.
+type stored struct {
+	Bound    Binding `json:"bound"`
+	Password []byte  `json:"password"`
+	Policy   Policy  `json:"policy"`
 }
 
 // Vault is an open vault: its key and entries, in memory.
@@ -179,10 +189,13 @@ func open(f file, key []byte) (*Vault, error) {
 		return nil, ErrNotAVault
 	}
 	v := &Vault{header: f.header, key: key, entries: map[string]Entry{}}
-	for name, e := range c.Entries {
+	for name, se := range c.Entries {
+		e := Entry(se)
 		if CheckName(name) != nil || e.Bound.Validate() != nil || !e.Policy.valid() || len(e.Password) == 0 {
 			v.Close()
-			clearEntries(c.Entries)
+			for _, se := range c.Entries {
+				clear(se.Password)
+			}
 			return nil, fmt.Errorf("%w: its entry %q is not one siphon writes", ErrNotAVault, name)
 		}
 		v.entries[name] = e
@@ -205,7 +218,11 @@ func (v *Vault) Seal() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	plain, err := json.Marshal(contents{Entries: v.entries})
+	c := contents{Entries: make(map[string]stored, len(v.entries))}
+	for name, e := range v.entries {
+		c.Entries[name] = stored(e)
+	}
+	plain, err := json.Marshal(c)
 	if err != nil {
 		return nil, err
 	}
