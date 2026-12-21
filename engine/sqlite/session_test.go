@@ -207,6 +207,12 @@ func TestQuery_ReadOnly(t *testing.T) {
 	require.True(t, errors.Is(statErr, os.ErrNotExist), "ATTACH made a file")
 	_, err = s.Query(ctx, "ATTACH DATABASE '"+path+"' AS again", readOnly)
 	require.Error(t, err, "not even to read")
+	// Nor write one by VACUUM INTO, which works on a read-only file.
+	copied := filepath.Join(t.TempDir(), "copy.db")
+	_, err = s.Query(ctx, "VACUUM INTO '"+copied+"'", readOnly)
+	require.Error(t, err)
+	_, statErr = os.Stat(copied)
+	require.True(t, errors.Is(statErr, os.ErrNotExist), "VACUUM INTO made a file")
 
 	// A read-only query never makes a missing file.
 	missing := filepath.Join(t.TempDir(), "missing.db")

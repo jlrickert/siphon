@@ -11,9 +11,10 @@ stack, the checks, the contracts in `engine/`, reading the configuration
 (`config/`), SSH hops (`transport/`), the vault, the login proxy and
 the password agent (`secret/`, `login/`, `agent/`), which no command uses
 yet, and the library's core (ping, inspect, query and transfer), proven
-on a fake engine; **no real engine and no command for them is written
-yet**. This file describes only what exists in the tree. Update it when
-code lands, never ahead of it.
+on a fake engine and run by the SQLite engine (`engine/sqlite/`); **no
+other real engine and no command for them is written yet**. This file
+describes only what exists in the tree. Update it when code lands, never
+ahead of it.
 
 ## Branches
 
@@ -81,6 +82,7 @@ and a password agent for all three engines. It is there to read.
 | `login/` | Logs in to a server for a client that holds no password: the PostgreSQL and MariaDB handshakes, and `Serve`, which serves them on a listener. |
 | `agent/` | The password agent: `Keyring` (the unlocked vault), `Decide` (the policy), a queue of requests waiting, sessions served with `login`, the audit log, and the HTTP protocol on its socket. `Client` is the other side. `DefaultApprover` asks with a dialog on a Mac and at the agent's terminal. |
 | `siphon.go`, `inspect.go`, `query.go`, `transfer.go`, `selection.go`, `database.go`, `errors.go` | The library (package `siphon`): `New(Options)` gives a `Client` with `Ping`, `Inspect`, `Query` and `PrepareTransfer`, which returns a `*Job` (`Steps`, `Notices`, `Pending`) to `Run` once and `Close`. Requests are sum types (`Destination` is `ToDatabase` or `ToFile`; `Selection` is `Objects` or `Only`); `Rows` filters rows. Errors are `*OpError` around sentinels (`ErrNoSuchDatabase`, `ErrReadOnly`, `ErrSameDatabase`, ...); a run that fails wraps `ErrTransferFailed` and a `*Failure`. |
+| `engine/sqlite/` | The SQLite engine (`New()`): a session on the file through `modernc.org/sqlite` (`sqlite.go`), one statement at a time by SQLite's own rule (`countStatements`, `query.go`), and the pure planner over the `sqlite3` shell (`planner.go`), with `Facts` gathered first. |
 | `engine/filter.go`, `chunk.go`, `excerpt.go` | Helpers engines share: `RowFilter.Render` and `SelectTail` (a `Rows` filter as SQL in an engine's `FilterSyntax`), `SplitRange` (key ranges for chunks, at most `MaxChunks`), `Excerpt` (a tool's error cut down). |
 | `proc/` | Running client programs: `Find` (a target's override, else the injected `LookFunc`; by the tool's name, then its aliases), `Prepare` (a `ToolCall` with `{file:...}` refs made paths), `Pipe.Run` (source into sink, through an optional rewrite, counting bytes), `Output`, `ToolError` (program, exit, stderr tail). |
 | `connect/` | `Direct(rt, hopper)`: the connector that dials a target itself, over TCP, a unix socket, or an SSH hop, and runs a `password_command` (once per connector, by its argv). It refuses an agent `Secret` (`ErrNeedsAgent`). |
@@ -154,6 +156,49 @@ Things to keep true about the package `siphon` and what it runs on:
   reads only what the target names (a `password_command`). It runs a
   password command once for its life and keeps what it printed, by argv
   (a failure is not kept), so callers make one connector per command run.
+
+## SQLite
+
+A SQLite database is a file: no server, user, password or SSH host. The
+Go driver is `modernc.org/sqlite`; `sqlite3` is both the dump tool and the
+load tool. Things to keep true about `engine/sqlite/`:
+
+- `Caps`: `Snapshot` and `CreateDatabase`, nothing else. No `Lock` (the
+  shell can lock no table), no `ParallelData` (one writer), no definers.
+- `Open` uses `link.Tools().Path`, a host path: the driver opens the file
+  itself, an exception to the runtime rule like the socket directories of
+  SSH and tools. It opens it `mode=rwc`, so the first touch of a missing
+  file makes an empty database: that is how a missing destination is made,
+  when the move runs and never while it is prepared. The library makes sure
+  a file it only reads exists.
+- A read-only query runs on a connection of its own to the file opened
+  `mode=ro` with `query_only` on and an authorizer that denies ATTACH and
+  DETACH, so it can neither write nor reach another file (`VACUUM INTO`
+  included). Several statements in one query are refused, counted by the
+  state machine of `sqlite3_complete` (a trigger's body holds semicolons).
+- Every shell is run with `-init` of an empty plan file, so the user's
+  `~/.sqliterc` (which the shell finds through the password database, not
+  `$HOME`) cannot change a dump or a load, and with `-safe` and `.timeout`.
+  A dump is the shell run `-readonly` on the source with one argument per
+  command, printing SQL wrapped in `BEGIN`/`COMMIT` with foreign keys off.
+- Phases: `clear`, `schema`, `data`, `indexes`, `views`, `triggers`. Views
+  come before triggers so that a trigger on a view (INSTEAD OF) finds it;
+  triggers after the rows so they do not fire while they load. A `clear`
+  reads nothing: it is a `Prologue` (`PRAGMA foreign_keys=OFF` and the
+  `DELETE`), so clearing a parent never cascades into a child left out.
+- Definitions are read from `sqlite_master` by exact name, not with
+  `.schema`, whose argument is a LIKE pattern. Rows are printed by
+  `.mode insert` with headers on, so each INSERT names its columns.
+- A snapshot is the same commands in one shell, after a `BEGIN` on the
+  source, as one step covering everything.
+- An AUTOINCREMENT counter (`sqlite_sequence`, known from `Facts`) moves
+  with the rows and is never moved back: `max` of the source's and the
+  destination's.
+- Notices: `triggers-fire` when only rows move into tables whose source has
+  triggers (SQLite cannot turn them off), `virtual-tables` when virtual
+  tables or the tables they keep their content in are selected.
+- Known losses, both the shell's: text is cut at a NUL character, and a
+  definition loses its carriage returns (the shell would print them as `^M`).
 
 ## Configuration
 
@@ -434,6 +479,15 @@ Things to keep true about the stack:
   `golang.org/x/crypto/ssh`, and checks that no client's arguments or
   environment hold a password:
   `stack/stack.sh run go test -race -tags integration -count=1 ./login/... ./agent/...`.
+- `engine/sqlite` is unit tested on files in `t.TempDir()` through the
+  driver (in the process, no client tool), and its plans by their commands.
+  `engine/sqlite/sqlite_integration_test.go` runs `internal/conformance` and
+  the engine's own cases (views and triggers, awkward data, the known
+  losses, AUTOINCREMENT, 300,000 rows, a `~/.sqliterc` that is ignored) on
+  files of the test's own, seeded from `fixtures/sqlite/` with the shell:
+  `stack/stack.sh run go test -race -tags integration -count=1 ./engine/sqlite/...`.
+  The `.sqliterc` case writes the container's own home, so it runs only
+  where `SIPHON_STACK_STATE` is set and never in parallel.
 - A package whose tests run the fake engine's tools has a `TestMain` that
   calls `fakeengine.RunToolIfAsked()` first, and passes
   `fakeengine.LookPath` as the client's `LookPath`. The tools' environment
