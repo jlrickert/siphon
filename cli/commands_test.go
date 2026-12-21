@@ -190,9 +190,13 @@ func TestTransfer(t *testing.T) {
 	require.Contains(t, stderr, "orders")
 	require.Equal(t, 400, rowsOf(t, h.server, "copy", "orders"))
 
-	// Again, as JSON: what copy held is backed up first.
-	out, _, err = h.run("transfer", "--from", "dev:shop", "--to", "dst:copy", "-t", "orders", "--json")
+	// Again, as JSON: what copy held is backed up first. The steps are
+	// still shown as they finish, on standard error, apart from the
+	// envelope.
+	out, stderr, err = h.run("transfer", "--from", "dev:shop", "--to", "dst:copy", "-t", "orders", "--json")
 	require.NoError(t, err)
+	require.Contains(t, stderr, "done")
+	require.Contains(t, stderr, "orders")
 	env := readEnvelope(t, out)
 	require.True(t, env.OK)
 	var result struct {

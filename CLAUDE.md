@@ -667,8 +667,9 @@ Things to keep true about `cli/`:
   carries them. A command binds its flags with `bindRequest`, calls one
   method of `Ops` with `App.invocation`, and renders with `finish`.
 - Results go to standard output; progress, waits, notices and errors to
-  standard error. `--json` prints the envelope, the error included, and
-  shows no step lines.
+  standard error. `--json` prints the envelope, the error included; the
+  steps and waits are still shown on standard error, as plain lines (no
+  live line), as anywhere but a terminal.
 - A run that fails (an error, or a step that failed) prints no line that
   says it was done: `finish` passes the error to the text, and only the
   steps before it and the error are shown.

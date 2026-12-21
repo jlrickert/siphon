@@ -17,12 +17,15 @@ import (
 // as they finish, and what a request to the agent waits for. At a terminal
 // it is a live line (what is being prepared, then a bar of steps with the
 // bytes moved and the steps running, or the wait with its time left), with
-// each finished step's line printed above it. Elsewhere it is plain lines.
+// each finished step's line printed above it. Elsewhere, and with --json
+// at a terminal too, it is plain lines: a line per finished step and per
+// wait, on standard error, apart from the envelope on standard output.
 type view struct {
 	rt    *toolkit.Runtime
 	w     io.Writer
 	c     *Console
 	steps bool
+	plain bool
 
 	mu        sync.Mutex
 	live      *live
@@ -42,11 +45,11 @@ type view struct {
 // the live line says until the first step starts, and steps are shown.
 func (a *App) newView(preparing string) *view {
 	v := &view{
-		rt: a.Runtime, w: a.Console.Err(), c: a.Console, steps: preparing != "" && !a.asJSON,
+		rt: a.Runtime, w: a.Console.Err(), c: a.Console, steps: preparing != "", plain: a.asJSON,
 		preparing: preparing, running: map[int]engine.Event{},
 	}
 	v.begin = v.rt.Clock().Now()
-	if v.steps {
+	if v.steps && !v.plain {
 		if v.live = a.Console.Live(); v.live != nil {
 			v.live.Set(v.render)
 		}
@@ -134,7 +137,7 @@ func (v *view) OnWait(w ops.Wait) {
 	v.waited = true
 	wait := w
 	v.waiting = &wait
-	if v.live == nil {
+	if v.live == nil && !v.plain {
 		v.live = v.c.Live()
 	}
 	l := v.live
