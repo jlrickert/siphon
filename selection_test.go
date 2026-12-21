@@ -135,6 +135,28 @@ func TestResolveSpec_Patterns(t *testing.T) {
 	}
 }
 
+func TestResolveSpec_TriggersOnViews(t *testing.T) {
+	t.Parallel()
+	inv := testInventory()
+	inv.Triggers = append(inv.Triggers, engine.Trigger{Object: engine.Object{Name: "trg_totals"}, Table: "order_totals"})
+	triggers := func(sel Selection) []string {
+		t.Helper()
+		spec, _, err := resolveSpec(inv, sel, Rows{}, engine.ContentAll, withOthers)
+		require.NoError(t, err)
+		var names []string
+		for _, trigger := range spec.Triggers {
+			names = append(names, trigger.Name)
+		}
+		return names
+	}
+	// A trigger on a view (INSTEAD OF) follows the view, as one on a table
+	// follows the table.
+	require.Equal(t, []string{"trg_items", "trg_log", "trg_totals"}, triggers(nil))
+	require.Equal(t, []string{"trg_totals"}, triggers(Objects{Tables: []string{"orders"}, Views: IncludeYes}))
+	require.Empty(t, triggers(Objects{Tables: []string{"orders"}}))
+	require.Equal(t, []string{"trg_items", "trg_log"}, triggers(Objects{Exclude: []string{"order_totals"}}))
+}
+
 func TestResolveSpec_ExcludeOnlyIsNotScoped(t *testing.T) {
 	t.Parallel()
 	spec, _, err := resolve(Objects{Exclude: []string{"log_access"}}, Rows{}, engine.ContentAll)

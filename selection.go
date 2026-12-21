@@ -2,6 +2,7 @@ package siphon
 
 import (
 	"fmt"
+	"maps"
 	"path"
 	"regexp"
 	"sort"
@@ -24,7 +25,7 @@ type Selection interface{ selection() }
 //
 // Naming tables scopes the selection: views are then included only when a
 // pattern matches them, and routines and events only when asked for.
-// Triggers follow their tables. Whatever else an engine keeps in a database
+// Triggers follow their tables, and views. Whatever else an engine keeps in a database
 // (Caps.Others) goes with the routines.
 type Objects struct {
 	Tables  []string
@@ -256,8 +257,13 @@ func resolveSpec(inv *engine.Inventory, sel Selection, rows Rows, content engine
 			}
 		}
 		if objects.Triggers != IncludeNo {
+			// A trigger may be on a view (INSTEAD OF), and follows it too.
+			on := maps.Clone(selected)
+			for _, view := range spec.Views {
+				on[view.String()] = true
+			}
 			for _, trigger := range inv.Triggers {
-				if selected[trigger.Table] {
+				if on[trigger.Table] {
 					spec.Triggers = append(spec.Triggers, trigger)
 				}
 			}
