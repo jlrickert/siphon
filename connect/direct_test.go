@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/jlrickert/cli-toolkit/sandbox"
@@ -30,18 +31,29 @@ func TestMain(m *testing.M) {
 		os.Exit(3)
 	case "silent":
 		os.Exit(0)
+	case "count":
+		// Each run leaves a line in the file the environment names.
+		f, err := os.OpenFile(os.Getenv("CONNECT_TEST_COUNT"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			os.Exit(4)
+		}
+		_, _ = fmt.Fprintln(f, "ran")
+		_ = f.Close()
+		fmt.Print("counted\n")
+		os.Exit(0)
 	}
 	os.Exit(m.Run())
 }
 
 // helper returns the argv that runs this binary as the helper named. The
-// command runs in the runtime's environment, not the test's.
+// command runs in the runtime's environment, not the test's. The name is in
+// the argv too, after the flags, as a connector knows a command by its argv.
 func helper(t *testing.T, rt *toolkit.Runtime, name string) engine.Command {
 	t.Helper()
 	self, err := os.Executable()
 	require.NoError(t, err)
 	require.NoError(t, rt.Set("CONNECT_TEST_HELPER", name))
-	return engine.Command{Argv: []string{self, "-test.run=^$"}}
+	return engine.Command{Argv: []string{self, "-test.run=^$", "--", name}}
 }
 
 // echoServer accepts connections and writes back what it reads.
@@ -197,6 +209,55 @@ func TestDirect_PasswordCommand(t *testing.T) {
 	require.ErrorIs(t, err, connect.ErrPasswordCommand)
 }
 
+// A password command is run once for the connector, however many links
+// need it, and run again after it failed.
+func TestDirect_PasswordCommandRunsOnce(t *testing.T) {
+	t.Parallel()
+	sb := sandbox.NewSandbox(t, nil)
+	rt := sb.Runtime()
+	l := echoServer(t, "tcp", "127.0.0.1:0")
+	target := engine.Target{
+		Name: "dev", User: "app",
+		Address: engine.Address{Host: "127.0.0.1", Port: l.Addr().(*net.TCPAddr).Port},
+	}
+	count := filepath.Join(t.TempDir(), "runs")
+	require.NoError(t, rt.Set("CONNECT_TEST_COUNT", count))
+	target.Credential = helper(t, rt, "count")
+	runs := func() int {
+		data, err := os.ReadFile(count)
+		if errors.Is(err, os.ErrNotExist) {
+			return 0
+		}
+		require.NoError(t, err)
+		return len(strings.Split(strings.TrimSpace(string(data)), "\n"))
+	}
+
+	c := connect.Direct(rt, nil)
+	for _, need := range []engine.Need{{Database: "shop", Tools: true}, {}, {Database: "shop"}} {
+		link, err := c.Connect(context.Background(), target, need)
+		require.NoError(t, err)
+		require.Equal(t, "counted", link.Login().Password)
+		require.NoError(t, link.Close())
+	}
+	require.Equal(t, 1, runs())
+
+	// Another connector, another command run.
+	_, err := connect.Direct(rt, nil).Connect(context.Background(), target, engine.Need{})
+	require.NoError(t, err)
+	require.Equal(t, 2, runs())
+
+	// A failure is not remembered.
+	failing := connect.Direct(rt, nil)
+	failed := helper(t, rt, "fail")
+	target.Credential = failed
+	_, err = failing.Connect(context.Background(), target, engine.Need{})
+	require.ErrorIs(t, err, connect.ErrPasswordCommand)
+	require.NoError(t, rt.Set("CONNECT_TEST_HELPER", "print"))
+	link, err := failing.Connect(context.Background(), target, engine.Need{})
+	require.NoError(t, err)
+	require.Equal(t, "hunter2", link.Login().Password)
+}
+
 // hopper is an SSH transport that dials the far address directly.
 type hopper struct {
 	opened []engine.Address
@@ -223,9 +284,12 @@ func (h *hop) Dial(ctx context.Context) (net.Conn, error) {
 	var d net.Dialer
 	return d.DialContext(ctx, "tcp", net.JoinHostPort(h.far.Host, fmt.Sprint(h.far.Port)))
 }
-func (h *hop) ToolSocket(name string) (string, error) { h.named = name; return h.socket + "/" + name, nil }
-func (h *hop) Diagnostic() string                     { return "channel 2: open failed" }
-func (h *hop) Close() error                           { h.closed = true; return nil }
+func (h *hop) ToolSocket(name string) (string, error) {
+	h.named = name
+	return h.socket + "/" + name, nil
+}
+func (h *hop) Diagnostic() string { return "channel 2: open failed" }
+func (h *hop) Close() error       { h.closed = true; return nil }
 
 func TestDirect_ThroughAnSSHHost(t *testing.T) {
 	t.Parallel()

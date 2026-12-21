@@ -37,17 +37,27 @@ var (
 
 // Direct returns the connector that logs in itself. hopper carries the
 // targets that are behind an SSH host; it may be nil when none are.
+//
+// A password command is run once for the life of the connector: the first
+// link that needs it runs it, and the links after it use what it printed.
+// Make one connector for each command a person runs, so a program that
+// asks for a password, or is charged for, is run once for it.
 func Direct(rt *toolkit.Runtime, hopper engine.Hopper) engine.Connector {
-	return &direct{rt: rt, hopper: hopper}
+	return &direct{rt: rt, hopper: hopper, passwords: map[string]string{}}
 }
 
 type direct struct {
 	rt     *toolkit.Runtime
 	hopper engine.Hopper
+
+	// mu is held while a password command runs, so two links at once do
+	// not run it twice. passwords are what the commands printed, by argv.
+	mu        sync.Mutex
+	passwords map[string]string
 }
 
-// Connect makes a link to t. A password command is run now, when the link
-// is made, and never otherwise.
+// Connect makes a link to t. A password command is run when the first link
+// that needs it is made, and never otherwise.
 func (d *direct) Connect(ctx context.Context, t engine.Target, need engine.Need) (engine.Link, error) {
 	if _, ok := t.Credential.(engine.Secret); ok {
 		return nil, fmt.Errorf("%s: %w; connect through the agent's connector", t.Label(), ErrNeedsAgent)
@@ -130,7 +140,19 @@ func (d *direct) password(ctx context.Context, credential engine.Credential) (st
 	case engine.Password:
 		return c.Value, nil
 	case engine.Command:
-		return d.runPasswordCommand(ctx, c)
+		key := strings.Join(c.Argv, "\x00")
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if password, ok := d.passwords[key]; ok {
+			return password, nil
+		}
+		password, err := d.runPasswordCommand(ctx, c)
+		if err != nil {
+			// A failure is not kept: the next link runs the command again.
+			return "", err
+		}
+		d.passwords[key] = password
+		return password, nil
 	}
 	return "", fmt.Errorf("unknown kind of credential %T", credential)
 }

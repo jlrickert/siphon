@@ -83,7 +83,7 @@ and a password agent for all three engines. It is there to read.
 | `siphon.go`, `inspect.go`, `query.go`, `transfer.go`, `selection.go`, `database.go`, `errors.go` | The library (package `siphon`): `New(Options)` gives a `Client` with `Ping`, `Inspect`, `Query` and `PrepareTransfer`, which returns a `*Job` (`Steps`, `Notices`, `Pending`) to `Run` once and `Close`. Requests are sum types (`Destination` is `ToDatabase` or `ToFile`; `Selection` is `Objects` or `Only`); `Rows` filters rows. Errors are `*OpError` around sentinels (`ErrNoSuchDatabase`, `ErrReadOnly`, `ErrSameDatabase`, ...); a run that fails wraps `ErrTransferFailed` and a `*Failure`. |
 | `engine/filter.go`, `chunk.go`, `excerpt.go` | Helpers engines share: `RowFilter.Render` and `SelectTail` (a `Rows` filter as SQL in an engine's `FilterSyntax`), `SplitRange` (key ranges for chunks, at most `MaxChunks`), `Excerpt` (a tool's error cut down). |
 | `proc/` | Running client programs: `Find` (a target's override, else the injected `LookFunc`; by the tool's name, then its aliases), `Prepare` (a `ToolCall` with `{file:...}` refs made paths), `Pipe.Run` (source into sink, through an optional rewrite, counting bytes), `Output`, `ToolError` (program, exit, stderr tail). |
-| `connect/` | `Direct(rt, hopper)`: the connector that dials a target itself, over TCP, a unix socket, or an SSH hop, and runs a `password_command`. It refuses an agent `Secret` (`ErrNeedsAgent`). |
+| `connect/` | `Direct(rt, hopper)`: the connector that dials a target itself, over TCP, a unix socket, or an SSH hop, and runs a `password_command` (once per connector, by its argv). It refuses an agent `Secret` (`ErrNeedsAgent`). |
 | `internal/job/` | Runs a plan's steps (`Run`): parallel groups on a pool, largest first, a failed table's later steps skipped, cleanups always run, progress events on the runtime's clock, plan files written private. |
 | `internal/scope/` | `Scope`: what an operation opened, closed in reverse once; `MakePrivateDir`. |
 | `internal/pool/`, `internal/topo/`, `internal/sqlclass/`, `internal/format/` | A bounded worker pool; a deterministic topological sort; whether SQL plainly writes; query results as a table, CSV or JSON (`columns` and `rows`). |
@@ -143,7 +143,9 @@ Things to keep true about the package `siphon` and what it runs on:
   every failure is in `*Failure`.
 - A dump into a file that fails is removed, unless `ContinueOnError`.
 - The library never prints and reads no configuration: `connect.Direct`
-  reads only what the target names (a `password_command`).
+  reads only what the target names (a `password_command`). It runs a
+  password command once for its life and keeps what it printed, by argv
+  (a failure is not kept), so callers make one connector per command run.
 
 ## Configuration
 
