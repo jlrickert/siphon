@@ -1,0 +1,100 @@
+// Package siphon is a library for moving databases around: transferring
+// between databases, and running SQL, for any engine it is given.
+//
+// Operations take explicit values (engine.Target and request structs) and
+// return typed results. They never read configuration files and never
+// print. Engines are passed in (Options.Engines), and so is the Connector
+// that turns a Target into a Link: the library never holds a password the
+// connector did not hand to it.
+package siphon
+
+import (
+	"errors"
+	"fmt"
+
+	"github.com/jlrickert/cli-toolkit/toolkit"
+	"github.com/jlrickert/siphon/engine"
+	"github.com/jlrickert/siphon/proc"
+)
+
+// Client runs siphon operations. All of its I/O goes through its Runtime.
+type Client struct {
+	rt        *toolkit.Runtime
+	engines   map[engine.Kind]engine.Engine
+	connector engine.Connector
+	lookPath  proc.LookFunc
+}
+
+// Options configures a Client.
+type Options struct {
+	// Runtime carries the filesystem, environment, clock and streams. A
+	// default OS-backed runtime is made when it is nil.
+	Runtime *toolkit.Runtime
+	// Engines are the engines the client can work with, one per kind.
+	Engines []engine.Engine
+	// Connector reaches targets: the direct connector, or the agent's.
+	Connector engine.Connector
+	// LookPath finds a client program by its name. Nil looks on the PATH of
+	// the runtime's process.
+	LookPath func(name string) (string, error)
+}
+
+// New makes a Client.
+func New(opts Options) (*Client, error) {
+	rt := opts.Runtime
+	if rt == nil {
+		var err error
+		if rt, err = toolkit.NewRuntime(); err != nil {
+			return nil, fmt.Errorf("creating runtime: %w", err)
+		}
+	}
+	if err := rt.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid runtime: %w", err)
+	}
+	if opts.Connector == nil {
+		return nil, errors.New("siphon: a client needs a connector")
+	}
+	c := &Client{rt: rt, engines: map[engine.Kind]engine.Engine{}, connector: opts.Connector, lookPath: opts.LookPath}
+	for _, e := range opts.Engines {
+		if e == nil {
+			return nil, errors.New("siphon: a nil engine")
+		}
+		if _, dup := c.engines[e.Kind()]; dup {
+			return nil, fmt.Errorf("siphon: two engines of kind %s", e.Kind())
+		}
+		c.engines[e.Kind()] = e
+	}
+	return c, nil
+}
+
+// Runtime returns the runtime the client was built with.
+func (c *Client) Runtime() *toolkit.Runtime { return c.rt }
+
+// Engine returns the client's engine of kind k.
+func (c *Client) Engine(k engine.Kind) (engine.Engine, error) {
+	e, ok := c.engines[k]
+	if !ok {
+		return nil, fmt.Errorf("%w: %q", ErrUnknownEngine, k)
+	}
+	return e, nil
+}
+
+// prepareTarget checks a target against its engine before anything
+// connects, and fills in what the engine decides: the default port.
+func (c *Client) prepareTarget(t engine.Target) (engine.Target, engine.Engine, error) {
+	e, err := c.Engine(t.Kind)
+	if err != nil {
+		return t, nil, err
+	}
+	caps := e.Caps()
+	if t.Address.Port == 0 && t.Address.Host != "" && caps.DefaultPort != 0 {
+		t.Address.Port = caps.DefaultPort
+	}
+	if !t.Via.IsZero() && !caps.Network {
+		return t, nil, fmt.Errorf("%w: a %s database is a file and cannot be reached through an SSH host", engine.ErrUnsupported, t.Kind)
+	}
+	if t.Database != "" && !t.Policy.AllowsDatabase(t.Database) {
+		return t, nil, notAllowed(t, t.Database)
+	}
+	return t, e, nil
+}

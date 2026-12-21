@@ -1,0 +1,461 @@
+package siphon_test
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/jlrickert/cli-toolkit/sandbox"
+	"github.com/jlrickert/siphon"
+	"github.com/jlrickert/siphon/connect"
+	"github.com/jlrickert/siphon/engine"
+	"github.com/jlrickert/siphon/internal/fakeengine"
+	"github.com/stretchr/testify/require"
+)
+
+const password = "hunter2-fake"
+
+// stack is a fake server and a client of it.
+type stack struct {
+	client *siphon.Client
+	server *fakeengine.Server
+}
+
+func newStack(t *testing.T, opts ...func(*siphon.Options)) *stack {
+	t.Helper()
+	sb := sandbox.NewSandbox(t, nil)
+	rt := sb.Runtime()
+	server, err := fakeengine.StartServer(fakeengine.ServerOptions{Password: password, Version: "fake 9.9"})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = server.Close() })
+	options := siphon.Options{
+		Runtime: rt, Engines: []engine.Engine{fakeengine.New(fakeengine.Options{})},
+		Connector: connect.Direct(rt, nil), LookPath: fakeengine.LookPath,
+	}
+	for _, opt := range opts {
+		opt(&options)
+	}
+	client, err := siphon.New(options)
+	require.NoError(t, err)
+	return &stack{client: client, server: server}
+}
+
+func (s *stack) target(name, database string) engine.Target {
+	return engine.Target{
+		Name: name, Kind: fakeengine.Kind, Address: s.server.Address(), User: "app", Database: database,
+		Credential: engine.Password{Value: password},
+	}
+}
+
+// unreachable is a target where nothing listens, for what must be refused
+// before connecting.
+func unreachable(database string) engine.Target {
+	return engine.Target{Name: "nowhere", Kind: fakeengine.Kind, Address: engine.Address{Host: "192.0.2.1", Port: 1}, Database: database}
+}
+
+func TestPing(t *testing.T) {
+	t.Parallel()
+	s := newStack(t)
+	s.server.Put("shop", fakeengine.Shop())
+	ctx := context.Background()
+
+	result, err := s.client.Ping(ctx, s.target("dev", "shop"))
+	require.NoError(t, err)
+	require.Equal(t, "dev", result.Target)
+	require.Equal(t, fakeengine.Kind, result.Engine)
+	require.Equal(t, "fake 9.9", result.Version)
+
+	// A server is pinged without a database.
+	_, err = s.client.Ping(ctx, s.target("dev", ""))
+	require.NoError(t, err)
+
+	wrong := s.target("dev", "shop")
+	wrong.Credential = engine.Password{Value: "wrong"}
+	_, err = s.client.Ping(ctx, wrong)
+	require.ErrorContains(t, err, "access denied")
+	var opErr *siphon.OpError
+	require.ErrorAs(t, err, &opErr)
+	require.Equal(t, "ping", opErr.Op)
+	require.Equal(t, "dev", opErr.Target)
+	require.Equal(t, "ping dev: access denied for user app", err.Error())
+
+	_, err = s.client.Ping(ctx, engine.Target{Kind: "oracle"})
+	require.ErrorIs(t, err, siphon.ErrUnknownEngine)
+}
+
+// diagnosing is a connector whose links have something to say about a
+// connection that failed, as an SSH host that refused a forward does.
+type diagnosing struct{ engine.Connector }
+
+type diagnosedLink struct{ engine.Link }
+
+func (diagnosedLink) Diagnostic() string { return "channel 3: open failed: connect failed" }
+
+func (d diagnosing) Connect(ctx context.Context, t engine.Target, need engine.Need) (engine.Link, error) {
+	link, err := d.Connector.Connect(ctx, t, need)
+	if err != nil {
+		return nil, err
+	}
+	return diagnosedLink{link}, nil
+}
+
+func TestPing_SaysWhatTheCarrierSaid(t *testing.T) {
+	t.Parallel()
+	s := newStack(t, func(o *siphon.Options) { o.Connector = diagnosing{o.Connector} })
+	_, err := s.client.Ping(context.Background(), s.target("dev", "missing"))
+	require.ErrorContains(t, err, "unknown database missing (ssh: channel 3: open failed: connect failed)")
+}
+
+func TestInspect(t *testing.T) {
+	t.Parallel()
+	s := newStack(t)
+	s.server.Put("shop", fakeengine.Shop())
+	s.server.Put("app_one", fakeengine.NewDB())
+	s.server.Put("mysql", fakeengine.NewDB())
+	ctx := context.Background()
+
+	inspection, err := s.client.Inspect(ctx, s.target("dev", "shop"))
+	require.NoError(t, err)
+	require.Equal(t, "shop", inspection.Database)
+	require.Equal(t, "fake 9.9", inspection.Version)
+	require.Len(t, inspection.Inventory.Tables, 4)
+	require.Nil(t, inspection.Databases)
+
+	// A server lists the databases it holds that the target may use.
+	server := s.target("dev", "")
+	server.Policy.Databases = []string{"shop", "app_*"}
+	inspection, err = s.client.Inspect(ctx, server)
+	require.NoError(t, err)
+	require.Nil(t, inspection.Inventory)
+	var names []string
+	for _, db := range inspection.Databases {
+		names = append(names, db.Name)
+	}
+	require.Equal(t, []string{"app_one", "shop"}, names)
+
+	// A database it may not use is refused before connecting.
+	limited := unreachable("mysql")
+	limited.Policy.Databases = []string{"shop"}
+	_, err = s.client.Inspect(ctx, limited)
+	require.ErrorIs(t, err, siphon.ErrDatabaseNotAllowed)
+}
+
+func TestQuery(t *testing.T) {
+	t.Parallel()
+	s := newStack(t)
+	s.server.Put("shop", fakeengine.Shop())
+	ctx := context.Background()
+	shop := s.target("dev", "shop")
+	count := func() string {
+		result, err := s.client.Query(ctx, siphon.QueryRequest{On: shop, SQL: "SELECT COUNT(*) FROM orders"})
+		require.NoError(t, err)
+		return result.Rows[0][0]
+	}
+
+	result, err := s.client.Query(ctx, siphon.QueryRequest{On: shop, SQL: "SELECT id, status FROM orders ORDER BY 1", MaxRows: 2})
+	require.NoError(t, err)
+	require.Equal(t, "dev", result.On)
+	require.False(t, result.ReadOnly)
+	require.Equal(t, []string{"id", "status"}, result.Columns)
+	require.Equal(t, [][]string{{"1", "paid"}, {"2", "shipped"}}, result.Rows)
+	require.True(t, result.Truncated)
+
+	// Read-only rests on the server: a statement that writes and does not
+	// look it is refused there, and nothing changes.
+	_, err = s.client.Query(ctx, siphon.QueryRequest{On: shop, SQL: "CALL purge(orders)", ReadOnly: true})
+	require.ErrorContains(t, err, "read-only transaction")
+	require.Equal(t, "400", count())
+	// A target that is read-only is always queried so.
+	readOnly := shop
+	readOnly.Policy.ReadOnly = true
+	_, err = s.client.Query(ctx, siphon.QueryRequest{On: readOnly, SQL: "CALL purge(orders)"})
+	require.ErrorContains(t, err, "read-only transaction")
+	result, err = s.client.Query(ctx, siphon.QueryRequest{On: readOnly, SQL: "SELECT 1"})
+	require.NoError(t, err)
+	require.True(t, result.ReadOnly)
+
+	// A statement that plainly writes is turned away before connecting.
+	plain := unreachable("shop")
+	plain.Policy.ReadOnly = true
+	_, err = s.client.Query(ctx, siphon.QueryRequest{On: plain, SQL: "DELETE FROM orders"})
+	require.ErrorIs(t, err, siphon.ErrReadOnly)
+
+	result, err = s.client.Query(ctx, siphon.QueryRequest{On: shop, SQL: "DELETE FROM orders WHERE id > 100"})
+	require.NoError(t, err)
+	require.EqualValues(t, 300, result.Affected)
+	require.Equal(t, "100", count())
+
+	_, err = s.client.Query(ctx, siphon.QueryRequest{On: shop, SQL: "SELECT 1; DELETE FROM orders"})
+	require.ErrorContains(t, err, "one statement at a time")
+	require.Equal(t, "100", count())
+	_, err = s.client.Query(ctx, siphon.QueryRequest{On: shop, SQL: "  "})
+	require.ErrorIs(t, err, siphon.ErrInvalidRequest)
+	_, err = s.client.Query(ctx, siphon.QueryRequest{On: shop, SQL: "SELECT 1", MaxRows: -1})
+	require.ErrorIs(t, err, siphon.ErrInvalidRequest)
+}
+
+func TestTransfer_PasswordStaysInPrivateFiles(t *testing.T) {
+	t.Parallel()
+	s := newStack(t)
+	s.server.Put("src", fakeengine.Shop())
+	s.server.Put("dst", fakeengine.NewDB())
+	ctx := context.Background()
+
+	job, err := s.client.PrepareTransfer(ctx, siphon.TransferRequest{From: s.target("src", "src"), To: siphon.ToDatabase{Target: s.target("dst", "dst")}})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, job.Close()) }()
+	for _, step := range job.Steps {
+		require.NotContains(t, strings.Join(append(step.Dump.Args, step.Dump.Env...), " "), password)
+		require.Contains(t, strings.Join(step.Dump.Args, " "), engine.FileRef("fake-dump.pass"))
+	}
+	var mu sync.Mutex
+	var events []engine.Event
+	result, err := job.Run(ctx, func(e engine.Event) {
+		mu.Lock()
+		events = append(events, e)
+		mu.Unlock()
+	})
+	require.NoError(t, err)
+	for _, e := range events {
+		if e.Err != nil {
+			require.NotContains(t, e.Err.Error(), password)
+		}
+	}
+	started, finished := 0, 0
+	for _, e := range events {
+		switch e.Kind {
+		case engine.EventStarted:
+			started++
+		case engine.EventFinished:
+			finished++
+			require.Equal(t, engine.StatusDone, e.Status)
+		}
+		require.Equal(t, len(job.Steps), e.Total)
+	}
+	require.Equal(t, len(job.Steps), started)
+	require.Equal(t, len(job.Steps), finished)
+	require.Equal(t, len(job.Steps), len(result.Steps))
+	require.Positive(t, result.Bytes)
+	for _, login := range s.server.Logins() {
+		require.Equal(t, password, login.Password, "every login, the tools' too, had the password")
+	}
+
+	_, err = job.Run(ctx, nil)
+	require.ErrorIs(t, err, siphon.ErrJobUsed)
+}
+
+func TestTransfer_ContinueOnErrorNamesWhatFailed(t *testing.T) {
+	t.Parallel()
+	s := newStack(t)
+	s.server.Put("src", fakeengine.Shop())
+	s.server.Put("dst", fakeengine.NewDB())
+	ctx := context.Background()
+
+	req := siphon.TransferRequest{
+		From: s.target("src", "src"), To: siphon.ToDatabase{Target: s.target("dst", "dst")},
+		Rows:            siphon.Rows{Where: map[string]string{"orders": "nope > 1"}},
+		ContinueOnError: true,
+	}
+	job, err := s.client.PrepareTransfer(ctx, req)
+	require.NoError(t, err)
+	defer func() { _ = job.Close() }()
+	result, err := job.Run(ctx, nil)
+	require.ErrorIs(t, err, siphon.ErrTransferFailed)
+	var failure *siphon.Failure
+	require.ErrorAs(t, err, &failure)
+	require.Len(t, failure.Steps, 1)
+	require.Equal(t, "orders", failure.Steps[0].Covers.Table)
+	require.Equal(t, engine.Phase("data"), failure.Steps[0].Phase)
+	var toolErr *siphon.ToolError
+	require.ErrorAs(t, err, &toolErr)
+	require.Contains(t, toolErr.Stderr, "no column nope")
+
+	statuses := map[engine.Status]int{}
+	for _, step := range result.Steps {
+		statuses[step.Status]++
+	}
+	require.Equal(t, 1, statuses[engine.StatusFailed])
+	require.Zero(t, statuses[engine.StatusSkipped], "nothing comes after the orders data that depends on it")
+	dst, _ := s.server.Get("dst")
+	require.Len(t, dst.Tables["customers"].Rows, 50)
+	require.Empty(t, dst.Tables["orders"].Rows)
+}
+
+// A load that quotes the statement it failed on, rows and all, is reduced
+// by the engine before the error is reported.
+func TestTransfer_ToolErrorsAreReduced(t *testing.T) {
+	t.Parallel()
+	s := newStack(t)
+	s.server.Put("src", fakeengine.Shop())
+	dst := fakeengine.Shop()
+	delete(dst.Tables, "customers")
+	s.server.Put("dst", dst)
+	ctx := context.Background()
+
+	// Rows appended into tables that hold them already.
+	job, err := s.client.PrepareTransfer(ctx, siphon.TransferRequest{
+		From: s.target("src", "src"), To: siphon.ToDatabase{Target: s.target("dst", "dst")},
+		Content: engine.ContentDataAppend, Selection: siphon.Objects{Tables: []string{"orders"}},
+	})
+	require.NoError(t, err)
+	defer func() { _ = job.Close() }()
+	_, err = job.Run(ctx, nil)
+	require.ErrorIs(t, err, siphon.ErrTransferFailed)
+	require.ErrorContains(t, err, "duplicate key 1 in orders")
+	require.NotContains(t, err.Error(), "in statement", "the statement and its row are not in the error")
+
+	// Rows into a table that is not there are refused before anything runs.
+	_, err = s.client.PrepareTransfer(ctx, siphon.TransferRequest{
+		From: s.target("src", "src"), To: siphon.ToDatabase{Target: s.target("dst", "dst")},
+		Content: engine.ContentDataReplace, Selection: siphon.Objects{Tables: []string{"customers"}},
+	})
+	require.ErrorIs(t, err, siphon.ErrNoSuchObject)
+}
+
+func TestTransfer_AMissingToolIsANoticeUntilItRuns(t *testing.T) {
+	t.Parallel()
+	s := newStack(t, func(o *siphon.Options) {
+		o.LookPath = func(name string) (string, error) {
+			if name == fakeengine.LoadTool {
+				return "", errors.New("not installed")
+			}
+			return fakeengine.LookPath(name)
+		}
+	})
+	s.server.Put("src", fakeengine.Shop())
+	s.server.Put("dst", fakeengine.NewDB())
+	ctx := context.Background()
+	job, err := s.client.PrepareTransfer(ctx, siphon.TransferRequest{From: s.target("src", "src"), To: siphon.ToDatabase{Target: s.target("dst", "dst")}})
+	require.NoError(t, err)
+	defer func() { _ = job.Close() }()
+	require.Contains(t, job.Notices, engine.Notice{Code: siphon.NoticeToolMissing, Subject: fakeengine.LoadTool, Text: job.Notices[0].Text})
+	_, err = job.Run(ctx, nil)
+	require.ErrorIs(t, err, siphon.ErrToolNotFound)
+	dst, _ := s.server.Get("dst")
+	require.True(t, dst.IsEmpty())
+
+	// A tool path the target names is used.
+	target := s.target("dst", "dst")
+	self, err := fakeengine.LookPath(fakeengine.DumpTool)
+	require.NoError(t, err)
+	target.Tools = map[string]string{fakeengine.LoadTool: self}
+	job, err = s.client.PrepareTransfer(ctx, siphon.TransferRequest{From: s.target("src", "src"), To: siphon.ToDatabase{Target: target}})
+	require.NoError(t, err)
+	defer func() { _ = job.Close() }()
+	require.Empty(t, job.Notices)
+	_, err = job.Run(ctx, nil)
+	require.NoError(t, err)
+}
+
+func TestTransfer_IntoAServerTakesTheSourcesName(t *testing.T) {
+	t.Parallel()
+	s := newStack(t)
+	other, err := fakeengine.StartServer(fakeengine.ServerOptions{Password: password})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = other.Close() })
+	s.server.Put("shop", fakeengine.Shop())
+	ctx := context.Background()
+	server := engine.Target{Name: "other", Kind: fakeengine.Kind, Address: other.Address(), User: "app", Credential: engine.Password{Value: password}}
+
+	_, err = s.client.PrepareTransfer(ctx, siphon.TransferRequest{From: s.target("src", "shop"), To: siphon.ToDatabase{Target: server}})
+	require.ErrorIs(t, err, siphon.ErrNoSuchDatabase)
+	require.ErrorContains(t, err, "other has no database shop (it can be created)")
+
+	job, err := s.client.PrepareTransfer(ctx, siphon.TransferRequest{From: s.target("src", "shop"), To: siphon.ToDatabase{Target: server, CreateDatabase: true}})
+	require.NoError(t, err)
+	defer func() { _ = job.Close() }()
+	require.Equal(t, []siphon.Action{{Kind: siphon.ActionCreateDatabase, Subject: "shop", Text: "database shop does not exist on other and will be created"}}, job.Pending)
+	_, ok := other.Get("shop")
+	require.False(t, ok, "preparing makes nothing")
+	result, err := job.Run(ctx, nil)
+	require.NoError(t, err)
+	require.Equal(t, siphon.NoticeCreatedDatabase, result.Notices[len(result.Notices)-1].Code)
+	created, ok := other.Get("shop")
+	require.True(t, ok)
+	require.Equal(t, "utf8mb4", created.Charset, "made like the source")
+	require.Len(t, created.Tables["order_items"].Rows, 1200)
+}
+
+func TestTransfer_DefinersAndKinds(t *testing.T) {
+	t.Parallel()
+	s := newStack(t)
+	s.server.Put("src", fakeengine.Shop())
+	s.server.Put("dst", fakeengine.NewDB())
+	s.server.Put("kept", fakeengine.NewDB())
+	ctx := context.Background()
+	run := func(req siphon.TransferRequest) {
+		t.Helper()
+		job, err := s.client.PrepareTransfer(ctx, req)
+		require.NoError(t, err)
+		defer func() { _ = job.Close() }()
+		_, err = job.Run(ctx, nil)
+		require.NoError(t, err)
+	}
+
+	// Only views, in a step of their own.
+	run(siphon.TransferRequest{From: s.target("src", "src"), To: siphon.ToDatabase{Target: s.target("dst", "dst")},
+		Selection: siphon.Only{Kinds: []siphon.ObjectKind{siphon.KindViews}}})
+	dst, _ := s.server.Get("dst")
+	require.Empty(t, dst.Tables)
+	require.Len(t, dst.Views, 1)
+	require.Empty(t, dst.Views["order_totals"].Definer, "definers are stripped unless kept")
+
+	run(siphon.TransferRequest{From: s.target("src", "src"), To: siphon.ToDatabase{Target: s.target("kept", "kept")}, KeepDefiner: true})
+	kept, _ := s.server.Get("kept")
+	require.Equal(t, fakeengine.ShopDefiner, kept.Views["order_totals"].Definer)
+	require.Equal(t, fakeengine.ShopDefiner, kept.Routines["cancel_order"].Definer)
+}
+
+func TestTransfer_Interrupted(t *testing.T) {
+	t.Parallel()
+	s := newStack(t)
+	s.server.Put("src", fakeengine.Shop())
+	s.server.Put("dst", fakeengine.NewDB())
+	ctx, cancel := context.WithCancel(context.Background())
+	job, err := s.client.PrepareTransfer(ctx, siphon.TransferRequest{From: s.target("src", "src"), To: siphon.ToDatabase{Target: s.target("dst", "dst")}})
+	require.NoError(t, err)
+	defer func() { _ = job.Close() }()
+	cancel()
+	result, err := job.Run(ctx, nil)
+	require.ErrorIs(t, err, context.Canceled)
+	for _, step := range result.Steps {
+		require.Equal(t, engine.StatusSkipped, step.Status)
+	}
+}
+
+// A file engine's target is a path in the runtime, and the database is
+// made where it is when it is missing.
+func TestTransfer_FileEngine(t *testing.T) {
+	t.Parallel()
+	sb := sandbox.NewSandbox(t, nil)
+	rt := sb.Runtime()
+	client, err := siphon.New(siphon.Options{
+		Runtime: rt, Engines: []engine.Engine{fakeengine.New(fakeengine.Options{Files: true})},
+		Connector: connect.Direct(rt, nil), LookPath: fakeengine.LookPath,
+	})
+	require.NoError(t, err)
+	host, err := rt.HostPath("/data/src.fake")
+	require.NoError(t, err)
+	require.NoError(t, fakeengine.WriteFile(host, fakeengine.Shop()))
+	src := engine.Target{Name: "src", Kind: fakeengine.FileKind, Address: engine.Address{Path: "/data/src.fake"}}
+	dst := engine.Target{Name: "dst", Kind: fakeengine.FileKind, Address: engine.Address{Path: "/data/new/dst.fake"}}
+
+	ctx := context.Background()
+	job, err := client.PrepareTransfer(ctx, siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst}})
+	require.NoError(t, err)
+	require.Len(t, job.Pending, 1)
+	require.Equal(t, 1, job.Jobs, "a file has one writer")
+	_, err = rt.Stat("/data/new/dst.fake", false)
+	require.Error(t, err, "preparing made nothing")
+	_, err = job.Run(ctx, nil)
+	require.NoError(t, err)
+	require.NoError(t, job.Close())
+	dstHost, err := rt.HostPath("/data/new/dst.fake")
+	require.NoError(t, err)
+	db, err := fakeengine.ReadFile(dstHost)
+	require.NoError(t, err)
+	require.Len(t, db.Tables["orders"].Rows, 400)
+}
+
