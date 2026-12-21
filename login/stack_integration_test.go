@@ -75,6 +75,19 @@ func serve(t *testing.T, handshake Handshake, address, socketName, user, passwor
 	}
 }
 
+// failed waits until at least n failures are collected and returns them.
+// A connection's failure is told to the proxy's onError after the client
+// was told, so it may not be there yet when the client's tool has exited.
+func failed(t *testing.T, failures func() []string, n int) []string {
+	t.Helper()
+	var got []string
+	require.Eventually(t, func() bool {
+		got = append(got, failures()...)
+		return len(got) >= n
+	}, 10*time.Second, 10*time.Millisecond, "waiting for %d failure(s)", n)
+	return got
+}
+
 // tool runs a client tool with an environment that holds no password, and
 // returns its standard output.
 func tool(t *testing.T, env []string, name string, args ...string) (string, error) {
@@ -246,7 +259,7 @@ func TestMariaDB_AWrongPasswordIsTheServersRefusal(t *testing.T) {
 			_, err := tool(t, nil, "mariadb", mariadb(socket, "-e", "SELECT 1")...)
 			require.ErrorContains(t, err, "Access denied for user 'siphon'")
 			require.NotContains(t, err.Error(), "wrong")
-			require.Len(t, failures(), 1)
+			require.Len(t, failed(t, failures, 1), 1)
 
 			// The Go driver gets the same refusal.
 			db, err := sql.Open("mysql", "whoever@unix("+socket+")/shop")
@@ -336,7 +349,7 @@ func TestPostgres_OnlyTheSessionsDatabase(t *testing.T) {
 			socket, failures := serve(t, Postgres, server.name+":5432", ".s.PGSQL.5432", stackUser, stackPassword, "shop")
 			_, err := tool(t, nil, "psql", "-X", "-At", "-c", "SELECT 1", pgTarget(socket, "postgres"))
 			require.ErrorContains(t, err, `this session is for the database "shop", not "postgres"`)
-			require.Len(t, failures(), 1)
+			require.Len(t, failed(t, failures, 1), 1)
 
 			socket, failures = serve(t, Postgres, server.name+":5432", ".s.PGSQL.5432", stackUser, stackPassword, "")
 			out, err := tool(t, nil, "psql", "-X", "-At", "-c", "SELECT current_database()", pgTarget(socket, "postgres"))
@@ -344,7 +357,7 @@ func TestPostgres_OnlyTheSessionsDatabase(t *testing.T) {
 			require.Equal(t, "postgres\n", out)
 			_, err = tool(t, nil, "psql", "-X", "-At", "-c", "SELECT 1", pgTarget(socket, "shop"))
 			require.ErrorContains(t, err, `this session is for the database "postgres"`)
-			require.Len(t, failures(), 1)
+			require.Len(t, failed(t, failures, 1), 1)
 		})
 	}
 }
@@ -376,7 +389,7 @@ func TestPostgres_AWrongPasswordIsTheServersRefusal(t *testing.T) {
 			_, err := tool(t, nil, "psql", "-X", "-c", "SELECT 1", pgTarget(socket, "shop"))
 			require.ErrorContains(t, err, `password authentication failed for user "siphon"`)
 			require.NotContains(t, err.Error(), "wrong")
-			require.Len(t, failures(), 1)
+			require.Len(t, failed(t, failures, 1), 1)
 
 			// The Go driver gets the same refusal, as the server's error.
 			_, err = pgx.Connect(context.Background(), pgTarget(socket, "shop")+" sslmode=disable")

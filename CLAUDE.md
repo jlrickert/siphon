@@ -614,6 +614,9 @@ has logged in to the database itself. Things to keep true:
   user's files: `pgConnString` names every key a `PG*` variable could set,
   and `pgServerConfig` sets every field again. A `PGSERVICE` that names no
   service is the one thing that still fails it.
+- The PostgreSQL login calls `SyncConn` before `Hijack`: pgconn starts a
+  background read when a write is slow, and a conn taken over with that
+  read still pending loses the server's next reply to it.
 - `secret.Entry` leaves its password out of JSON; only the vault's own
   stored form writes it.
 - Session sockets are in a new 0700 directory under `/tmp`, made with the

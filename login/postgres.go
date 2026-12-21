@@ -65,6 +65,14 @@ func Postgres(ctx context.Context, client net.Conn, s Server) (net.Conn, error) 
 		pgRefuse(client, err)
 		return nil, fmt.Errorf("postgres: logging in: %w", err)
 	}
+	// pgconn may have left a background read of the server in progress
+	// (it starts one when a write is slow); taken over as it is, the conn
+	// would lose the server's next reply to that read. SyncConn ends it.
+	if err := conn.SyncConn(ctx); err != nil {
+		_ = conn.Close(ctx)
+		pgRefuse(client, err)
+		return nil, fmt.Errorf("postgres: logging in: %w", err)
+	}
 	server, err := conn.Hijack()
 	if err != nil {
 		return nil, err
