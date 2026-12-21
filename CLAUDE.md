@@ -10,11 +10,11 @@ restore, for MariaDB, PostgreSQL and SQLite. It is being rebuilt on the
 stack, the checks, the contracts in `engine/`, reading the configuration
 (`config/`), SSH hops (`transport/`), the vault, the login proxy and
 the password agent (`secret/`, `login/`, `agent/`), which no command uses
-yet, the library's core (ping, inspect, query and transfer), proven
-on a fake engine and run by the SQLite engine (`engine/sqlite/`), and the
-MariaDB engine (`engine/mariadb/`); **no other real engine and no command
-for them is written yet**. This file describes only what exists in the
-tree. Update it when code lands, never ahead of it.
+yet, the library's core (ping, inspect, query, transfer, backup and
+restore), proven on a fake engine and run by the SQLite engine
+(`engine/sqlite/`), and the MariaDB engine (`engine/mariadb/`); **no other
+real engine and no command for them is written yet**. This file describes
+only what exists in the tree. Update it when code lands, never ahead of it.
 
 ## Branches
 
@@ -81,7 +81,9 @@ and a password agent for all three engines. It is there to read.
 | `secret/` | The vault, format 2: entries (`Entry`: a password, the `Binding` it may be used for, and a `Policy`) under one passphrase, as bytes in and out (argon2id, XChaCha20-Poly1305). No file I/O. |
 | `login/` | Logs in to a server for a client that holds no password: the PostgreSQL and MariaDB handshakes, and `Serve`, which serves them on a listener. |
 | `agent/` | The password agent: `Keyring` (the unlocked vault), `Decide` (the policy), a queue of requests waiting, sessions served with `login`, the audit log, and the HTTP protocol on its socket. `Client` is the other side. `DefaultApprover` asks with a dialog on a Mac and at the agent's terminal. |
-| `siphon.go`, `inspect.go`, `query.go`, `transfer.go`, `selection.go`, `database.go`, `errors.go` | The library (package `siphon`): `New(Options)` gives a `Client` with `Ping`, `Inspect`, `Query` and `PrepareTransfer`, which returns a `*Job` (`Steps`, `Notices`, `Pending`) to `Run` once and `Close`. Requests are sum types (`Destination` is `ToDatabase` or `ToFile`; `Selection` is `Objects` or `Only`); `Rows` filters rows. Errors are `*OpError` around sentinels (`ErrNoSuchDatabase`, `ErrReadOnly`, `ErrSameDatabase`, ...); a run that fails wraps `ErrTransferFailed` and a `*Failure`. |
+| `siphon.go`, `inspect.go`, `query.go`, `transfer.go`, `selection.go`, `database.go`, `errors.go` | The library (package `siphon`): `New(Options)` gives a `Client` with `Ping`, `Inspect`, `Query` and `PrepareTransfer`, which returns a `*Job` (`Steps`, `Notices`, `Pending`, `Recovery`) to `Run` once and `Close`. Requests are sum types (`Destination` is `ToDatabase` or `ToFile`; `Selection` is `Objects` or `Only`); `Rows` filters rows. Errors are `*OpError` around sentinels (`ErrNoSuchDatabase`, `ErrReadOnly`, `ErrSameDatabase`, ...); a run that fails wraps `ErrTransferFailed` and a `*Failure`. |
+| `backup.go`, `restore.go`, `units.go`, `plan.go` | Backups in the library: `PrepareBackup` (a `*BackupJob`), `PrepareRestore` (a `*RestoreJob`), `VerifyBackup`, `ListBackups`, `ExtractBackup`, and a transfer's recovery backup (`prepareRecovery`, over the destination's own link). `unitSink` and `unitSource` are the `job.Sink` and `job.Source` of a backup's files; `restoreUnits` is what a restore's `Selection` keeps. `plan.go` reads a source for a transfer and a backup alike (`openSource`, `planSource`). |
+| `archive/` | The backup format: `Manifest` (format 2) and its `Unit`s with their `engine.Coverage`, `Create`, `CreateUnit`, `WriteManifest`, `ReadManifest`, `OpenUnit`, `Verify`, `List`, `Extract`, and `Compression`, the one place siphon compresses (a dump into a `.gz` or `.zst` file too). |
 | `engine/sqlite/` | The SQLite engine (`New()`): a session on the file through `modernc.org/sqlite` (`sqlite.go`), one statement at a time by SQLite's own rule (`countStatements`, `query.go`), and the pure planner over the `sqlite3` shell (`planner.go`), with `Facts` gathered first. |
 | `engine/filter.go`, `chunk.go`, `excerpt.go` | Helpers engines share: `RowFilter.Render` and `SelectTail` (a `Rows` filter as SQL in an engine's `FilterSyntax`), `SplitRange` (key ranges for chunks, at most `MaxChunks`), `Excerpt` (a tool's error cut down). |
 | `proc/` | Running client programs: `Find` (a target's override, else the injected `LookFunc`; by the tool's name, then its aliases), `Prepare` (a `ToolCall` with `{file:...}` refs made paths), `Pipe.Run` (source into sink, through an optional rewrite, counting bytes), `Output`, `ToolError` (program, exit, stderr tail). |
@@ -266,6 +268,60 @@ load tool. Things to keep true about `engine/sqlite/`:
   notice (`charset-not-kept`, `collation-not-kept`). It does not look the
   names up first: 11.x lists `utf8mb4_uca1400_ai_ci` in no `COLLATIONS`
   row.
+
+## Backups
+
+A backup is a directory (`archive/`): `units/NNNN-phase-table.sql.zst`, one
+file per step of the plan that read the source, and `manifest.json`, which
+lists them in the order they are restored, with each file's size and
+SHA-256 as stored, what it covers (`engine.Coverage`), its `Cleanup`, and
+the source's engine, server version and database, its tables, and its row
+filters when it is partial. Things to keep true:
+
+- The manifest is written last, whole (`AtomicWriteFile`). A directory
+  without one is not a backup (`ErrNotBackup`), and `List` leaves it out.
+  A backup that fails, is interrupted or cannot write its manifest is
+  removed (`ErrBackupFailed`, with the `*Failure` when steps failed).
+- A backup is written only into a directory that does not exist
+  (`ErrBackupExists`): refused when preparing, and `archive.Create` makes it
+  without parents so two runs cannot share one. Preparing makes nothing;
+  the directory is 0700 and its files 0600.
+- `PrepareRestore` reads the manifest and verifies every file before it
+  connects to anything (`ErrCorrupt`), and refuses a destination that holds
+  any table, view, routine or event unless `Force` (`ErrNotEmpty`). A
+  server target without a database takes the backup's.
+- Restoring part of a backup keeps the units whose coverage names the
+  tables chosen; views, routines and events are each one unit, kept whole or
+  not at all, and when tables are named only when asked for (`IncludeYes`).
+  A restore's `Only` keeps the units of those kinds. A backup with a
+  `CoverAll` unit (a snapshot, PostgreSQL's definitions) is restored whole
+  or not at all (`ErrRestoreWhole`).
+- Paths in a manifest are data. `ReadManifest` refuses any unit file that
+  is not inside `units/`, named twice, or covers an unknown kind, and
+  opening a unit refuses one that leads out of the backup through a link or
+  is not a regular file. A format other than 2 is refused, not read.
+- Unit files are read as streams through `rt.HostPath` and the `os`
+  package: the runtime reads a file only whole, and a unit can exceed
+  memory. That is the exception to the runtime rule; everything else in
+  `archive` goes through the runtime.
+- Definers are stripped when the backup is taken (unless `KeepDefiner`),
+  not when it is restored. A step's prologue and rewrite go into its file,
+  so a restore only loads files.
+- A backup that lacks objects or rows of its source is marked `Partial`,
+  with its filters, and a restore of it says so (`backup-partial`), and
+  that the backup is of a newer server when it is (`older-server`).
+- Compression is `archive.Compression` and nothing else: unit files, and a
+  transfer into a `.gz` or `.zst` file (`ForFile`).
+- A transfer with `RecoveryDir` backs up first what its destination would
+  lose: the tables and views of the same names with their triggers, and its
+  routines or events when those are replaced. It reads over the link the
+  transfer already opened to the destination, so an agent is not asked
+  again, and it strips definers like any backup. It is skipped, and its
+  directory not looked at, when there is nothing to lose (`recovers`, and
+  `Job.Recovery` nil): the destination holds none of them or is missing,
+  is a file, or rows are only appended. A recovery backup that fails stops
+  the transfer before anything is written.
+- Backups are not named here: the caller gives the directory.
 
 ## Configuration
 
@@ -476,6 +532,7 @@ mise run verify            # build, lint (go vet + golangci-lint), unit tests wi
 mise run outdated          # what has a newer release
 mise run test              # unit tests, with the race detector
 go test ./internal/conformance/ -run TestConformance_FakeServer -v  # shared cases, fake engine
+go test ./ -run 'TestBackup|TestRestore' -v  # backups on the fake engine
 go test ./cli/ -run TestRun_Version -v   # one test
 stack/stack.sh run go test -race -tags integration -count=1 ./engine/mariadb/...  # MariaDB on the stack
 mise run stack             # build and start the development stack
@@ -564,6 +621,14 @@ Things to keep true about the stack:
 - A behaviour every engine shares is a case in `internal/conformance/`, not
   a test of one engine. `Run` takes a `Harness` (a client, the engine, and
   targets that are seeded, empty and missing), so it is tied to no engine.
+  The harness names a test's databases after it (`Name`, which keeps a
+  hash of a long name, so cases whose names differ only in the middle do
+  not share one); a case that needs a second seeded or empty database makes
+  it in a subtest (`step`). Backups go in the test's `t.TempDir()`. The
+  backup cases: a round trip, some tables and a partial backup, a snapshot
+  restored whole, a tampered backup refused before connecting, a database
+  that is not empty refused, a missing database made, and a transfer's
+  recovery backup.
 - `engine/mariadb`'s planner is tested on the commands it produces, with
   `Facts` given directly (`plan_test.go`). Its integration tests make
   databases of their own on `maria-src` and `maria-dst`, named after the
@@ -578,5 +643,8 @@ Things to keep true about the stack:
   routines, rows only, `KeepDefiner` (as root), facts, read-only queries, created databases, the `app` fixture's
   definitions compared, both SSH carriers through `remote`, and sessions
   served by `login` as the agent serves them.
+- Backups are tested on the fake engine (`backup_test.go`); what a restore
+  keeps of a manifest written by hand (`restore_units_test.go`), and the
+  format on its own in the sandbox (`archive/archive_test.go`).
 - Tests that pipe programs use `/bin/sh` and are built only off windows
   (`//go:build !windows`).
