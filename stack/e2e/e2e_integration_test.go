@@ -268,39 +268,41 @@ func newHome(t *testing.T, password string, dst map[string][]string) *home {
 
 // runtime is a process of the person's: a runtime on the machine's files,
 // whose environment names the vault and the agent's socket and nothing
-// else of siphon's, on the machine's clock.
-func (h *home) runtime(out, errOut io.Writer) *toolkit.Runtime {
-	h.t.Helper()
+// else of siphon's, on the machine's clock. t is the test that runs it: a
+// subtest's own, never its parent's, so a failure stops the right one.
+func (h *home) runtime(t *testing.T, out, errOut io.Writer) *toolkit.Runtime {
+	t.Helper()
 	rt, err := toolkit.NewTestRuntime("", h.dir, "root")
-	require.NoError(h.t, err)
+	require.NoError(t, err)
 	// The machine's clock: the agent's waits run out by it.
-	require.NoError(h.t, rt.SetClock(clock.OsClock{}))
-	require.NoError(h.t, rt.Set("PATH", os.Getenv("PATH")))
-	require.NoError(h.t, rt.Set(ops.EnvVault, filepath.Join(h.dir, "vault")))
-	require.NoError(h.t, rt.Set(ops.EnvAgentSocket, h.socket))
-	require.NoError(h.t, rt.SetStream(&toolkit.Stream{In: &bytes.Buffer{}, Out: out, Err: errOut}))
+	require.NoError(t, rt.SetClock(clock.OsClock{}))
+	require.NoError(t, rt.Set("PATH", os.Getenv("PATH")))
+	require.NoError(t, rt.Set(ops.EnvVault, filepath.Join(h.dir, "vault")))
+	require.NoError(t, rt.Set(ops.EnvAgentSocket, h.socket))
+	require.NoError(t, rt.SetStream(&toolkit.Stream{In: &bytes.Buffer{}, Out: out, Err: errOut}))
 	return rt
 }
 
-// run runs one siphon command line, and keeps what it printed. Only the
-// options given can answer a prompt; without them there is no terminal.
-func (h *home) run(opts []cli.Option, args ...string) (string, string, error) {
-	h.t.Helper()
+// run runs one siphon command line for test t, and keeps what it printed.
+// Only the options given can answer a prompt; without them there is no
+// terminal.
+func (h *home) run(t *testing.T, opts []cli.Option, args ...string) (string, string, error) {
+	t.Helper()
 	var out, errOut bytes.Buffer
-	rt := h.runtime(&out, &errOut)
-	err := cli.Run(testContext(h.t), rt, build, append([]string{"--config", h.config}, args...), append([]cli.Option{cheapVault}, opts...)...)
+	rt := h.runtime(t, &out, &errOut)
+	err := cli.Run(testContext(t), rt, build, append([]string{"--config", h.config}, args...), append([]cli.Option{cheapVault}, opts...)...)
 	h.mu.Lock()
 	h.printed = append(h.printed, out.String(), errOut.String())
 	h.mu.Unlock()
-	require.NotContains(h.t, out.String()+errOut.String(), h.password, "siphon %s printed the password", strings.Join(args, " "))
+	require.NotContains(t, out.String()+errOut.String(), h.password, "siphon %s printed the password", strings.Join(args, " "))
 	return out.String(), errOut.String(), err
 }
 
-// ok runs a command that must succeed.
-func (h *home) ok(args ...string) string {
-	h.t.Helper()
-	out, errOut, err := h.run(nil, args...)
-	require.NoError(h.t, err, "siphon %s\n%s", strings.Join(args, " "), errOut)
+// ok runs a command for test t that must succeed.
+func (h *home) ok(t *testing.T, args ...string) string {
+	t.Helper()
+	out, errOut, err := h.run(t, nil, args...)
+	require.NoError(t, err, "siphon %s\n%s", strings.Join(args, " "), errOut)
 	return out
 }
 
@@ -324,14 +326,14 @@ func terminal(replies ...string) cli.Option {
 func (h *home) startAgent(ask *approver) *syncBuffer {
 	h.t.Helper()
 	log := &syncBuffer{}
-	rt := h.runtime(log, log)
+	rt := h.runtime(h.t, log, log)
 	done := make(chan error, 1)
 	go func() {
 		done <- cli.Run(context.Background(), rt, build, []string{"--config", h.config, "agent", "run", "--wait", agentWait.String()},
 			cheapVault, cli.WithApprover(ask), cli.WithHarden(func() error { return nil }))
 	}()
 	h.t.Cleanup(func() {
-		_, _, _ = h.run(nil, "agent", "stop")
+		_, _, _ = h.run(h.t, nil, "agent", "stop")
 		select {
 		case err := <-done:
 			require.NoError(h.t, err)
@@ -340,7 +342,7 @@ func (h *home) startAgent(ask *approver) *syncBuffer {
 		}
 	})
 	require.Eventually(h.t, func() bool {
-		_, _, err := h.run(nil, "agent", "status")
+		_, _, err := h.run(h.t, nil, "agent", "status")
 		return err == nil
 	}, 15*time.Second, 25*time.Millisecond, "the agent did not start: %s", log.String())
 	return log
@@ -545,7 +547,7 @@ func TestEndToEnd(t *testing.T) {
 			if side == "src" {
 				args = append(args, "--policy", "allow")
 			}
-			out, errOut, err := h.run([]cli.Option{terminal(append(replies, password)...)}, args...)
+			out, errOut, err := h.run(t, []cli.Option{terminal(append(replies, password)...)}, args...)
 			require.NoError(t, err, errOut)
 			require.Contains(t, out, "Kept "+name)
 		}
@@ -556,7 +558,7 @@ func TestEndToEnd(t *testing.T) {
 
 	ask := &approver{}
 	agentLog := h.startAgent(ask)
-	_, _, err = h.run([]cli.Option{terminal(vaultPassphrase)}, "agent", "unlock")
+	_, _, err = h.run(t, []cli.Option{terminal(vaultPassphrase)}, "agent", "unlock")
 	require.NoError(t, err)
 
 	w := watch(password)
@@ -564,47 +566,47 @@ func TestEndToEnd(t *testing.T) {
 		src, dst := e.name+"-src", e.name+"-dst"
 		copyDB, restored := databases[e.name][0], databases[e.name][1]
 		t.Run(e.name, func(t *testing.T) {
-			out := h.ok("conn", "test", src, dst)
+			out := h.ok(t, "conn", "test", src, dst)
 			require.Equal(t, 2, strings.Count(out, " ok "), out)
 
-			out = h.ok("inspect", src)
+			out = h.ok(t, "inspect", src)
 			for _, table := range []string{"customers", "orders", "order_items", "products"} {
 				require.Contains(t, out, table)
 			}
 
-			sourceRows := count(t, h.ok("sql", src, "SELECT COUNT(*) AS n FROM order_items", "--format", "csv"))
+			sourceRows := count(t, h.ok(t, "sql", src, "SELECT COUNT(*) AS n FROM order_items", "--format", "csv"))
 			require.Positive(t, sourceRows, "the seed is loaded (mise run seed)")
 
-			out = h.ok("transfer", "--from", src, "--to", dst+":"+copyDB, "--create-database")
+			out = h.ok(t, "transfer", "--from", src, "--to", dst+":"+copyDB, "--create-database")
 			require.Contains(t, out, "Copied "+src+" into "+dst)
-			require.Equal(t, sourceRows, count(t, h.ok("sql", dst+":"+copyDB, "SELECT COUNT(*) AS n FROM order_items", "--format", "csv")))
+			require.Equal(t, sourceRows, count(t, h.ok(t, "sql", dst+":"+copyDB, "SELECT COUNT(*) AS n FROM order_items", "--format", "csv")))
 
-			h.ok("backup", "create", "--from", dst+":"+copyDB, "--name", e.name+"-copy")
-			require.Contains(t, h.ok("backup", "list"), e.name+"-copy")
-			h.ok("backup", "verify", e.name+"-copy")
+			h.ok(t, "backup", "create", "--from", dst+":"+copyDB, "--name", e.name+"-copy")
+			require.Contains(t, h.ok(t, "backup", "list"), e.name+"-copy")
+			h.ok(t, "backup", "verify", e.name+"-copy")
 
-			h.ok("restore", "--from", e.name+"-copy", "--to", dst+":"+restored, "--create-database")
-			require.Equal(t, sourceRows, count(t, h.ok("sql", dst+":"+restored, "SELECT COUNT(*) AS n FROM order_items", "--format", "csv")))
+			h.ok(t, "restore", "--from", e.name+"-copy", "--to", dst+":"+restored, "--create-database")
+			require.Equal(t, sourceRows, count(t, h.ok(t, "sql", dst+":"+restored, "SELECT COUNT(*) AS n FROM order_items", "--format", "csv")))
 
 			// A no from the person at the agent fails the command cleanly:
 			// an error that says so, and nothing done.
 			ask.sayNo(true)
 			defer ask.sayNo(false)
-			out, errOut, err := h.run(nil, "transfer", "--from", src, "--to", dst+":"+copyDB, "--no-backup", "--json")
+			out, errOut, err := h.run(t, nil, "transfer", "--from", src, "--to", dst+":"+copyDB, "--no-backup", "--json")
 			require.Error(t, err)
 			require.Contains(t, out, `"ok": false`)
 			require.Contains(t, out, `"code": "agent-refused"`, out)
 			require.NotContains(t, errOut, "panic")
 			require.NotContains(t, out+errOut, "Copied")
 
-			out, errOut, err = h.run(nil, "conn", "test", dst)
+			out, errOut, err = h.run(t, nil, "conn", "test", dst)
 			require.Error(t, err)
 			require.NotContains(t, out, " ok ")
 			require.Contains(t, out+errOut, "refused")
 			ask.sayNo(false)
 
 			// The source was never asked about: its entry allows.
-			require.Equal(t, sourceRows, count(t, h.ok("sql", dst+":"+copyDB, "SELECT COUNT(*) AS n FROM order_items", "--format", "csv")))
+			require.Equal(t, sourceRows, count(t, h.ok(t, "sql", dst+":"+copyDB, "SELECT COUNT(*) AS n FROM order_items", "--format", "csv")))
 		})
 	}
 	w.finish(t)
@@ -618,9 +620,9 @@ func TestEndToEnd(t *testing.T) {
 	}
 	require.Contains(t, joined, "siphon transfer", "the question says what asked, in its own words")
 
-	_, _, err = h.run(nil, "agent", "lock")
+	_, _, err = h.run(t, nil, "agent", "lock")
 	require.NoError(t, err)
-	out, errOut, err := h.run(nil, "conn", "test", "maria-src", "--json")
+	out, errOut, err := h.run(t, nil, "conn", "test", "maria-src", "--json")
 	require.Error(t, err, "a locked agent logs nobody in")
 	require.Contains(t, out, `"code": "agent-timeout"`, out)
 	require.Contains(t, out, "the agent is locked")
