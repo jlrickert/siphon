@@ -2,11 +2,13 @@ package transport
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/jlrickert/cli-toolkit/sandbox"
 	"github.com/jlrickert/cli-toolkit/toolkit"
@@ -124,4 +126,22 @@ func sshProgram(t *testing.T) string {
 		t.Skip("no ssh program here")
 	}
 	return path
+}
+
+// requireHalfClose sends a message, says that nothing more will be sent,
+// and expects the whole answer, then the end of the stream. The far end is
+// the echo server, which answers what it read and closes once it reads the
+// end. A connection that closed both directions at CloseWrite loses the
+// answer and fails this.
+func requireHalfClose(t *testing.T, conn net.Conn) {
+	t.Helper()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+	_, err := conn.Write([]byte("last"))
+	require.NoError(t, err)
+	half, ok := conn.(interface{ CloseWrite() error })
+	require.True(t, ok, "%T cannot half-close", conn)
+	require.NoError(t, half.CloseWrite())
+	answer, err := io.ReadAll(conn)
+	require.NoError(t, err, "the answer is read after the end was sent")
+	require.Equal(t, "echo: last", string(answer))
 }

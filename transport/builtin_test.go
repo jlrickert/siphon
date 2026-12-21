@@ -4,6 +4,7 @@ package transport
 
 import (
 	"context"
+	"io"
 	"net"
 	"path/filepath"
 	"strconv"
@@ -335,27 +336,64 @@ func TestBuiltin_RefusedThroughTheToolSocketIsExplained(t *testing.T) {
 	require.Contains(t, hop.Diagnostic(), "refused to open localhost:9")
 }
 
-// A tool that is done sending gets the rest of its answer: the end of one
-// direction is passed on without ending the other.
-func TestBuiltin_ToolSocketHalfClose(t *testing.T) {
+// A connection that is done sending still gets its answer, through Dial
+// and through a tool socket alike.
+func TestBuiltin_HalfClose(t *testing.T) {
 	t.Parallel()
 	f := newSSHFixture(t)
 	hop := f.openBuiltinHop(t, f.far)
-	socket, err := hop.ToolSocket("")
-	require.NoError(t, err)
 
-	conn, err := net.Dial("unix", socket)
+	conn, err := hop.Dial(context.Background())
 	require.NoError(t, err)
 	defer func() { _ = conn.Close() }()
+	requireHalfClose(t, conn)
+
+	socket, err := hop.ToolSocket("")
+	require.NoError(t, err)
+	tool, err := net.Dial("unix", socket)
+	require.NoError(t, err)
+	defer func() { _ = tool.Close() }()
+	requireHalfClose(t, tool)
+}
+
+// Each direction of siphon's own client's connection ends on its own, as
+// on a socket. The channel here is one end of a socket pair.
+func TestChannelConn_EachDirectionEndsOnItsOwn(t *testing.T) {
+	t.Parallel()
+	ours, theirs, err := socketPair()
+	require.NoError(t, err)
+	channel, err := net.FileConn(ours)
+	require.NoError(t, err)
+	_ = ours.Close()
+	far, err := net.FileConn(theirs)
+	require.NoError(t, err)
+	_ = theirs.Close()
+	defer func() { _ = far.Close() }()
+
+	conn := newChannelConn(channel)
+	defer func() { _ = conn.Close() }()
 	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
-	_, err = conn.Write([]byte("last"))
+	require.NoError(t, far.SetDeadline(time.Now().Add(5*time.Second)))
+
+	// The far end is done sending: Read ends, Write does not.
+	_, err = far.Write([]byte("answer"))
 	require.NoError(t, err)
-	// Wait for the answer before closing our side, so the echo has it.
-	buffer := make([]byte, 64)
-	n, err := conn.Read(buffer)
+	require.NoError(t, far.(*net.UnixConn).CloseWrite())
+	got, err := io.ReadAll(conn)
 	require.NoError(t, err)
-	require.Equal(t, "echo: last", string(buffer[:n]))
-	require.NoError(t, conn.(*net.UnixConn).CloseWrite())
-	_, err = conn.Read(buffer)
-	require.Error(t, err, "the far end closes once it has seen the end")
+	require.Equal(t, "answer", string(got))
+	_, err = conn.Write([]byte("still"))
+	require.NoError(t, err)
+	buffer := make([]byte, 16)
+	n, err := io.ReadFull(far, buffer[:5])
+	require.NoError(t, err)
+	require.Equal(t, "still", string(buffer[:n]))
+
+	// Now this end: the far end reads the end of the stream.
+	require.NoError(t, conn.CloseWrite())
+	rest, err := io.ReadAll(far)
+	require.NoError(t, err)
+	require.Empty(t, rest)
+	_, err = conn.Write([]byte("more"))
+	require.Error(t, err, "nothing is sent after CloseWrite")
 }

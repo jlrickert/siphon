@@ -168,6 +168,26 @@ func TestProgram_ToolSocket(t *testing.T) {
 	require.ErrorIs(t, err, ErrClosed)
 }
 
+// A connection that is done sending still gets its answer, through Dial
+// and through a tool socket alike.
+func TestProgram_HalfClose(t *testing.T) {
+	t.Parallel()
+	f := newSSHFixture(t)
+	hop := f.openProgramHop(t, f.far)
+
+	conn, err := hop.Dial(context.Background())
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	requireHalfClose(t, conn)
+
+	socket, err := hop.ToolSocket("")
+	require.NoError(t, err)
+	tool, err := net.Dial("unix", socket)
+	require.NoError(t, err)
+	defer func() { _ = tool.Close() }()
+	requireHalfClose(t, tool)
+}
+
 func TestProgram_RefusedThroughTheToolSocketIsExplained(t *testing.T) {
 	t.Parallel()
 	f := newSSHFixture(t)

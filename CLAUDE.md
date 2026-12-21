@@ -72,7 +72,7 @@ and a password agent for all three engines. It is there to read.
 | `cli/` | Cobra commands. `App` is what every command shares, made once per run. Currently `version` only. |
 | `engine/` | The contracts the rest is built against, and no behaviour: `Kind` and `Caps`; `Target` (what config resolves, plain data); `Link`, `Login`, `ToolAccess` and `Connector`; `Hopper` and `Hop` (an SSH hop); `Engine`, `Session`, `Planner`; the move model (`Spec`, `DumpPlan`, `Step`, `Coverage`, `Loader`, `Notice`) and `Event`. |
 | `config/` | The configuration file (`Config`, `ConnectionConfig`, `SSHConfig`, `TableGroup`, `Profile`), strict parsing (`ParseConfig`, `DecodeStrict`, `retiredKeys`), merging (`MergeConfig`), validation (`Validate`, problems as `*Error`), `Service` (tiers, `ProjectRoot`, `EditTier`, the backup directory and backup references), `UpdateConfig` (keeps comments), and `Resolver`, which turns a reference into an `engine.Target`. |
-| `transport/` | SSH hops: `New(rt, Options)` is the `engine.Hopper`. The ssh program's carrier (`program_unix.go`, and `mux_unix.go`, the client side of OpenSSH's multiplexing protocol), siphon's own client (`builtin.go`), what it reads from ssh configuration (`ResolveSSH`, `sshconfig.go`), tool sockets (`relay.go`), and socket directories (`sockdir.go`). |
+| `transport/` | SSH hops: `New(rt, Options)` is the `engine.Hopper`. The ssh program's carrier (`program_unix.go`, and `mux_unix.go`, the client side of OpenSSH's multiplexing protocol), siphon's own client (`builtin.go`, its connections in `channelconn.go`), what it reads from ssh configuration (`ResolveSSH`, `sshconfig.go`), tool sockets (`relay.go`), and socket directories (`sockdir.go`). |
 | `internal/sshtest/` | An SSH host in the test's own process that only forwards, to the addresses it permits, and an echo server to forward to. |
 | `internal/outdated/` | The program behind `mise run outdated`. A development tool, no part of siphon. |
 | `stack/` | Development stack: compose file, forwarding-only sshd image, the `tools` image (Go and every engine's client tools), scripts. |
@@ -207,8 +207,12 @@ port as an SSH host sees it. Things to keep true:
   (default `/tmp`, short enough for socket paths), whatever the carrier;
   each connection to it is carried like one from `Dial`, and the end of one
   direction is passed on without ending the other.
-- Siphon's own client's `Dial` returns one end of a `net.Pipe` copied to the
-  channel: an SSH channel has no deadlines, and drivers set them.
+- A connection behaves the same whichever carrier carries it. Siphon's own
+  client's `Dial` returns the channel behind two `net.Pipe`s, one per
+  direction (`channelConn`): an SSH channel has no deadlines, and drivers
+  set them, and with a pipe for each direction `CloseWrite` passes the end
+  on and still reads the answer, as the program carrier's socket does.
+  Nothing that cannot half-close is closed whole by `CloseWrite`.
 - Socket directories are made with the `os` package and the SSH host is
   dialed with `net`: the sanctioned exception to the runtime rule, since ssh
   and client tools need real, short host paths. Keys, `known_hosts` and ssh
@@ -275,7 +279,8 @@ Things to keep true about the stack:
   (`transport/*_test.go`); the program carrier's tests run the installed
   ssh program and are skipped where there is none. Socket directories go in
   a short root made for the test, which is checked to be empty after
-  `Close`.
+  `Close`. Half-close is checked on both carriers, through `Dial` and a tool
+  socket (`requireHalfClose`: write, `CloseWrite`, then read the answer).
 - `transport/transport_integration_test.go` takes both carriers through the
   stack's `remote` (its ssh config in `$SIPHON_STACK_STATE/ssh/config`, host
   `siphon-remote`) to MariaDB and PostgreSQL, with the real client tools on

@@ -118,29 +118,14 @@ func dialSSH(ctx context.Context, rt *toolkit.Runtime, settings SSHSettings, opt
 }
 
 // DialContext opens a connection to address as the SSH host reaches it. The
-// name in address is resolved there, not here.
-//
-// An SSH channel has no deadlines, and database drivers set them, to give up
-// on a server and to stop when their context ends. The connection returned
-// is therefore one end of a pipe that has them, copied to and from the
-// channel.
+// name in address is resolved there, not here. The connection is the
+// channel behind pipes (channelConn), for deadlines and half-close.
 func (c *sshClient) DialContext(ctx context.Context, address string) (net.Conn, error) {
 	channel, err := c.dialChannel(ctx, address)
 	if err != nil {
 		return nil, err
 	}
-	local, far := net.Pipe()
-	go func() {
-		_, _ = io.Copy(far, channel)
-		_ = far.Close()
-		_ = channel.Close()
-	}()
-	go func() {
-		_, _ = io.Copy(channel, far)
-		_ = channel.Close()
-		_ = far.Close()
-	}()
-	return local, nil
+	return newChannelConn(channel), nil
 }
 
 // dialChannel opens the channel itself, for a caller that only copies.

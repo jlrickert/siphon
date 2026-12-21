@@ -105,13 +105,15 @@ func (c *trackedConn) Close() error {
 	return err
 }
 
-// CloseWrite passes on that nothing more will be written, when the
-// connection under it can say so.
+// CloseWrite passes on that nothing more will be written, and the answer
+// can still be read. Both carriers' connections can do that; were one
+// handed in that cannot, this fails rather than close it whole, which would
+// lose the answer.
 func (c *trackedConn) CloseWrite() error {
 	if half, ok := c.Conn.(interface{ CloseWrite() error }); ok {
 		return half.CloseWrite()
 	}
-	return c.Conn.Close()
+	return fmt.Errorf("half-closing the connection: %w", errors.ErrUnsupported)
 }
 
 // farAddress is far as host:port, bracketed when it is IPv6.
