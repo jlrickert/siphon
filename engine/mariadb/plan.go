@@ -268,15 +268,7 @@ func (p *plan) perTable(read engine.PerTable) error {
 	}
 
 	// One step per table with triggers, however many it has.
-	var tables []string
-	seen := map[string]bool{}
-	for _, trigger := range spec.Triggers {
-		if !seen[trigger.Table] {
-			seen[trigger.Table] = true
-			tables = append(tables, trigger.Table)
-		}
-	}
-	for _, table := range tables {
+	for _, table := range triggerTables(spec.Triggers) {
 		p.add(engine.Step{
 			Phase: PhaseTriggers, Covers: engine.Coverage{Kind: engine.CoverTriggers, Table: table}, Rewrite: p.rewrite,
 			Dump: p.dump([]string{"--no-create-info", "--no-data", "--triggers", "--add-drop-trigger"}, table),
@@ -379,7 +371,11 @@ func (p *plan) snapshot() error {
 	options := []string{"--single-transaction", "--quick", "--extended-insert", "--complete-insert", "--hex-blob", "--no-autocommit"}
 	switch {
 	case len(objects) == 0:
-		// Routines or events only. Naming no table would dump them all.
+		// Triggers, routines or events, and no table. Naming no table
+		// would dump them all, and with --triggers the triggers of every
+		// table, so the tables of the triggers asked for are named, and
+		// only their triggers written.
+		objects = triggerTables(spec.Triggers)
 		options = append(options, "--no-create-info", "--no-data")
 	default:
 		if spec.Content.Structure() {
@@ -501,6 +497,21 @@ var filterSyntax = engine.FilterSyntax{
 	QuoteIdent:  quoteIdent,
 	IsInteger:   isInteger,
 	TimeLiteral: func(t time.Time) string { return "'" + t.UTC().Format("2006-01-02 15:04:05") + "'" },
+}
+
+// triggerTables returns the tables triggers are on, each once, in the
+// order of their first trigger. The dump tool writes a table's triggers
+// all together, so a table is the least a trigger can be asked for by.
+func triggerTables(triggers []engine.Trigger) []string {
+	var tables []string
+	seen := map[string]bool{}
+	for _, trigger := range triggers {
+		if !seen[trigger.Table] {
+			seen[trigger.Table] = true
+			tables = append(tables, trigger.Table)
+		}
+	}
+	return tables
 }
 
 func objectNames(objects []engine.Object) []string {

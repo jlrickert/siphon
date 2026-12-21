@@ -226,8 +226,9 @@ load tool. Things to keep true about `engine/sqlite/`:
   because they may call routines. Only data steps are `Parallel`.
 - Routines and events are dumped all together, and their `DROP`
   statements are written only with `--add-drop-table`. A snapshot of
-  routines or events alone names no table and so has `--no-create-info
-  --no-data`, or it would dump every table.
+  triggers, routines or events without tables has `--no-create-info
+  --no-data` and names only the tables of its triggers: naming none dumps
+  every table, and with `--triggers` every table's triggers.
 - One step holds every view, and the dump first creates a stand-in for
   each, so views that use each other load in any order. Its `Cleanup`
   (`dropStandIns`) drops the views still a stand-in after a load that
@@ -566,9 +567,9 @@ Things to keep true about the stack:
   the `mariadb` client, then `ANALYZE TABLE`, so row estimates decide
   chunking as they would. The shared cases get the shop alone; the objects
   fixture's trigger would fire in their rows-only cases. Beside them:
-  objects, awkward data and a split table in parallel, a snapshot, a file
-  in load order, views apart from routines, rows only, `KeepDefiner` (as
-  root), facts, read-only queries, created databases, the `app` fixture's
+  objects, awkward data and a split table in parallel, a snapshot, a
+  snapshot of some triggers, a file in load order, views apart from
+  routines, rows only, `KeepDefiner` (as root), facts, read-only queries, created databases, the `app` fixture's
   definitions compared, both SSH carriers through `remote`, and sessions
   served by `login` as the agent serves them.
 - Tests that pipe programs use `/bin/sh` and are built only off windows

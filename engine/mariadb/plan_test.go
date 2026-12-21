@@ -326,6 +326,31 @@ func TestDump_Snapshot(t *testing.T) {
 	require.ErrorContains(t, err, "needs at least one table")
 }
 
+// Triggers and no table: the dump names the triggers' tables, or it would
+// write the triggers of every table, those left out too.
+func TestDump_SnapshotOfSomeTriggers(t *testing.T) {
+	t.Parallel()
+	spec := engine.Spec{
+		Read: engine.Snapshot{},
+		Triggers: []engine.Trigger{
+			{Object: engine.Object{Name: "t1"}, Table: "orders"},
+			{Object: engine.Object{Name: "t2"}, Table: "order items"},
+			{Object: engine.Object{Name: "t3"}, Table: "orders"},
+		},
+		Routines: fullSpec().Routines,
+	}
+	plan := planFor(t, spec, nil)
+	require.Len(t, plan.Steps, 1)
+	step := plan.Steps[0]
+	require.Equal(t, engine.Coverage{Kind: engine.CoverAll}, step.Covers)
+	require.Equal(t, dumpArgs([]string{
+		"--single-transaction", "--quick", "--extended-insert", "--complete-insert", "--hex-blob", "--no-autocommit",
+		"--no-create-info", "--no-data", "--triggers", "--add-drop-trigger", "--routines",
+	}, "orders", "order items"), step.Dump.Args)
+	require.Empty(t, step.Prologue)
+	require.Empty(t, step.Cleanup)
+}
+
 func TestDump_Refusals(t *testing.T) {
 	t.Parallel()
 	src := testSrc

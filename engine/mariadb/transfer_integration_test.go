@@ -302,3 +302,25 @@ func TestTransfer_KeepDefiner(t *testing.T) {
 		require.True(t, strings.HasSuffix(d, " root@%"), d)
 	}
 }
+
+// Triggers without tables in a snapshot name no table but their own. A
+// dump that names none reads every table, and writes the triggers of
+// each, the ones left out too. Routines still come along.
+func TestTransfer_SnapshotOfSomeTriggers(t *testing.T) {
+	t.Parallel()
+	client := newClient(t)
+	srcDB := srcServer.database(t, "src", "shop", "objects")
+	execSQL(t, srcServer.open(t, "root", rootPassword, srcDB),
+		"CREATE TRIGGER trg_customers_before_insert BEFORE INSERT ON customers FOR EACH ROW SET NEW.email = LOWER(NEW.email)")
+	dstDB := dstServer.database(t, "dst", "shop")
+	src, dst := target(source, srcDB), target(destination, dstDB)
+
+	result, err := transfer(t, client, siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst}, Read: engine.Snapshot{},
+		Selection: siphon.Only{Kinds: []siphon.ObjectKind{siphon.KindTriggers, siphon.KindRoutines}, Exclude: []string{"order_items"}}})
+	requireDone(t, result, err)
+	require.Equal(t, []string{"trg_customers_before_insert"},
+		column(t, dstServer.root(t), "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ?", dstDB))
+	require.EqualValues(t, 3, queryInt(t, dstServer.root(t), "SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ?", dstDB))
+	// No table was made again or written to.
+	require.Equal(t, checksums(t, srcServer.root(t), srcDB, shopTables...), checksums(t, dstServer.root(t), dstDB, shopTables...))
+}
