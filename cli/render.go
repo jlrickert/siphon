@@ -14,7 +14,8 @@ import (
 
 // finish ends a command: the result and error of op as the versioned
 // envelope with --json, else the result as text. The error is returned
-// either way, so the run fails and says why on standard error.
+// either way, so the run fails and says why on standard error, and a run
+// that failed never prints that it was done.
 func (a *App) finish(op string, result any, err error) error {
 	out := a.Console.Out()
 	if a.asJSON {
@@ -23,7 +24,7 @@ func (a *App) finish(op string, result any, err error) error {
 	if isNil(result) {
 		return err
 	}
-	return errors.Join(a.text(out, a.Console.Err(), result), err)
+	return errors.Join(a.text(out, a.Console.Err(), result, err), err)
 }
 
 // isNil reports whether a result is missing: nil, or a nil pointer.
@@ -80,8 +81,9 @@ func writeJSON(out io.Writer, value any) error {
 }
 
 // text writes a result for a person: what was asked for on standard
-// output, notices on standard error.
-func (a *App) text(out, errOut io.Writer, result any) error {
+// output, notices on standard error. failed is the call's error: a run
+// that has one says only its notices.
+func (a *App) text(out, errOut io.Writer, result any, failed error) error {
 	switch r := result.(type) {
 	case *ops.PingResult:
 		return pingText(out, r)
@@ -90,7 +92,7 @@ func (a *App) text(out, errOut io.Writer, result any) error {
 	case *ops.ConnListResult:
 		return connListText(out, r)
 	case *ops.TransferResult:
-		return reportText(out, errOut, r.Report, func() string {
+		return reportText(out, errOut, r.Report, failed, func() string {
 			return fmt.Sprintf("Would copy %s into %s.", r.From, r.To)
 		}, func() string {
 			done := fmt.Sprintf("Copied %s into %s: %d steps, %s in %s.", r.From, r.To, len(r.Steps), sizeOf(r.Bytes), r.Elapsed)
@@ -100,17 +102,21 @@ func (a *App) text(out, errOut io.Writer, result any) error {
 			return done
 		}, recoveryPlan(r.Recovery))
 	case *ops.BackupResult:
-		return reportText(out, errOut, r.Report, func() string {
+		return reportText(out, errOut, r.Report, failed, func() string {
 			return fmt.Sprintf("Would back up %s into %s.", r.From, r.Dir)
 		}, func() string {
-			return fmt.Sprintf("Backed up %s into %s: %d files, %s, in %s.", r.From, r.Dir, len(r.Steps), sizeOf(r.Backup.Size), r.Elapsed)
+			var size int64
+			if r.Backup != nil {
+				size = r.Backup.Size
+			}
+			return fmt.Sprintf("Backed up %s into %s: %d files, %s, in %s.", r.From, r.Dir, len(r.Steps), sizeOf(size), r.Elapsed)
 		}, "")
 	case *ops.RestoreResult:
 		from := r.From
 		if r.Backup != nil {
 			from = r.Backup.Name
 		}
-		return reportText(out, errOut, r.Report, func() string {
+		return reportText(out, errOut, r.Report, failed, func() string {
 			return fmt.Sprintf("Would restore %s into %s.", from, r.To)
 		}, func() string {
 			return fmt.Sprintf("Restored %s into %s: %d steps, %s in %s.", from, r.To, len(r.Steps), sizeOf(r.Bytes), r.Elapsed)
@@ -247,10 +253,15 @@ func recoveryPlan(r *ops.Recovery) string {
 }
 
 // reportText writes how a run went: for a dry run, what it would do; else
-// what it did. Notices go to standard error first.
-func reportText(out, errOut io.Writer, r ops.Report, would, done func() string, before string) error {
+// what it did. Notices go to standard error first. A run that failed (an
+// error, or a step that failed) writes nothing more: the steps before it
+// were shown as they finished, and the error follows on standard error.
+func reportText(out, errOut io.Writer, r ops.Report, failed error, would, done func() string, before string) error {
 	for _, n := range r.Notices {
 		_, _ = fmt.Fprintf(errOut, "notice: %s\n", n.Text)
+	}
+	if failed != nil {
+		return nil
 	}
 	if !r.DryRun {
 		if len(r.Failed()) > 0 {

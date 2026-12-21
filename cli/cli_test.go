@@ -25,10 +25,16 @@ func run(t *testing.T, sb *sandbox.Sandbox, args ...string) (stdout, stderr stri
 // given.
 func runWith(t *testing.T, sb *sandbox.Sandbox, in string, opts []cli.Option, args ...string) (stdout, stderr string, err error) {
 	t.Helper()
+	return runContext(context.Background(), t, sb, in, opts, args...)
+}
+
+// runContext is runWith under ctx, as main's interrupt would cancel it.
+func runContext(ctx context.Context, t *testing.T, sb *sandbox.Sandbox, in string, opts []cli.Option, args ...string) (stdout, stderr string, err error) {
+	t.Helper()
 	rt := sb.Runtime()
 	var out, errOut bytes.Buffer
 	require.NoError(t, rt.SetStream(&toolkit.Stream{In: bytes.NewBufferString(in), Out: &out, Err: &errOut}))
-	err = cli.Run(context.Background(), rt, testBuild, args, opts...)
+	err = cli.Run(ctx, rt, testBuild, args, opts...)
 	return out.String(), errOut.String(), err
 }
 

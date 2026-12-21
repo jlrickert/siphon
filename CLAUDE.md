@@ -669,6 +669,9 @@ Things to keep true about `cli/`:
 - Results go to standard output; progress, waits, notices and errors to
   standard error. `--json` prints the envelope, the error included, and
   shows no step lines.
+- A run that fails (an error, or a step that failed) prints no line that
+  says it was done: `finish` passes the error to the text, and only the
+  steps before it and the error are shown.
 - A secret is read only from a terminal (`Console.AskSecret`, both ends a
   terminal, without echo), never from arguments, the environment or a
   pipe. Tests give `WithSecretReader`.
@@ -828,3 +831,5 @@ Things to keep true about the stack:
   secrets from `WithSecretReader`, editors from `WithEditor`, approvals
   from `WithApprover`. `agent run` runs in a sandbox of its own and is
   worked from another. A test approves only for the agent it started.
+  Failed runs are tested with `noTools` (a `LookPath` that finds nothing)
+  and a cancelled context (`runContext`).
