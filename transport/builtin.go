@@ -90,7 +90,8 @@ func dialSSH(ctx context.Context, rt *toolkit.Runtime, settings SSHSettings, opt
 		return nil, fmt.Errorf("reaching %s: %w", address, err)
 	}
 	// The handshake has no context of its own: a done context ends it by
-	// closing the connection under it, and so does the timeout.
+	// closing the connection under it, and so does the timeout. A socket's
+	// deadline is the kernel's, on the real clock, not the runtime's.
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	sshConn, channels, requests, err := ssh.NewClientConn(conn, address, config)
