@@ -93,13 +93,18 @@ services:
 
   # Go and every engine's client tools. Not started with the stack: it is run
   # for one command at a time (`compose run --rm tools ...`), with the
-  # repository mounted at /src and the stack's state at /state.
+  # repository mounted at /src and the stack's state at /state. siphon run
+  # there keeps its vault and its agent's socket in the state too, which
+  # `mise run seed:vault` fills; tests point both at directories of their
+  # own.
   tools:
     build: ./tools
     profiles: [tools]
     working_dir: /src
     environment:
       SIPHON_STACK_STATE: /state
+      SIPHON_VAULT: /state/vault
+      SIPHON_AGENT_SOCK: /state/agent/agent.sock
     volumes:
       - ..:/src
       - state:/state
@@ -107,7 +112,8 @@ services:
       - gomod:/go/pkg/mod
 
 volumes:
-  # The hop's ssh keys, and whatever else the stack keeps between runs.
+  # The hop's ssh keys, the SQLite file, backups, the vault and the agent's
+  # socket: what the stack keeps between runs.
   state:
   gocache:
   gomod:

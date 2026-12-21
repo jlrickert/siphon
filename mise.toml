@@ -60,8 +60,32 @@ description = "Follow the development stack's logs"
 run = "stack/stack.sh logs"
 
 [tasks.seed]
-description = "Load the base shop dataset into every source database"
+description = "Load the base shop dataset into every source database and the stack's SQLite file"
 run = "stack/load shop"
+
+[tasks."seed:vault"]
+description = "Put the stack's passwords in its vault (passphrase siphon), for the *-vault connections"
+run = "stack/stack.sh run go run ./stack/seedvault"
+
+[tasks."fixture:objects"]
+description = "Add views, triggers, routines and events to the sources' shop"
+run = "stack/load objects"
+
+[tasks."fixture:large"]
+description = "Add a 300,000-row table to the sources' shop, for chunking and parallel steps"
+run = "stack/load large"
+
+[tasks."fixture:edge"]
+description = "Add awkward data to the sources' shop: quoted identifiers, binary, 4-byte UTF-8, NULLs"
+run = "stack/load edge"
+
+[tasks."fixture:app"]
+description = "Make the MariaDB sources' app database (views on views, routines, definers), and an empty one on maria-dst"
+run = "stack/load app"
+
+[tasks.siphon]
+description = "Run siphon in the stack's tools container, where the stack's connections resolve: mise run siphon -- conn list"
+run = "stack/stack.sh run go run ./cmd/siphon"
 
 [tasks."release:dry"]
 description = "Build release archives into ./dist without publishing"
