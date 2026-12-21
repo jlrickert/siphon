@@ -109,6 +109,32 @@ func TestSession_Query(t *testing.T) {
 	require.EqualValues(t, 10, result.Affected)
 }
 
+func TestSession_ReadOnlyQueryRefusedInATransaction(t *testing.T) {
+	t.Parallel()
+	src := newDatabase(t, srcHost, conformance.Name(t, "src"), "shop")
+	ctx := testContext(t, time.Minute)
+	link, err := connect.Direct(newRuntime(t), transport.New(newRuntime(t), transport.Options{})).
+		Connect(ctx, src, engine.Need{Database: src.Database})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, link.Close()) }()
+	session, err := postgres.New().Open(ctx, link, src.Database)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, session.Close()) }()
+
+	_, err = session.Query(ctx, "BEGIN", engine.QueryOptions{Write: true})
+	require.NoError(t, err)
+	_, err = session.Query(ctx, "SELECT nextval('orders_id_seq')", engine.QueryOptions{ReadOnly: true})
+	require.ErrorContains(t, err, "outside a transaction")
+	_, err = session.Query(ctx, "ROLLBACK", engine.QueryOptions{Write: true})
+	require.NoError(t, err)
+	require.EqualValues(t, 400, number(t, src, "SELECT last_value FROM orders_id_seq"))
+
+	// Outside one, it runs.
+	result, err := session.Query(ctx, "SELECT 1", engine.QueryOptions{ReadOnly: true})
+	require.NoError(t, err)
+	require.Equal(t, [][]string{{"1"}}, result.Rows)
+}
+
 func TestTransfer_FilteredRowsLeaveForeignKeysUnchecked(t *testing.T) {
 	t.Parallel()
 	src := newDatabase(t, srcHost, conformance.Name(t, "src"), "shop")
@@ -126,6 +152,41 @@ func TestTransfer_FilteredRowsLeaveForeignKeysUnchecked(t *testing.T) {
 	// The query that read the rows set the sequence as pg_dump would have.
 	require.EqualValues(t, 400, number(t, dst, "SELECT last_value FROM orders_id_seq"))
 	require.EqualValues(t, 1, number(t, dst, "SELECT is_called::int FROM orders_id_seq"))
+}
+
+func TestTransfer_ARowFilterCannotWriteTheSource(t *testing.T) {
+	t.Parallel()
+	src := newDatabase(t, srcHost, conformance.Name(t, "src"), "shop")
+	client := newClient(t)
+	items := number(t, src, "SELECT count(*) FROM order_items")
+
+	for name, c := range map[string]struct{ where, refusal string }{
+		// Statements of its own after the rows, ending the read-only
+		// transaction and switching the session back first: the rows go in
+		// the extended protocol, which refuses several.
+		"statements": {
+			where: "1=1)) TO STDOUT; COMMIT; SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE; " +
+				"COMMIT; DELETE FROM order_items; COPY (SELECT 1 WHERE (1=1",
+			refusal: "cannot insert multiple commands",
+		},
+		// One statement that writes as it reads: the session is read-only.
+		"function": {where: "nextval('orders_id_seq') > 0", refusal: "read-only transaction"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dst := newDatabase(t, dstHost, conformance.Name(t, "dst"))
+			ctx := testContext(t, 5*time.Minute)
+			job, err := client.PrepareTransfer(ctx, siphon.TransferRequest{
+				From: src, To: siphon.ToDatabase{Target: dst},
+				Rows: siphon.Rows{Where: map[string]string{"orders": c.where}},
+			})
+			require.NoError(t, err)
+			defer func() { require.NoError(t, job.Close()) }()
+			_, err = job.Run(ctx, nil)
+			require.ErrorContains(t, err, c.refusal)
+			require.Equal(t, items, number(t, src, "SELECT count(*) FROM order_items"))
+			require.EqualValues(t, 400, number(t, src, "SELECT last_value FROM orders_id_seq"))
+		})
+	}
 }
 
 func TestTransfer_ObjectsAndAwkwardData(t *testing.T) {

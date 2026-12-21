@@ -345,7 +345,8 @@ filters when it is partial. Things to keep true:
   does). A unix socket or an SSH channel carries no TLS, as for the tools.
 - `Query` runs one statement in the extended protocol, which refuses
   several, and gives values as the server writes them in text. Read-only
-  is a `READ ONLY` transaction, rolled back.
+  is a `READ ONLY` transaction, rolled back, and a session already in a
+  transaction is refused it (`BEGIN` there only warns).
 - `CreateDatabase` takes the server's encoding and locale, and says where
   they differ from the source's (`charset-not-kept`, `collation-not-kept`).
 - `Caps.Lock` is false: pg_dump reads one state of a table without
@@ -378,6 +379,11 @@ filters when it is partial. Things to keep true:
   `COPY (SELECT … FROM ONLY …) TO STDOUT` without generated columns, the
   end marker, then `setval` for its owned sequences (first chunk only),
   with `PGDATESTYLE`, `PGTZ` and `PGOPTIONS` fixed as pg_dump fixes them.
+  That psql session is read-only on the server (`SET SESSION
+  CHARACTERISTICS ... READ ONLY` first, and in `PGOPTIONS`), and the rows'
+  `COPY`, which holds the raw `Where`, goes in the extended protocol
+  (`\bind`, psql 16 and later), so a `Where` cannot add statements that
+  switch the session back and write.
 - When rows are filtered, `post-data` adds foreign keys `NOT VALID`
   (`uncheckKeys`), with a notice (`keys-not-valid`).
 - Rows alone (no structure) load into the destination's tables with its
@@ -732,7 +738,8 @@ Things to keep true about the stack:
   and pg-dst (`newDatabase`, loading `fixtures/postgresql/` and running
   `ANALYZE`) and drops them; the conformance cases run from pg-src to
   pg-dst, and its own tests cover the inventory, queries, `NOT VALID`
-  keys, a drop that dependents refuse, `only routines`, a dump file psql
+  keys, a drop that dependents refuse, a `Where` that tries to write the
+  source, `only routines`, a dump file psql
   loads, both SSH carriers to remote-pg (a database made there, the
   `large` table in chunks), and agent sessions stood in for by
   `login.Serve`.

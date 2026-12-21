@@ -249,17 +249,21 @@ func TestPlan_FilteredRowsAreReadWithAQuery(t *testing.T) {
 	dump := data.Dump
 	require.Equal(t, LoadTool, dump.Tool)
 	require.Subset(t, dump.Env, []string{"PGDATESTYLE=ISO", "PGTZ=UTC", "PGCLIENTENCODING=UTF8",
-		"PGOPTIONS=-c intervalstyle=postgres -c extra_float_digits=3"})
+		"PGOPTIONS=-c intervalstyle=postgres -c extra_float_digits=3 -c default_transaction_read_only=on"})
 	require.Equal(t, append(srcConnection, "--no-psqlrc", "--quiet", "--no-align", "--tuples-only", "--set=ON_ERROR_STOP=1"),
-		dump.Args[:len(dump.Args)-4])
-	commands := dump.Args[len(dump.Args)-4:]
+		dump.Args[:len(dump.Args)-6])
+	commands := dump.Args[len(dump.Args)-6:]
+	// The session is read-only before anything runs.
+	require.Equal(t, `--command=SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY`, commands[0])
 	require.Equal(t, `--command=SELECT 'SET client_encoding = ''UTF8'';`+"\n"+`SET standard_conforming_strings = on;`+"\n"+
-		`COPY "public"."orders" ("id", "created_at", "day") FROM stdin;'`, commands[0])
+		`COPY "public"."orders" ("id", "created_at", "day") FROM stdin;'`, commands[1])
+	// The rows, which hold the raw Where, go in the extended protocol.
+	require.Equal(t, `--command=\bind`, commands[2])
 	require.Equal(t, `--command=COPY (SELECT "id", "created_at", "day" FROM ONLY "public"."orders" `+
-		`WHERE (status = 'paid') AND "created_at" >= '2026-12-01 14:30:00+00' ORDER BY "created_at" DESC LIMIT 10) TO STDOUT`, commands[1])
-	require.Equal(t, `--command=SELECT chr(92) || '.'`, commands[2])
+		`WHERE (status = 'paid') AND "created_at" >= '2026-12-01 14:30:00+00' ORDER BY "created_at" DESC LIMIT 10) TO STDOUT`, commands[3])
+	require.Equal(t, `--command=SELECT chr(92) || '.'`, commands[4])
 	require.Equal(t, `--command=SELECT format('SELECT pg_catalog.setval(%L, %s, %L);', '"public"."orders_id_seq"', last_value, is_called) FROM "public"."orders_id_seq"`,
-		commands[3])
+		commands[5])
 
 	// With rows left behind, foreign keys are added without checking them.
 	post := p.Steps[3]
@@ -290,7 +294,8 @@ func TestPlan_ChunksComeFromTheFacts(t *testing.T) {
 	for _, step := range p.Steps[3:7] {
 		require.True(t, step.Parallel)
 		require.Equal(t, int64(9000/4), step.Estimate)
-		bounds = append(bounds, step.Dump.Args[len(srcConnection)+5+1])
+		require.Equal(t, `--command=\bind`, step.Dump.Args[len(srcConnection)+5+2])
+		bounds = append(bounds, step.Dump.Args[len(srcConnection)+5+3])
 	}
 	require.Contains(t, bounds[0], `WHERE "id" < 301)`)
 	require.Contains(t, bounds[1], `WHERE "id" >= 301 AND "id" < 601)`)

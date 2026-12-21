@@ -270,18 +270,31 @@ func (p *plan) dump(options ...string) engine.ToolCall {
 	return engine.ToolCall{Tool: DumpTool, Args: append(args, options...), Env: slices.Clone(p.srcEnv)}
 }
 
-// query returns a psql call whose output is the unaligned results of the
-// statements, one after another.
+// readOnly makes every later transaction of a psql session read-only. It
+// is sent as a statement as well as set in PGOPTIONS, because a proxy in
+// between (an agent's session) may not pass the startup options on.
+const readOnly = "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY"
+
+// extended has psql send the next statement in the extended protocol, which
+// refuses several statements in one (psql 16 and later).
+const extended = `\bind`
+
+// query returns a psql call on the source whose output is the unaligned
+// results of the statements, one after another. Each statement is a
+// --command of its own, which psql sends as written; extended before one
+// sends it in the extended protocol. Nothing the session runs can write:
+// its transactions are read-only on the server.
 func (p *plan) query(statements ...string) engine.ToolCall {
 	args := slices.Clone(p.srcArgs)
-	args = append(args, "--no-psqlrc", "--quiet", "--no-align", "--tuples-only", "--set=ON_ERROR_STOP=1")
+	args = append(args, "--no-psqlrc", "--quiet", "--no-align", "--tuples-only", "--set=ON_ERROR_STOP=1",
+		"--command="+readOnly)
 	for _, statement := range statements {
 		args = append(args, "--command="+statement)
 	}
 	// What COPY writes depends on these settings; pg_dump fixes them the
 	// same way.
 	env := append(slices.Clone(p.srcEnv), "PGDATESTYLE=ISO", "PGTZ=UTC",
-		"PGOPTIONS=-c intervalstyle=postgres -c extra_float_digits=3")
+		"PGOPTIONS=-c intervalstyle=postgres -c extra_float_digits=3 -c default_transaction_read_only=on")
 	return engine.ToolCall{Tool: LoadTool, Args: args, Env: env}
 }
 
@@ -498,8 +511,13 @@ func (p *plan) copyQuery(table engine.Table, filter engine.RowFilter, bounds str
 	if len(columns) > 0 {
 		header += " (" + list + ")"
 	}
+	// The rows go in the extended protocol: a raw Where is part of the
+	// statement, and there it cannot end the statement and start another,
+	// as in the simple protocol, where one could also end the read-only
+	// transaction and switch the session back.
 	statements := []string{
 		"SELECT " + quoteLiteral(header+" FROM stdin;"),
+		extended,
 		"COPY (" + rows + ") TO STDOUT",
 		`SELECT chr(92) || '.'`,
 	}
