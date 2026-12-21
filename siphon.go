@@ -98,3 +98,23 @@ func (c *Client) prepareTarget(t engine.Target) (engine.Target, engine.Engine, e
 	}
 	return t, e, nil
 }
+
+// ToolAliaser is implemented by an engine whose client programs also go by
+// other names, tried in order when the canonical one (engine.ToolCall.Tool)
+// is not installed and no override names it: MariaDB's mariadb-dump was
+// mysqldump. It is optional; the library asks an engine for it with a type
+// assertion.
+type ToolAliaser interface {
+	ToolAliases(tool string) []string
+}
+
+// findTool finds e's client program tool, overrides first (a target's
+// Tools), then on the client's lookup, by its own name and then its
+// aliases.
+func (c *Client) findTool(e engine.Engine, tool string, overrides map[string]string) (string, error) {
+	var aliases []string
+	if a, ok := e.(ToolAliaser); ok {
+		aliases = a.ToolAliases(tool)
+	}
+	return proc.Find(tool, aliases, overrides, c.lookPath)
+}

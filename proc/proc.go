@@ -46,19 +46,27 @@ type LookFunc func(name string) (string, error)
 // LookPath is the lookup on the PATH of the environment siphon runs in.
 func LookPath(name string) (string, error) { return exec.LookPath(name) }
 
-// Find returns the path of the client program tool: the one overrides name
-// for it, or else what look finds. A nil look is LookPath.
-func Find(tool string, overrides map[string]string, look LookFunc) (string, error) {
-	if path := overrides[tool]; path != "" {
-		return path, nil
+// Find returns the path of the client program tool, which may also go by
+// the names in aliases (mysqldump for mariadb-dump): the one overrides name
+// for tool or any alias, or else the first of tool and its aliases, in
+// order, that look finds. A nil look is LookPath.
+func Find(tool string, aliases []string, overrides map[string]string, look LookFunc) (string, error) {
+	names := append([]string{tool}, aliases...)
+	for _, name := range names {
+		if path := overrides[name]; path != "" {
+			return path, nil
+		}
 	}
 	if look == nil {
 		look = LookPath
 	}
-	if path, err := look(tool); err == nil && path != "" {
-		return path, nil
+	for _, name := range names {
+		if path, err := look(name); err == nil && path != "" {
+			return path, nil
+		}
 	}
-	return "", fmt.Errorf("%w: %s (looked for it on the PATH; a connection's tools setting can name its path)", ErrToolNotFound, tool)
+	return "", fmt.Errorf("%w: %s (looked for %s on the PATH; a connection's tools setting can name its path)",
+		ErrToolNotFound, tool, strings.Join(names, ", "))
 }
 
 // Files are a plan's private files: the path on this host of each, by the

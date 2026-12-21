@@ -142,7 +142,7 @@ func (d *direct) runPasswordCommand(ctx context.Context, c engine.Command) (stri
 	if len(c.Argv) == 0 || c.Argv[0] == "" {
 		return "", fmt.Errorf("%w: no program given", ErrPasswordCommand)
 	}
-	path, err := proc.Find(c.Argv[0], nil, nil)
+	path, err := proc.Find(c.Argv[0], nil, nil, nil)
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", ErrPasswordCommand, err)
 	}

@@ -169,9 +169,9 @@ func TestToolsMoveADatabase(t *testing.T) {
 	for k, v := range loader.Files {
 		files[k] = v
 	}
-	dump, err := proc.Find(DumpTool, nil, LookPath)
+	dump, err := proc.Find(DumpTool, nil, nil, LookPath)
 	require.NoError(t, err)
-	load, err := proc.Find(LoadTool, nil, LookPath)
+	load, err := proc.Find(LoadTool, nil, nil, LookPath)
 	require.NoError(t, err)
 	result, err := job.Run(ctx, rt, job.Options{
 		Steps: plan.Steps, Files: files, Jobs: 4,

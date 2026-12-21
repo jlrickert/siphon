@@ -18,17 +18,45 @@ func TestFind(t *testing.T) {
 		return "", errors.New("not found")
 	}
 
-	path, err := Find("mariadb-dump", nil, look)
+	path, err := Find("mariadb-dump", nil, nil, look)
 	require.NoError(t, err)
 	require.Equal(t, "/usr/bin/mariadb-dump", path)
 
-	path, err = Find("mariadb-dump", map[string]string{"mariadb-dump": "/opt/tools/dump"}, look)
+	path, err = Find("mariadb-dump", nil, map[string]string{"mariadb-dump": "/opt/tools/dump"}, look)
 	require.NoError(t, err)
 	require.Equal(t, "/opt/tools/dump", path)
 
-	_, err = Find("psql", map[string]string{"mariadb-dump": "/opt/tools/dump"}, look)
+	_, err = Find("psql", nil, map[string]string{"mariadb-dump": "/opt/tools/dump"}, look)
 	require.ErrorIs(t, err, ErrToolNotFound)
 	require.ErrorContains(t, err, "psql")
+}
+
+func TestFind_Aliases(t *testing.T) {
+	t.Parallel()
+	installed := map[string]string{"mysql": "/usr/bin/mysql", "mariadb": "/usr/bin/mariadb"}
+	look := func(name string) (string, error) {
+		if path, ok := installed[name]; ok {
+			return path, nil
+		}
+		return "", errors.New("not found")
+	}
+
+	// The canonical name first, then the aliases in order.
+	path, err := Find("mariadb", []string{"mysql"}, nil, look)
+	require.NoError(t, err)
+	require.Equal(t, "/usr/bin/mariadb", path)
+	path, err = Find("mariadb-dump", []string{"mysqldump", "mysql"}, nil, look)
+	require.NoError(t, err)
+	require.Equal(t, "/usr/bin/mysql", path)
+
+	// An override under an alias's name is used, before the PATH.
+	path, err = Find("mariadb", []string{"mysql"}, map[string]string{"mysql": "/opt/mysql"}, look)
+	require.NoError(t, err)
+	require.Equal(t, "/opt/mysql", path)
+
+	_, err = Find("mariadb-dump", []string{"mysqldump"}, nil, look)
+	require.ErrorIs(t, err, ErrToolNotFound)
+	require.ErrorContains(t, err, "looked for mariadb-dump, mysqldump on the PATH")
 }
 
 func TestPrepare_ReplacesFileReferences(t *testing.T) {

@@ -34,6 +34,9 @@ type Options struct {
 	Files bool
 	// Without turns capabilities off, to see what is refused.
 	NoSnapshot, NoLock, NoParallelData, NoCreateDatabase, NoDefiners bool
+	// ToolAliases are other names of the tools (DumpTool, LoadTool), as
+	// ToolAliases returns them.
+	ToolAliases map[string][]string
 }
 
 // Engine is the fake engine.
@@ -45,6 +48,10 @@ type Engine struct {
 func New(opts Options) *Engine { return &Engine{opts: opts} }
 
 var _ engine.Engine = (*Engine)(nil)
+
+// ToolAliases returns the other names Options.ToolAliases gives tool: the
+// library's optional siphon.ToolAliaser.
+func (e *Engine) ToolAliases(tool string) []string { return e.opts.ToolAliases[tool] }
 
 // Kind is Kind, or FileKind for files.
 func (e *Engine) Kind() engine.Kind {

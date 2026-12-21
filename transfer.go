@@ -15,7 +15,6 @@ import (
 	"github.com/jlrickert/siphon/engine"
 	"github.com/jlrickert/siphon/internal/job"
 	"github.com/jlrickert/siphon/internal/scope"
-	"github.com/jlrickert/siphon/proc"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -102,6 +101,7 @@ type Job struct {
 	Jobs int `json:"jobs"`
 
 	c       *Client
+	engine  engine.Engine
 	sc      *scope.Scope
 	req     TransferRequest
 	planner engine.Planner
@@ -149,7 +149,7 @@ func (c *Client) prepareTransfer(ctx context.Context, req TransferRequest) (_ *J
 		return nil, err
 	}
 	caps := e.Caps()
-	j := &Job{c: c, sc: scope.New(c.rt), req: req, planner: e.Planner(), From: from.Label()}
+	j := &Job{c: c, engine: e, sc: scope.New(c.rt), req: req, planner: e.Planner(), From: from.Label()}
 	defer func() {
 		if err != nil {
 			_ = j.sc.Close()
@@ -217,7 +217,7 @@ func (c *Client) prepareTransfer(ctx context.Context, req TransferRequest) (_ *J
 	j.dumps = map[string]string{}
 	for _, step := range j.plan.Steps {
 		if tool := step.Dump.Tool; tool != "" && j.dumps[tool] == "" {
-			path, err := proc.Find(tool, from.Tools, c.lookPath)
+			path, err := c.findTool(e, tool, from.Tools)
 			if err != nil {
 				j.toolMissing(tool, err)
 				continue
@@ -234,7 +234,7 @@ func (c *Client) prepareTransfer(ctx context.Context, req TransferRequest) (_ *J
 			return nil, err
 		}
 		j.Notices = append(j.Notices, loader.Notices...)
-		if _, err := proc.Find(loader.Call.Tool, to.Tools, c.lookPath); err != nil {
+		if _, err := c.findTool(e, loader.Call.Tool, to.Tools); err != nil {
 			j.toolMissing(loader.Call.Tool, err)
 		}
 	}
@@ -417,7 +417,7 @@ func (j *Job) run(ctx context.Context, onEvent func(engine.Event)) (*TransferRes
 		if err != nil {
 			return nil, err
 		}
-		path, err := proc.Find(loader.Call.Tool, j.dst.target.Tools, j.c.lookPath)
+		path, err := j.c.findTool(j.engine, loader.Call.Tool, j.dst.target.Tools)
 		if err != nil {
 			return nil, err
 		}

@@ -349,6 +349,49 @@ func TestTransfer_AMissingToolIsANoticeUntilItRuns(t *testing.T) {
 	require.NoError(t, err)
 }
 
+var _ siphon.ToolAliaser = (*fakeengine.Engine)(nil)
+
+// A tool installed only under another of its names is found by it, when
+// the engine says it goes by it.
+func TestTransfer_ToolAliases(t *testing.T) {
+	t.Parallel()
+	look := func(name string) (string, error) {
+		if name == fakeengine.DumpTool {
+			return "", errors.New("not installed")
+		}
+		if name == "old-fake-dump" {
+			name = fakeengine.DumpTool
+		}
+		return fakeengine.LookPath(name)
+	}
+	for _, aliased := range []bool{false, true} {
+		s := newStack(t, func(o *siphon.Options) {
+			o.LookPath = look
+			if aliased {
+				o.Engines = []engine.Engine{fakeengine.New(fakeengine.Options{
+					ToolAliases: map[string][]string{fakeengine.DumpTool: {"old-fake-dump"}},
+				})}
+			}
+		})
+		s.server.Put("src", fakeengine.Shop())
+		s.server.Put("dst", fakeengine.NewDB())
+		ctx := context.Background()
+		job, err := s.client.PrepareTransfer(ctx, siphon.TransferRequest{From: s.target("src", "src"), To: siphon.ToDatabase{Target: s.target("dst", "dst")}})
+		require.NoError(t, err)
+		_, err = job.Run(ctx, nil)
+		if aliased {
+			require.Empty(t, job.Notices)
+			require.NoError(t, err)
+			dst, _ := s.server.Get("dst")
+			require.Len(t, dst.Tables["orders"].Rows, 400)
+		} else {
+			require.Equal(t, siphon.NoticeToolMissing, job.Notices[0].Code)
+			require.ErrorIs(t, err, siphon.ErrToolNotFound)
+		}
+		require.NoError(t, job.Close())
+	}
+}
+
 func TestTransfer_IntoAServerTakesTheSourcesName(t *testing.T) {
 	t.Parallel()
 	s := newStack(t)

@@ -82,7 +82,7 @@ and a password agent for all three engines. It is there to read.
 | `agent/` | The password agent: `Keyring` (the unlocked vault), `Decide` (the policy), a queue of requests waiting, sessions served with `login`, the audit log, and the HTTP protocol on its socket. `Client` is the other side. `DefaultApprover` asks with a dialog on a Mac and at the agent's terminal. |
 | `siphon.go`, `inspect.go`, `query.go`, `transfer.go`, `selection.go`, `database.go`, `errors.go` | The library (package `siphon`): `New(Options)` gives a `Client` with `Ping`, `Inspect`, `Query` and `PrepareTransfer`, which returns a `*Job` (`Steps`, `Notices`, `Pending`) to `Run` once and `Close`. Requests are sum types (`Destination` is `ToDatabase` or `ToFile`; `Selection` is `Objects` or `Only`); `Rows` filters rows. Errors are `*OpError` around sentinels (`ErrNoSuchDatabase`, `ErrReadOnly`, `ErrSameDatabase`, ...); a run that fails wraps `ErrTransferFailed` and a `*Failure`. |
 | `engine/filter.go`, `chunk.go`, `excerpt.go` | Helpers engines share: `RowFilter.Render` and `SelectTail` (a `Rows` filter as SQL in an engine's `FilterSyntax`), `SplitRange` (key ranges for chunks, at most `MaxChunks`), `Excerpt` (a tool's error cut down). |
-| `proc/` | Running client programs: `Find` (a target's override, else the injected `LookFunc`), `Prepare` (a `ToolCall` with `{file:...}` refs made paths), `Pipe.Run` (source into sink, through an optional rewrite, counting bytes), `Output`, `ToolError` (program, exit, stderr tail). |
+| `proc/` | Running client programs: `Find` (a target's override, else the injected `LookFunc`; by the tool's name, then its aliases), `Prepare` (a `ToolCall` with `{file:...}` refs made paths), `Pipe.Run` (source into sink, through an optional rewrite, counting bytes), `Output`, `ToolError` (program, exit, stderr tail). |
 | `connect/` | `Direct(rt, hopper)`: the connector that dials a target itself, over TCP, a unix socket, or an SSH hop, and runs a `password_command`. It refuses an agent `Secret` (`ErrNeedsAgent`). |
 | `internal/job/` | Runs a plan's steps (`Run`): parallel groups on a pool, largest first, a failed table's later steps skipped, cleanups always run, progress events on the runtime's clock, plan files written private. |
 | `internal/scope/` | `Scope`: what an operation opened, closed in reverse once; `MakePrivateDir`. |
@@ -131,7 +131,9 @@ Things to keep true about the package `siphon` and what it runs on:
   server's read-only transaction; `sqlclass` only turns away what plainly
   writes before connecting.
 - Tools are found through `Options.LookPath` and the target's `Tools`
-  overrides, never `exec.LookPath` directly. A tool that is missing is a
+  overrides, never `exec.LookPath` directly. An engine whose programs go by
+  other names too implements the optional `siphon.ToolAliaser`
+  (`ToolAliases(tool)`); `findTool` tries them after the canonical name. A tool that is missing is a
   notice when preparing and `ErrToolNotFound` when running.
 - Passwords reach tools only in files the plan names (`{file:...}`),
   written 0600 in a private directory; never in arguments or environment.
