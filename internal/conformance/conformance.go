@@ -15,6 +15,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -576,16 +577,28 @@ func (s *suite) capabilities(t *testing.T) {
 
 var unsafe = regexp.MustCompile(`[^a-z0-9_]+`)
 
-// Name returns a database name for t that no other test has: its name, cut
-// down to letters, digits and underscores. A long name is cut to its start
-// and end, with a hash of the whole between them, so two tests whose names
+// Name returns a database name for t that no other test has: the test
+// binary's package and the test's name, cut down to letters, digits and
+// underscores. The package is part of it because the packages' tests run
+// at once and several have tests of the same name (TestStack_Postgres in
+// ops and in mcp) on the same servers. A long name is cut to its start and
+// end, with a hash of the whole between them, so two tests whose names
 // differ only in the middle still differ.
 func Name(t *testing.T, suffix string) string {
-	name := unsafe.ReplaceAllString(strings.ToLower(t.Name()), "_")
+	whole := testPackage() + "/" + t.Name()
+	name := unsafe.ReplaceAllString(strings.ToLower(whole), "_")
 	name = strings.Trim(name, "_")
 	if len(name) > 40 {
-		sum := sha256.Sum256([]byte(t.Name()))
+		sum := sha256.Sum256([]byte(whole))
 		name = name[:20] + "_" + hex.EncodeToString(sum[:])[:8] + "_" + name[len(name)-10:]
 	}
 	return "t_" + name + "_" + suffix
+}
+
+// testPackage is the package whose test binary is running: go test names
+// it PACKAGE.test.
+func testPackage() string {
+	base := filepath.Base(os.Args[0])
+	base = strings.TrimSuffix(base, ".exe")
+	return strings.TrimSuffix(base, ".test")
 }
