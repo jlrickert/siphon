@@ -196,7 +196,9 @@ type StepError struct {
 	Err    error
 }
 
-func (e *StepError) Error() string { return StepName(e.Phase, e.Covers, e.Chunk) + ": " + e.Err.Error() }
+func (e *StepError) Error() string {
+	return StepName(e.Phase, e.Covers, e.Chunk) + ": " + e.Err.Error()
+}
 
 func (e *StepError) Unwrap() error { return e.Err }
 

@@ -181,4 +181,3 @@ func unverifiedTLS() *tls.Config {
 		MinVersion:         tls.VersionTLS12,
 	}
 }
-

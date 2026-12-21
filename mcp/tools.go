@@ -46,11 +46,11 @@ type tool struct {
 	excluded map[string]string
 	// input and output are the schemas, derived from the input and result
 	// types.
-	input         *jsonschema.Schema
-	output        any
-	readOnly      bool
-	destructive   bool
-	add           func(*sdk.Server)
+	input       *jsonschema.Schema
+	output      any
+	readOnly    bool
+	destructive bool
+	add         func(*sdk.Server)
 }
 
 // Connections is what the connections tool returns: each configured

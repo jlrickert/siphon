@@ -116,16 +116,16 @@ type Job struct {
 
 	recovery *BackupJob
 	c        *Client
-	engine  engine.Engine
-	sc      *scope.Scope
-	req     TransferRequest
-	planner engine.Planner
-	plan    *engine.DumpPlan
-	dumps   map[string]string
-	toolErr error
-	dst     *destination
-	like    engine.Database
-	file    string
+	engine   engine.Engine
+	sc       *scope.Scope
+	req      TransferRequest
+	planner  engine.Planner
+	plan     *engine.DumpPlan
+	dumps    map[string]string
+	toolErr  error
+	dst      *destination
+	like     engine.Database
+	file     string
 
 	mu   sync.Mutex
 	used bool

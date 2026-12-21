@@ -57,8 +57,8 @@ func (o object) MarshalJSON() ([]byte, error) {
 
 // enums are the values some keys take, by the type's name and the key.
 var enums = map[string][]string{
-	"ConnectionConfig.engine": kinds(),
-	"SSHConfig.client":        {string(engine.SSHAuto), string(engine.SSHProgram), string(engine.SSHBuiltin)},
+	"ConnectionConfig.engine":  kinds(),
+	"SSHConfig.client":         {string(engine.SSHAuto), string(engine.SSHProgram), string(engine.SSHBuiltin)},
 	"TransferProfile.on_error": ops.OnErrorValues(),
 }
 
