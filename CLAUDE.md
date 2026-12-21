@@ -13,8 +13,8 @@ contracts in `engine/`, reading the configuration (`config/`), SSH hops
 transfer, backup and restore), proven on a fake engine and run by the
 SQLite engine (`engine/sqlite/`), the MariaDB engine (`engine/mariadb/`)
 and the PostgreSQL engine (`engine/postgres/`), the operations over all of
-it (`ops/`), and the command line, every command of it (`cli/`); **no MCP
-server is written yet**. This file describes
+it (`ops/`), the command line, every command of it (`cli/`), and the MCP
+server (`mcp/`, `siphon mcp`). This file describes
 only what exists in the tree. Update it when code lands, never ahead of it.
 
 ## Branches
@@ -74,7 +74,8 @@ and a password agent for all three engines. It is there to read.
 | Path | Holds |
 | --- | --- |
 | `cmd/siphon/` | Binary entrypoint: builds the runtime and calls `cli.Run` with the version and the license text. |
-| `cli/` | Cobra commands over `ops`: `App` (made once per run, `Option`s for tests), `Console` (streams, whether a person is there, a secret read without echo), `bindRequest` (a command's flags from its ops request), `finish` (text, or the envelope with `--json`), `view` (the live line: steps, and waits for the agent), completions, and `agent start`'s detaching. |
+| `cli/` | Cobra commands over `ops`: `App` (made once per run, `Option`s for tests), `Console` (streams, whether a person is there, a secret read without echo), `bindRequest` (a command's flags from its ops request), `finish` (text, or the envelope with `--json`), `view` (the live line: steps, and waits for the agent), completions, `agent start`'s detaching, and `mcp` (`cmd_mcp.go`), which serves package `mcp` on the runtime's streams. |
+| `mcp/` | The MCP server (`github.com/modelcontextprotocol/go-sdk`): `NewServer(ops, Options)` and `Serve` (one JSON-RPC message a line on a reader and a writer). `tools.go` is the tool table (`newTool`: input, the ops request less its excluded keys; output, the ops result), `schema.go` derives both schemas from the Go types, `progress.go` turns ops events and agent waits into progress notifications. |
 | `engine/` | The contracts the rest is built against, and no behaviour: `Kind` and `Caps`; `Target` (what config resolves, plain data); `Link`, `Login`, `ToolAccess` and `Connector`; `Hopper` and `Hop` (an SSH hop); `Engine`, `Session`, `Planner`; the move model (`Spec`, `DumpPlan`, `Step`, `Coverage`, `Loader`, `Notice`) and `Event`. |
 | `config/` | The configuration file (`Config`, `ConnectionConfig`, `SSHConfig`, `TableGroup`, `Profile`), strict parsing (`ParseConfig`, `DecodeStrict`, `retiredKeys`), merging (`MergeConfig`), validation (`Validate`, problems as `*Error`), `Service` (tiers, `ProjectRoot`, `EditTier`, the backup directory and backup references), `UpdateConfig` (keeps comments), and `Resolver`, which turns a reference into an `engine.Target`. |
 | `transport/` | SSH hops: `New(rt, Options)` is the `engine.Hopper`. The ssh program's carrier (`program_unix.go`, and `mux_unix.go`, the client side of OpenSSH's multiplexing protocol), siphon's own client (`builtin.go`, its connections in `channelconn.go`), what it reads from ssh configuration (`ResolveSSH`, `sshconfig.go`), tool sockets (`relay.go`), and socket directories (`sockdir.go`). |
@@ -659,12 +660,52 @@ anything an operation decides. Things to keep true:
 - `ops.Engines()` is mariadb, postgres and sqlite; an engine is added
   there when it is merged.
 
+## The MCP server
+
+`siphon mcp [--allow-writes]` serves `mcp.NewServer` on standard input and
+output. Things to keep true about `mcp/`:
+
+- A tool decides nothing an operation decides: it calls one method of
+  `ops.Ops`. Its input is the ops request (the query tool's,
+  `QueryInput`, embeds it), its schema derived from the type with the
+  `jsonschema` tags as descriptions, less the keys the tool excludes
+  (`tool.excluded`, each with why). The schema allows no other key, so an
+  excluded one is refused before the tool runs.
+  `TestTools_EveryRequestFieldIsReachableOrExcluded` fails when a request
+  gains a field its tool neither takes nor excludes.
+- Its output is the ops result as structured content (and the same JSON as
+  text), against an output schema from the result's type (`typeSchemas`:
+  an `ops.Duration` is a string). A call that fails returns `isError` and
+  ops' envelope (`ops.NewEnvelope`: the error's code, and whatever the
+  operation returned before it failed) as text and structured content.
+- Endpoints are connection names only (`Invocation.NamesOnly`): no URL, and
+  no tool takes `ssh`, `password_env`, `from_ssh`, `to_ssh`,
+  `from_password_env` or `to_password_env`. The connections tool shows name,
+  engine, database and readonly, never host, user, SSH host or where a
+  password comes from; `conn_test` drops `via`.
+- The write policy is ops' (`Invocation.AllowWrites` from `--allow-writes`):
+  without it a query is read-only and a transfer or restore must be a dry
+  run. With it, a query is still read-only unless the call sets `write`
+  (`read_only` is not an input); `write` without `--allow-writes` is
+  `writes-not-allowed`. `backup_create` is always allowed. A query returns
+  at most `DefaultMaxRows` (200) rows unless `max_rows` says otherwise.
+- Each call reads the configuration again (ops does) and is its own
+  invocation: no terminal (`AskSecret` nil, not `Interactive`), the command
+  line the agent shows is `siphon mcp TOOL {arguments}`, and `Via` names
+  the client as it introduced itself.
+- A call that sends a progress token is sent its steps (ops events) and its
+  waits for the agent as progress notifications. Progress is the plan's
+  finished steps against its total and rises with every notification,
+  never reaching the next whole step before it finishes.
+- `Serve` writes only protocol messages to its writer: nothing else may
+  print to standard output while `siphon mcp` runs.
+
 ## The command line
 
 Things to keep true about `cli/`:
 
-- It imports `ops`, and below it only `engine`'s types where a result
-  carries them. A command binds its flags with `bindRequest`, calls one
+- It imports `ops`, `mcp` (for `siphon mcp` only), and below them only
+  `engine`'s types where a result carries them. A command binds its flags with `bindRequest`, calls one
   method of `Ops` with `App.invocation`, and renders with `finish`.
 - Results go to standard output; progress, waits, notices and errors to
   standard error. `--json` prints the envelope, the error included; the
@@ -691,6 +732,8 @@ go test ./internal/conformance/ -run TestConformance_FakeServer -v  # shared cas
 go test ./ -run 'TestBackup|TestRestore' -v  # backups on the fake engine
 go test ./cli/ -run TestRun_Version -v   # one test
 go test ./ops/ ./cli/ -race      # operations and commands, on the fake engine
+go test ./mcp/ -race             # the MCP server, on the fake engine
+stack/stack.sh run go test -race -tags integration -count=1 ./mcp/...  # the MCP server on the stack
 go generate ./internal/configschema  # write schemas/siphon-config.json again
 stack/stack.sh run go test -race -tags integration -count=1 ./ops/... ./cli/...  # both on the stack
 stack/stack.sh run go test -race -tags integration -count=1 ./engine/mariadb/...  # MariaDB on the stack
@@ -828,6 +871,16 @@ Things to keep true about the stack:
   tests (`ops_integration_test.go`) read `shop` on maria-src and pg-src
   through readonly connections and write only databases of their own on
   maria-dst and pg-dst.
+- `mcp` is tested through the SDK's in-memory transport and a client of
+  the test's own (`harness_test.go`: `call`, `ok`, `fails`, `refused`), on
+  ops over the fake engine with a configuration in the sandbox; agent
+  sessions and their waits with a `sessions` of the test's own. The tool
+  table, the schemas and progress are tested inside the package
+  (`tools_internal_test.go`). `cli/cmd_mcp_test.go` runs `siphon mcp` on
+  pipes. On the stack (`mcp_integration_test.go`) each tool is compared
+  with its operation called directly, for MariaDB, PostgreSQL and through
+  `remote`, and transfers, backups and restores write only databases of
+  the test's own on maria-dst and pg-dst.
 - `cli` is tested through `cli.Run` with `fakeOps` (`cli/harness_test.go`),
   secrets from `WithSecretReader`, editors from `WithEditor`, approvals
   from `WithApprover`. `agent run` runs in a sandbox of its own and is
