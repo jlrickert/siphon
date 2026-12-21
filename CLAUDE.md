@@ -289,7 +289,9 @@ filters when it is partial. Things to keep true:
 - `PrepareRestore` reads the manifest and verifies every file before it
   connects to anything (`ErrCorrupt`), and refuses a destination that holds
   any table, view, routine or event unless `Force` (`ErrNotEmpty`). A
-  server target without a database takes the backup's.
+  server target without a database takes the backup's. `RestoreJob.Run`
+  verifies every file again before it makes or loads anything, since a dry
+  run or an approval may come between preparing and running.
 - Restoring part of a backup keeps the units whose coverage names the
   tables chosen; views, routines and events are each one unit, kept whole or
   not at all, and when tables are named only when asked for (`IncludeYes`).

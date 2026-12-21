@@ -356,6 +356,35 @@ func TestRestore_VerifiesBeforeConnecting(t *testing.T) {
 	require.ErrorIs(t, err, siphon.ErrNotBackup)
 }
 
+// A file changed after preparing, while a dry run or a question waits, is
+// refused by Run before anything is made or loaded.
+func TestRestore_VerifiesAgainBeforeRunning(t *testing.T) {
+	t.Parallel()
+	s := newStack(t)
+	s.server.Put("shop", fakeengine.Shop())
+	ctx := context.Background()
+	rt := s.client.Runtime()
+	m := s.backup(t, siphon.BackupRequest{From: s.target("dev", "shop"), Dir: "/b"}).Manifest
+
+	job, err := s.client.PrepareRestore(ctx, siphon.RestoreRequest{Dir: "/b", To: s.target("dst", "copy"), CreateDatabase: true})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, job.Close()) }()
+	require.Equal(t, siphon.ActionCreateDatabase, job.Pending[0].Kind)
+
+	file := filepath.Join("/b", m.Units[0].File)
+	data, err := rt.ReadFile(file)
+	require.NoError(t, err)
+	data[0] ^= 0xff
+	require.NoError(t, rt.WriteFile(file, data, 0o600))
+
+	result, err := job.Run(ctx, nil)
+	require.ErrorIs(t, err, siphon.ErrCorrupt)
+	require.ErrorContains(t, err, m.Units[0].File+": checksum does not match")
+	require.Nil(t, result)
+	_, ok := s.server.Get("copy")
+	require.False(t, ok, "nothing was made")
+}
+
 func TestRestore_Destinations(t *testing.T) {
 	t.Parallel()
 	s := newStack(t)

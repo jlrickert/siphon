@@ -387,8 +387,10 @@ func olderVersion(a, b string) bool {
 	return aMajor < bMajor || (aMajor == bMajor && aMinor < bMinor)
 }
 
-// Run carries out the restore: what is pending first, then each unit into
-// the engine's load. When steps fail it returns the result and an error
+// Run carries out the restore: it checks every file of the backup against
+// the manifest again (ErrCorrupt), since one may have changed after
+// preparing, then does what is pending, then loads each unit with the
+// engine's load. When steps fail it returns the result and an error
 // wrapping ErrRestoreFailed and a *Failure.
 func (j *RestoreJob) Run(ctx context.Context, onEvent func(engine.Event)) (*RestoreResult, error) {
 	j.mu.Lock()
@@ -408,6 +410,12 @@ func (j *RestoreJob) run(ctx context.Context, onEvent func(engine.Event)) (*Rest
 	start := rt.Clock().Now()
 	if j.toolErr != nil {
 		return nil, j.toolErr
+	}
+	// The files were checked when preparing, but a dry run or a question to
+	// a person may have come between: check them again before anything is
+	// made or loaded, so a file changed since is never loaded.
+	if err := archive.Verify(ctx, rt, j.From, j.Manifest); err != nil {
+		return nil, err
 	}
 	result := &RestoreResult{From: j.From, To: j.To, Jobs: j.Jobs, Notices: append([]engine.Notice(nil), j.Notices...)}
 	if j.dst.missing {
