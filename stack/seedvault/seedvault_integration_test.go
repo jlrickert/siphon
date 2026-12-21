@@ -44,6 +44,25 @@ func (a *approver) questions() []string {
 	return append([]string(nil), a.asked...)
 }
 
+// syncBuffer is a buffer the agent writes, from goroutines of its own,
+// while the test reads it.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
 func testContext(t *testing.T) context.Context {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -53,7 +72,7 @@ func testContext(t *testing.T) context.Context {
 
 // stackOps is ops on the repository's configuration alone, with a vault
 // and an agent socket of the test's own.
-func stackOps(t *testing.T) (*ops.Ops, *toolkit.Runtime, *bytes.Buffer) {
+func stackOps(t *testing.T) (*ops.Ops, *toolkit.Runtime, *syncBuffer) {
 	t.Helper()
 	if os.Getenv(envState) == "" {
 		t.Skip("runs in the stack's tools container (mise run test:integration)")
@@ -70,7 +89,7 @@ func stackOps(t *testing.T) (*ops.Ops, *toolkit.Runtime, *bytes.Buffer) {
 	require.NoError(t, rt.Set(envState, state))
 	require.NoError(t, rt.Set(ops.EnvVault, filepath.Join(state, "vault")))
 	require.NoError(t, rt.Set(ops.EnvAgentSocket, filepath.Join(socketDir, "agent.sock")))
-	out := &bytes.Buffer{}
+	out := &syncBuffer{}
 	require.NoError(t, rt.SetStream(&toolkit.Stream{In: &bytes.Buffer{}, Out: out, Err: out}))
 
 	configPath, err := filepath.Abs(filepath.Join("..", "..", ".siphon", "config.yaml"))
@@ -102,18 +121,24 @@ func TestStackConfig_TheSeededVaultServesEveryVaultConnection(t *testing.T) {
 	o, _, out := stackOps(t)
 	ctx := testContext(t)
 	ask := &approver{}
-	var log bytes.Buffer
+	log := &syncBuffer{}
 	done := make(chan error, 1)
-	agentCtx, stop := context.WithCancel(ctx)
+	agentCtx, cancel := context.WithCancel(ctx)
 	go func() {
 		done <- o.AgentRun(agentCtx, ops.Invocation{}, ops.AgentRunRequest{}, ops.AgentRunOptions{
-			Approver: ask, Logger: slog.New(slog.NewTextHandler(&log, nil)),
+			Approver: ask, Logger: slog.New(slog.NewTextHandler(log, nil)),
 		})
 	}()
-	t.Cleanup(func() {
-		stop()
-		require.NoError(t, <-done)
-	})
+	// stopAgent ends the agent and waits for it, so that nothing of it
+	// writes any more: its sessions log their end after Ping returns.
+	var stopped sync.Once
+	stopAgent := func() {
+		stopped.Do(func() {
+			cancel()
+			require.NoError(t, <-done)
+		})
+	}
+	t.Cleanup(stopAgent)
 	require.Eventually(t, func() bool {
 		_, err := o.AgentStatus(ctx, ops.Invocation{}, ops.AgentRequest{})
 		return err == nil
@@ -137,5 +162,7 @@ func TestStackConfig_TheSeededVaultServesEveryVaultConnection(t *testing.T) {
 	require.Contains(t, joined, "siphon@maria-dst:3306")
 	require.Contains(t, joined, "siphon@pg-dst:5432")
 	require.NotContains(t, joined, "maria-src")
+
+	stopAgent()
 	require.NotContains(t, log.String()+out.String(), stackPassword)
 }
