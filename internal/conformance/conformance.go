@@ -6,12 +6,15 @@
 // customers, products, orders and order_items, with 50, 30, 400 and 1200
 // rows, created_at dated back from 2026-01-01. Each case makes its own
 // source and destination databases through the Harness, so engines and
-// cases can share a server. What only one engine has (definers, events,
-// NOT VALID keys) is that engine's own tests.
+// cases can share a server. Backups go in directories of the test's own
+// (t.TempDir). What only one engine has (definers, events, NOT VALID keys)
+// is that engine's own tests.
 package conformance
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -71,6 +74,13 @@ func Run(t *testing.T, h Harness) {
 		{"a missing database", (*suite).missingDatabase, true},
 		{"refusals", (*suite).refusals, true},
 		{"what the engine cannot do is refused before connecting", (*suite).capabilities, true},
+		{"backup and restore, whole", (*suite).backupRoundTrip, true},
+		{"restore some tables, and a partial backup", (*suite).partialRestore, true},
+		{"a snapshot backup is restored whole", (*suite).snapshotBackup, caps.Snapshot},
+		{"a tampered backup is refused before connecting", (*suite).tamperedBackup, true},
+		{"a restore into a database that is not empty is refused", (*suite).restoreNotEmpty, true},
+		{"a restore into a missing database", (*suite).restoreMissing, true},
+		{"a transfer backs up what it replaces first", (*suite).recoveryBackup, true},
 	}
 	for _, c := range cases {
 		if !c.when {
@@ -553,12 +563,15 @@ func (s *suite) capabilities(t *testing.T) {
 var unsafe = regexp.MustCompile(`[^a-z0-9_]+`)
 
 // Name returns a database name for t that no other test has: its name, cut
-// down to letters, digits and underscores, with what makes it unique kept.
+// down to letters, digits and underscores. A long name is cut to its start
+// and end, with a hash of the whole between them, so two tests whose names
+// differ only in the middle still differ.
 func Name(t *testing.T, suffix string) string {
 	name := unsafe.ReplaceAllString(strings.ToLower(t.Name()), "_")
 	name = strings.Trim(name, "_")
 	if len(name) > 40 {
-		name = name[:20] + "_" + name[len(name)-19:]
+		sum := sha256.Sum256([]byte(t.Name()))
+		name = name[:20] + "_" + hex.EncodeToString(sum[:])[:8] + "_" + name[len(name)-10:]
 	}
 	return "t_" + name + "_" + suffix
 }
