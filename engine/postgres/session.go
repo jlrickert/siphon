@@ -316,14 +316,16 @@ func (s *Session) each(ctx context.Context, query string, row func(pgx.Rows) err
 
 // Databases lists the databases that take connections, leaving out
 // templates and postgres, which every server has for reaching itself. A
-// database's size is known only where the user may connect.
+// database's size is known only where the user may connect. One dropped
+// while it is listed has no size (pg_database_size is NULL for it) and is
+// listed as empty rather than failing the list.
 func (s *Session) Databases(ctx context.Context) ([]engine.Database, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var databases []engine.Database
 	err := s.each(ctx, `
 		SELECT datname, pg_encoding_to_char(encoding), coalesce(datcollate, ''),
-		       CASE WHEN has_database_privilege(oid, 'CONNECT') THEN pg_database_size(oid) ELSE 0 END
+		       CASE WHEN has_database_privilege(oid, 'CONNECT') THEN coalesce(pg_database_size(oid), 0) ELSE 0 END
 		FROM pg_database
 		WHERE datallowconn AND NOT datistemplate AND datname <> $1
 		ORDER BY datname`, func(rows pgx.Rows) error {
