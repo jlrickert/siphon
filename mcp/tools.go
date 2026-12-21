@@ -2,9 +2,12 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/jlrickert/siphon/engine"
 	"github.com/jlrickert/siphon/ops"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -43,7 +46,8 @@ type tool struct {
 	excluded map[string]string
 	// input and output are the schemas, derived from the input and result
 	// types.
-	input, output any
+	input         *jsonschema.Schema
+	output        any
 	readOnly      bool
 	destructive   bool
 	add           func(*sdk.Server)
@@ -121,7 +125,12 @@ func (s *server) tools() []*tool {
 				"ssh":          whySSH,
 				"password_env": whyPasswordEnv,
 			},
-			func(t *tool) { t.readOnly = !s.opts.AllowWrites; t.destructive = s.opts.AllowWrites },
+			func(t *tool) {
+				t.readOnly = !s.opts.AllowWrites
+				t.destructive = s.opts.AllowWrites
+				// Here 0 is the default, not every row, as ops has it.
+				t.input.Properties["max_rows"].Description = fmt.Sprintf("stop after this many rows; 0 or none is %d", DefaultMaxRows)
+			},
 			s.query),
 		newTool(s, ToolTransfer, ops.OpTransfer,
 			"Copy a database, or some of its tables and rows, into another database of the same engine, "+
@@ -202,6 +211,11 @@ func newTool[In, Out any](s *server, name, op, description string, excluded map[
 		sdk.AddTool(srv, &sdk.Tool{
 			Name: name, Description: description, InputSchema: t.input, OutputSchema: t.output, Annotations: annotations,
 		}, func(ctx context.Context, req *sdk.CallToolRequest, in In) (*sdk.CallToolResult, *Out, error) {
+			if r, ok := any(&in).(*ops.TransferRequest); ok {
+				// A profile fills in only what the call did not give, and a
+				// call gives false or 0 as surely as true.
+				r.Given = argumentKeys(req)
+			}
 			out, err := run(ctx, s.invocation(ctx, req, name), in)
 			if err != nil {
 				var result any
@@ -214,6 +228,24 @@ func newTool[In, Out any](s *server, name, op, description string, excluded map[
 		})
 	}
 	return t
+}
+
+// argumentKeys are the keys of a call's arguments, sorted. The server has
+// read them into the input already, so they are an object.
+func argumentKeys(req *sdk.CallToolRequest) []string {
+	keys := []string{}
+	if req == nil || req.Params == nil || len(req.Params.Arguments) == 0 {
+		return keys
+	}
+	var arguments map[string]json.RawMessage
+	if err := json.Unmarshal(req.Params.Arguments, &arguments); err != nil {
+		return keys
+	}
+	for key := range arguments {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	return keys
 }
 
 // requestType is the ops request a tool's input holds: the input itself,

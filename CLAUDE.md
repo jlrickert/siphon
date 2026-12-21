@@ -677,7 +677,11 @@ output. Things to keep true about `mcp/`:
   text), against an output schema from the result's type (`typeSchemas`:
   an `ops.Duration` is a string). A call that fails returns `isError` and
   ops' envelope (`ops.NewEnvelope`: the error's code, and whatever the
-  operation returned before it failed) as text and structured content.
+  operation returned before it failed) as text only: it does not match the
+  output schema, which a client may check failed calls against.
+- A transfer's `Given` is the keys the call sent, so a profile fills in
+  only what the call left out, and a call can give `false` or `0` over a
+  profile's setting, as a flag can on the command line.
 - Endpoints are connection names only (`Invocation.NamesOnly`): no URL, and
   no tool takes `ssh`, `password_env`, `from_ssh`, `to_ssh`,
   `from_password_env` or `to_password_env`. The connections tool shows name,
@@ -688,7 +692,9 @@ output. Things to keep true about `mcp/`:
   run. With it, a query is still read-only unless the call sets `write`
   (`read_only` is not an input); `write` without `--allow-writes` is
   `writes-not-allowed`. `backup_create` is always allowed. A query returns
-  at most `DefaultMaxRows` (200) rows unless `max_rows` says otherwise.
+  at most `DefaultMaxRows` (200) rows unless `max_rows` says otherwise;
+  there `max_rows` 0 is the default, not every row, and the query tool's
+  schema says so in place of ops' description.
 - Each call reads the configuration again (ops does) and is its own
   invocation: no terminal (`AskSecret` nil, not `Interactive`), the command
   line the agent shows is `siphon mcp TOOL {arguments}`, and `Via` names

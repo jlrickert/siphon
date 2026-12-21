@@ -87,8 +87,12 @@ func TestRun_MCP(t *testing.T) {
 	require.Len(t, content["connections"], 3)
 
 	refused := rpc(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"transfer","arguments":{"from":"dev:shop","to":"dst:copy"}}}`)
-	require.Equal(t, true, refused["result"].(map[string]any)["isError"])
-	require.Equal(t, "writes-not-allowed", refused["result"].(map[string]any)["structuredContent"].(map[string]any)["error"].(map[string]any)["code"])
+	failed := refused["result"].(map[string]any)
+	require.Equal(t, true, failed["isError"])
+	require.NotContains(t, failed, "structuredContent", "the envelope is not the tool's result")
+	var env map[string]any
+	require.NoError(t, json.Unmarshal([]byte(failed["content"].([]any)[0].(map[string]any)["text"].(string)), &env))
+	require.Equal(t, "writes-not-allowed", env["error"].(map[string]any)["code"])
 
 	stderr, err := stop()
 	require.NoError(t, err)

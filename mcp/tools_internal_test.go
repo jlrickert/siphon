@@ -42,6 +42,12 @@ func properties(t *testing.T, schema any) map[string]*jsonschema.Schema {
 	return s.Properties
 }
 
+// setByServer are the request fields no key gives, which the server sets
+// from the call (each is checked in a test of its own).
+var setByServer = map[string]string{
+	"TransferRequest.Given": "the keys the call sent (TestTransfer_ProfileGivenFalse)",
+}
+
 // Every field of a tool's ops request is something the tool takes, or is
 // left out on purpose, with why. A field added to a request fails here
 // until its tool takes it or says why not.
@@ -65,6 +71,13 @@ func TestTools_EveryRequestFieldIsReachableOrExcluded(t *testing.T) {
 				for key := range tool.excluded {
 					require.Contains(t, request, key, "%s excludes %s, which its request does not have", tool.name, key)
 				}
+				// A field no call can give is one the server sets itself.
+				for _, f := range reflect.VisibleFields(tool.request) {
+					if f.IsExported() && f.Tag.Get("json") == "-" {
+						require.Contains(t, setByServer, tool.request.Name()+"."+f.Name,
+							"%s.%s takes no key; the server must set it, or say why not", tool.request.Name(), f.Name)
+					}
+				}
 				// What the input takes beyond its request is its own.
 				input := keys(tool.in)
 				for key := range props {
@@ -82,7 +95,7 @@ func TestTools_EveryKeyArrives(t *testing.T) {
 	s := &server{}
 	for _, tool := range s.tools() {
 		t.Run(tool.name, func(t *testing.T) {
-			schema := tool.input.(*jsonschema.Schema)
+			schema := tool.input
 			arguments := map[string]any{}
 			for key, prop := range schema.Properties {
 				arguments[key] = sample(t, prop)

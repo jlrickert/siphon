@@ -5,7 +5,7 @@
 // request of its operation, with the fields a client may not give left
 // out of its schema; its output is the ops result, as structured content;
 // its errors are ops' typed errors, in the envelope the command line's
-// --json prints. Each call reads the configuration again, as every ops
+// --json prints, as text only (the output schema is the result's). Each call reads the configuration again, as every ops
 // call does.
 //
 // What a client may reach is narrower than what a person at the command
@@ -149,8 +149,12 @@ func via(req *sdk.CallToolRequest) string {
 
 // failure is the result of a call that failed: ops' envelope, the error
 // with its code and whatever the operation returned before it failed (the
-// connections that did answer, the steps that ran), as the text and as
-// structured content.
+// connections that did answer, the steps that ran), as the text.
+//
+// It is not structured content. A tool's output schema is its result's,
+// which the envelope does not match, and a client may check whatever
+// structured content it is given against that schema, failed calls too;
+// it would then report a schema mismatch instead of the error.
 func failure(op string, result any, err error) *sdk.CallToolResult {
 	env := ops.NewEnvelope(op, result, err)
 	data, merr := json.Marshal(env)
@@ -159,8 +163,7 @@ func failure(op string, result any, err error) *sdk.CallToolResult {
 		data, _ = json.Marshal(env)
 	}
 	return &sdk.CallToolResult{
-		IsError:           true,
-		Content:           []sdk.Content{&sdk.TextContent{Text: string(data)}},
-		StructuredContent: json.RawMessage(data),
+		IsError: true,
+		Content: []sdk.Content{&sdk.TextContent{Text: string(data)}},
 	}
 }

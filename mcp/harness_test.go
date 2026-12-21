@@ -219,7 +219,7 @@ func fails(t *testing.T, session *sdk.ClientSession, tool string, arguments map[
 	require.True(t, r.Failed, "%s should fail: %s", tool, r.Text)
 	var env envelope
 	require.NoError(t, json.Unmarshal([]byte(r.Text), &env), r.Text)
-	require.JSONEq(t, r.Text, string(r.Raw), "the structured content is the envelope")
+	require.Nil(t, r.Raw, "a failure is no result: the output schema is the result's")
 	require.Equal(t, ops.EnvelopeVersion, env.Version)
 	require.False(t, env.OK)
 	require.NotNil(t, env.Error, r.Text)

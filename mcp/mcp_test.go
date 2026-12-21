@@ -279,6 +279,27 @@ func TestQuery_MaxRows(t *testing.T) {
 	fails(t, session, "query", map[string]any{"target": "dev:shop", "sql": "SELECT 1", "max_rows": -1}, ops.CodeInvalid)
 	// The schema says what is required.
 	require.Contains(t, refused(t, session, "query", map[string]any{"target": "dev:shop"}), "sql")
+
+	// And that 0 is the default, not every row, as ops' own description
+	// has it.
+	tools, err := session.ListTools(ctx(t), nil)
+	require.NoError(t, err)
+	for _, tool := range tools.Tools {
+		if tool.Name != "query" {
+			continue
+		}
+		schema, err := json.Marshal(tool.InputSchema)
+		require.NoError(t, err)
+		var input struct {
+			Properties map[string]struct {
+				Description string `json:"description"`
+			} `json:"properties"`
+		}
+		require.NoError(t, json.Unmarshal(schema, &input))
+		description := input.Properties["max_rows"].Description
+		require.Contains(t, description, fmt.Sprint(mcp.DefaultMaxRows))
+		require.NotContains(t, description, "all")
+	}
 }
 
 func TestTransfer_OnlyPlansUnlessAllowed(t *testing.T) {
@@ -399,6 +420,37 @@ transfers:
 	// What the call gives wins over the profile.
 	r = ok[ops.TransferResult](t, session, "transfer", map[string]any{"profile": "nightly", "to": "dev:copy", "dry_run": true})
 	require.Equal(t, "dev", r.To)
+}
+
+// A call that gives false or 0 gives it over what the profile says, as a
+// flag does on the command line.
+func TestTransfer_ProfileGivenFalse(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	h.config(`transfers:
+  nightly:
+    from: dev:shop
+    to: dst:copy
+    tables: [orders]
+    data_only: true
+`)
+	h.server.Put("shop", fakeengine.Shop())
+	h.server.Put("copy", fakeengine.Shop())
+	session := h.client(reads, nil)
+
+	phases := func(r ops.TransferResult) []engine.Phase {
+		var out []engine.Phase
+		for _, s := range r.Plan {
+			out = append(out, s.Phase)
+		}
+		return out
+	}
+	const schema = engine.Phase("schema")
+	r := ok[ops.TransferResult](t, session, "transfer", map[string]any{"profile": "nightly", "dry_run": true})
+	require.NotContains(t, phases(r), schema, "the profile's data_only")
+
+	r = ok[ops.TransferResult](t, session, "transfer", map[string]any{"profile": "nightly", "data_only": false, "dry_run": true})
+	require.Contains(t, phases(r), schema, "data_only false wins over the profile")
 }
 
 func TestBackups(t *testing.T) {
