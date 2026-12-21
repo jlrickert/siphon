@@ -8,9 +8,10 @@ siphon moves databases around: transfer between databases, and backup and
 restore, for MariaDB, PostgreSQL and SQLite. It is being rebuilt on the
 `next` branch. So far there is the binary with `version`, the development
 stack, the checks, the contracts in `engine/`, reading the configuration
-(`config/`), and SSH hops (`transport/`); **no feature is written yet**.
-This file describes only what exists in the tree. Update it when code lands,
-never ahead of it.
+(`config/`), SSH hops (`transport/`), and the vault, the login proxy and
+the password agent (`secret/`, `login/`, `agent/`), which no command uses
+yet; **no feature is written yet**. This file describes only what exists
+in the tree. Update it when code lands, never ahead of it.
 
 ## Branches
 
@@ -74,6 +75,9 @@ and a password agent for all three engines. It is there to read.
 | `config/` | The configuration file (`Config`, `ConnectionConfig`, `SSHConfig`, `TableGroup`, `Profile`), strict parsing (`ParseConfig`, `DecodeStrict`, `retiredKeys`), merging (`MergeConfig`), validation (`Validate`, problems as `*Error`), `Service` (tiers, `ProjectRoot`, `EditTier`, the backup directory and backup references), `UpdateConfig` (keeps comments), and `Resolver`, which turns a reference into an `engine.Target`. |
 | `transport/` | SSH hops: `New(rt, Options)` is the `engine.Hopper`. The ssh program's carrier (`program_unix.go`, and `mux_unix.go`, the client side of OpenSSH's multiplexing protocol), siphon's own client (`builtin.go`, its connections in `channelconn.go`), what it reads from ssh configuration (`ResolveSSH`, `sshconfig.go`), tool sockets (`relay.go`), and socket directories (`sockdir.go`). |
 | `internal/sshtest/` | An SSH host in the test's own process that only forwards, to the addresses it permits, and an echo server to forward to. |
+| `secret/` | The vault, format 2: entries (`Entry`: a password, the `Binding` it may be used for, and a `Policy`) under one passphrase, as bytes in and out (argon2id, XChaCha20-Poly1305). No file I/O. |
+| `login/` | Logs in to a server for a client that holds no password: the PostgreSQL and MariaDB handshakes, and `Serve`, which serves them on a listener. |
+| `agent/` | The password agent: `Keyring` (the unlocked vault), `Decide` (the policy), a queue of requests waiting, sessions served with `login`, the audit log, and the HTTP protocol on its socket. `Client` is the other side. `DefaultApprover` asks with a dialog on a Mac and at the agent's terminal. |
 | `internal/outdated/` | The program behind `mise run outdated`. A development tool, no part of siphon. |
 | `stack/` | Development stack: compose file, forwarding-only sshd image, the `tools` image (Go and every engine's client tools), scripts. |
 | `fixtures/<engine>/` | Seed SQL for the stack. Dates in it are fixed, never relative to now. |
@@ -227,6 +231,67 @@ port as an SSH host sees it. Things to keep true:
 - The program carrier and tool sockets need unix sockets (`//go:build
   unix`); elsewhere `auto` is siphon's own client and `ToolSocket` refuses.
 
+## Passwords and the agent
+
+An AI that runs siphon must never see a password. Passwords are decrypted
+only in the agent's memory, and like ssh-agent it is unlocked once. For a
+command it serves a session: a unix socket whose every connection the agent
+has logged in to the database itself. Things to keep true:
+
+- An entry is bound (`secret.Binding`) to one address: engine, host and
+  port (or socket), user, and SSH host, port, user and ssh configuration
+  file. A request whose target is not that address (`Binding.Matches`,
+  after the port is filled in) is refused with `CodeNotBound` and how to
+  bind again (`siphon secret set NAME --for CONNECTION`). The session dials
+  the binding, never the request: only how the SSH host is reached (identity
+  file, SSH client) comes from the request. Only engines with servers can
+  be bound.
+- The policy is in the vault, not in configuration, so a program that can
+  edit a config file cannot approve itself. Its zero value asks every time
+  (`PolicyAsk`); `PolicyOnce` remembers a yes until the agent is locked;
+  `PolicyAllow` never asks. `Decide` is pure, and a policy it does not know
+  asks.
+- The vault's format is 2. A format 1 file is refused, not upgraded. The
+  cost its header names is bounded on parse. Passwords go in and come out of
+  `secret` as copies, and `Vault.Close` overwrites the key and passwords.
+- The agent starts locked. Its socket is made with `broker.Listen`, so it is
+  the user's alone, and a caller the system says is another user is
+  refused. The protocol is HTTP with JSON lines, each with a `type`
+  (`agent/wire.go`). A session lasts while the response to
+  `POST /v1/session` stays open, and ends when the caller closes it, the
+  agent is locked or it stops. Locking closes every connection through
+  every session.
+- A request waits up to `Options.Wait`, by the agent's clock, to be unlocked
+  and answered; no answer is a no. The caller is told each wait
+  (`State`).
+- The question a person is asked is the agent's own: the entry, the bound
+  address and SSH host, the database, the caller as the system reports it
+  (`PeerCaller`: SO_PEERCRED on Linux, LOCAL_PEERPID on macOS, then its
+  command line and its parent's), and the purpose shown as the caller's own
+  words. What the caller says is made one printable line first. One
+  question is asked at a time.
+- The audit log (`Options.Logger`) has every request, its outcome, failed
+  logins and ended sessions, and never a password.
+- The keyring reads the vault again when its file changed, with the key it
+  holds. A vault under another passphrase, or no vault, locks it; one that
+  cannot be read yet (half written) leaves it as it was.
+- `login` proves the password and never sends it: PostgreSQL SCRAM (or a
+  server that asks for nothing), MariaDB `mysql_native_password` and
+  `ed25519`. A server that asks for it in the clear is refused. A
+  PostgreSQL client may name only the session's database (a server session
+  is the `postgres` database); MariaDB's login is forced to the session's
+  database, and a later `USE` is the server's grants' business. Cancel
+  requests are passed on.
+- A session's socket offers no TLS: MariaDB's tools need `--skip-ssl`, the
+  drivers no TLS, any user and no password. The proxy connects to the
+  server without TLS.
+- Session sockets are in a new 0700 directory under `/tmp`, made with the
+  `os` package, and the server is dialed with `net`; `PeerCaller` reads
+  `/proc` directly on Linux. These are exceptions to the runtime rule, like
+  the socket directories of SSH and tools.
+- The agent does not call `broker.Harden`; the process that runs it does,
+  before it is unlocked.
+
 ## Commands
 
 ```sh
@@ -291,3 +356,15 @@ Things to keep true about the stack:
   a tool socket, and checks refusals, an unknown host key, ssh-agent logins,
   and that no directory or ssh program is left behind (child processes of
   the test only). `stack/stack.sh run go test -race -tags integration -count=1 ./transport/...`
+- The agent is tested on a socket of its own under `/tmp` with the sandbox's
+  runtime and test clock (`agent/harness_test.go`): waits run out by
+  `Advance`, and approvals come from an approver written in the test. No
+  test shows a dialog or reads a terminal, and none approves for a running
+  agent. A fake `Hopper` stands in for SSH.
+- `login/stack_integration_test.go` runs each handshake against the stack's
+  sources and destinations, with users of its own (`login_*`) where it
+  needs them; `agent/stack_integration_test.go` serves sessions to every
+  server, the ones behind `remote` through a test hopper on
+  `golang.org/x/crypto/ssh`, and checks that no client's arguments or
+  environment hold a password:
+  `stack/stack.sh run go test -race -tags integration -count=1 ./login/... ./agent/...`.
