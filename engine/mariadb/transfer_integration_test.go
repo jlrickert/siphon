@@ -1,0 +1,304 @@
+//go:build integration
+
+package mariadb_test
+
+import (
+	"bytes"
+	"database/sql"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/jlrickert/siphon"
+	"github.com/jlrickert/siphon/engine"
+	"github.com/jlrickert/siphon/engine/mariadb"
+	"github.com/klauspost/compress/zstd"
+	"github.com/stretchr/testify/require"
+)
+
+// What only MariaDB has, or what the shared cases do not reach: the
+// objects fixture's views, routines, a trigger and an event; awkward data
+// (edge); a table big enough to split (large).
+
+var (
+	shopTables = []string{"customers", "order_items", "orders", "products"}
+	edgeTables = []string{"empty_table", "odd name-with spaces"}
+)
+
+// definersNotSiphon counts what in database has a definer other than the
+// user that loaded it.
+func definersNotSiphon(t *testing.T, root *sql.DB, database string) int64 {
+	t.Helper()
+	var n int64
+	for table, schema := range map[string]string{"ROUTINES": "ROUTINE_SCHEMA", "TRIGGERS": "TRIGGER_SCHEMA", "VIEWS": "TABLE_SCHEMA", "EVENTS": "EVENT_SCHEMA"} {
+		n += queryInt(t, root, "SELECT COUNT(*) FROM information_schema."+table+" WHERE "+schema+" = ? AND DEFINER NOT LIKE 'siphon@%'", database)
+	}
+	return n
+}
+
+func TestTransfer_EverythingInParallel(t *testing.T) {
+	t.Parallel()
+	client := newClient(t)
+	srcDB := srcServer.database(t, "src", "shop", "objects", "edge", "large")
+	dstDB := dstServer.database(t, "dst")
+	src, dst := target(source, srcDB), target(destination, dstDB)
+
+	req := siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst}, Jobs: 4, Read: engine.PerTable{ChunkRows: 50_000}}
+	job, err := client.PrepareTransfer(testContext(t), req)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, job.Close()) }()
+	var mu sync.Mutex
+	var events []engine.Event
+	result, err := job.Run(testContext(t), func(e engine.Event) {
+		mu.Lock()
+		defer mu.Unlock()
+		events = append(events, e)
+	})
+	requireDone(t, result, err)
+	require.Positive(t, result.Bytes)
+
+	// The large table moved as several chunks.
+	chunks := 0
+	for _, step := range result.Steps {
+		if step.Covers.Table == "events" && step.Chunk > 0 {
+			chunks++
+		}
+	}
+	require.Greater(t, chunks, 1)
+	// Every step was reported starting and finishing once, and the last
+	// event accounts for all of them.
+	started, finished := map[int]int{}, map[int]int{}
+	for _, e := range events {
+		switch e.Kind {
+		case engine.EventStarted:
+			started[e.Step]++
+		case engine.EventProgress:
+			require.Equal(t, 1, started[e.Step], "progress after the start")
+			require.Zero(t, finished[e.Step], "and before the end")
+		case engine.EventFinished:
+			finished[e.Step]++
+		}
+	}
+	require.Len(t, started, len(result.Steps))
+	require.Len(t, finished, len(result.Steps))
+	last := events[len(events)-1]
+	require.Equal(t, len(result.Steps), last.Finished)
+	require.Equal(t, len(result.Steps), last.Total)
+
+	root := dstServer.root(t)
+	tables := append(append(append([]string{}, shopTables...), edgeTables...), "events")
+	require.Equal(t, checksums(t, srcServer.root(t), srcDB, tables...), checksums(t, root, dstDB, tables...))
+	for _, table := range edgeTables {
+		require.Equal(t, rows(t, client, src, table), rows(t, client, dst, table), table)
+	}
+	require.EqualValues(t, 1000, queryInt(t, root, "SELECT AUTO_INCREMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'empty_table'", dstDB))
+
+	inspection, err := client.Inspect(testContext(t), dst)
+	require.NoError(t, err)
+	require.Len(t, inspection.Inventory.Views, 2)
+	require.Len(t, inspection.Inventory.Routines, 3)
+	require.Len(t, inspection.Inventory.Triggers, 1)
+	require.Len(t, inspection.Inventory.Events, 1)
+
+	// Definitions belong to the user that loaded them, not the source's.
+	require.Zero(t, definersNotSiphon(t, root, dstDB))
+	// A routine's body arrives as written: the client would drop its
+	// comments if it were not told to keep them.
+	require.EqualValues(t, 1, queryInt(t, root, `SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ?
+		AND ROUTINE_NAME = 'cancel_order' AND ROUTINE_DEFINITION LIKE '%-- only an open order can be cancelled%'
+		AND ROUTINE_DEFINITION LIKE '%/* shipped ones stay */%'`, dstDB))
+
+	// Again, over itself.
+	result, err = transfer(t, client, req)
+	requireDone(t, result, err)
+	require.Equal(t, checksums(t, srcServer.root(t), srcDB, tables...), checksums(t, root, dstDB, tables...))
+}
+
+func TestTransfer_Snapshot(t *testing.T) {
+	t.Parallel()
+	client := newClient(t)
+	srcDB := srcServer.database(t, "src", "shop", "objects")
+	dstDB := dstServer.database(t, "dst")
+	src, dst := target(source, srcDB), target(destination, dstDB)
+
+	result, err := transfer(t, client, siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst}, Read: engine.Snapshot{}, Jobs: 8})
+	requireDone(t, result, err)
+	require.Len(t, result.Steps, 1)
+	require.Equal(t, 1, result.Jobs)
+	require.Equal(t, checksums(t, srcServer.root(t), srcDB, shopTables...), checksums(t, dstServer.root(t), dstDB, shopTables...))
+
+	inspection, err := client.Inspect(testContext(t), dst)
+	require.NoError(t, err)
+	require.Len(t, inspection.Inventory.Views, 2)
+	require.Len(t, inspection.Inventory.Routines, 3)
+	require.Len(t, inspection.Inventory.Triggers, 1)
+	require.Len(t, inspection.Inventory.Events, 1)
+	require.Zero(t, definersNotSiphon(t, dstServer.root(t), dstDB))
+}
+
+func TestTransfer_IntoAFileInLoadOrder(t *testing.T) {
+	t.Parallel()
+	client := newClient(t)
+	src := target(source, srcServer.database(t, "src", "shop", "objects", "edge"))
+	file := filepath.Join(t.TempDir(), "shop.sql.zst")
+
+	result, err := transfer(t, client, siphon.TransferRequest{From: src, To: siphon.ToFile{Path: file},
+		Selection: siphon.Objects{Exclude: []string{"empty_table"}}})
+	requireDone(t, result, err)
+
+	info, err := os.Stat(file)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	compressed, err := os.ReadFile(file)
+	require.NoError(t, err)
+	reader, err := zstd.NewReader(bytes.NewReader(compressed))
+	require.NoError(t, err)
+	defer reader.Close()
+	raw, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	dump := string(raw)
+	require.EqualValues(t, len(raw), result.Bytes)
+
+	// In load order, with every kind of object and no definers.
+	positions := []int{
+		strings.Index(dump, "CREATE TABLE `orders`"),
+		strings.Index(dump, "INSERT INTO `orders`"),
+		strings.Index(dump, "TRIGGER trg_order_items_after_insert"),
+		strings.Index(dump, "PROCEDURE `cancel_order`"),
+		strings.Index(dump, "EVENT `ev_cancel_stale_orders`"),
+		strings.Index(dump, "VIEW `order_totals` AS select"),
+	}
+	for i, position := range positions {
+		require.GreaterOrEqual(t, position, 0, "object %d is missing", i)
+		if i > 0 {
+			require.Greater(t, position, positions[i-1], "object %d is out of order", i)
+		}
+	}
+	for line := range strings.SplitSeq(dump, "\n") {
+		if strings.HasPrefix(line, "CREATE") || strings.HasPrefix(line, "/*!") {
+			require.NotContains(t, line, "DEFINER=`")
+		}
+	}
+	require.NotContains(t, dump, "CREATE TABLE `empty_table`")
+	require.NotContains(t, dump, stackPassword)
+	// The word in data comes through as it was.
+	require.Contains(t, dump, "DEFINER=`root`@`%` looks like a clause")
+}
+
+// A view that calls a function cannot be created before the function, and
+// a dump first makes a stand-in for every view. A view load that fails
+// must not leave those behind: they exist and return a row of constants.
+func TestTransfer_ViewsAndRoutinesApart(t *testing.T) {
+	t.Parallel()
+	client := newClient(t)
+	srcDB := srcServer.database(t, "src", "shop", "objects")
+	dstDB := dstServer.database(t, "dst")
+	src, dst := target(source, srcDB), target(destination, dstDB)
+	root := dstServer.root(t)
+	standIns := "SELECT COUNT(*) FROM information_schema.VIEWS WHERE TABLE_SCHEMA = ? AND VIEW_DEFINITION NOT LIKE '% from %'"
+
+	// Tables and views, and not the functions the views call.
+	result, err := transfer(t, client, siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst},
+		Selection: siphon.Objects{Tables: []string{"/./"}}})
+	require.ErrorIs(t, err, siphon.ErrTransferFailed)
+	require.True(t, hasNotice(result.Notices, mariadb.NoticeFunctionsMissing))
+	for _, n := range result.Notices {
+		if n.Code == mariadb.NoticeFunctionsMissing {
+			require.Contains(t, n.Text, "call stored functions (customer_spend)")
+		}
+	}
+	require.Zero(t, queryInt(t, root, standIns, dstDB))
+
+	// Each kind on its own, routines first.
+	for _, kind := range []siphon.ObjectKind{siphon.KindRoutines, siphon.KindViews} {
+		result, err := transfer(t, client, siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst},
+			Selection: siphon.Only{Kinds: []siphon.ObjectKind{kind}}})
+		requireDone(t, result, err)
+	}
+	require.Zero(t, queryInt(t, root, standIns, dstDB))
+	require.EqualValues(t, 2, queryInt(t, root, "SELECT COUNT(*) FROM information_schema.VIEWS WHERE TABLE_SCHEMA = ?", dstDB))
+	srcConn, dstConn := srcServer.open(t, stackUser, stackPassword, srcDB), dstServer.open(t, stackUser, stackPassword, dstDB)
+	for _, query := range []string{"SELECT ROUND(SUM(spend) * 100) FROM customer_spending", "SELECT ROUND(open_order_total() * 100)"} {
+		require.Equal(t, queryInt(t, srcConn, query), queryInt(t, dstConn, query), query)
+	}
+}
+
+func TestTransfer_RowsOnly(t *testing.T) {
+	t.Parallel()
+	client := newClient(t)
+	srcDB := srcServer.database(t, "src", "shop", "objects")
+	dstDB := dstServer.database(t, "dst")
+	src, dst := target(source, srcDB), target(destination, dstDB)
+	result, err := transfer(t, client, siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst}})
+	requireDone(t, result, err)
+	db := dstServer.open(t, stackUser, stackPassword, dstDB)
+	execSQL(t, db, "ALTER TABLE customers ADD COLUMN note varchar(20) NOT NULL DEFAULT 'kept'", "DELETE FROM order_items WHERE id > 10")
+
+	// Rows are replaced; the destination's own definition of the table
+	// stays. order_items has a trigger, there as at the source, which
+	// fires as its rows load.
+	selection := siphon.Objects{Tables: []string{"customers", "order_items"}}
+	result, err = transfer(t, client, siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst},
+		Selection: selection, Content: engine.ContentDataReplace})
+	requireDone(t, result, err)
+	require.True(t, hasNotice(result.Notices, mariadb.NoticeTriggersFire))
+	require.EqualValues(t, 50, queryInt(t, db, "SELECT COUNT(*) FROM customers WHERE note = 'kept'"))
+	require.EqualValues(t, 1200, queryInt(t, db, "SELECT COUNT(*) FROM order_items"))
+
+	// Appending rows that are there fails, and the error names the problem
+	// without quoting the rows.
+	result, err = transfer(t, client, siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst},
+		Selection: selection, Content: engine.ContentDataAppend, ContinueOnError: true})
+	require.ErrorIs(t, err, siphon.ErrTransferFailed)
+	failed := 0
+	for _, step := range result.Steps {
+		if step.Status != engine.StatusFailed {
+			continue
+		}
+		failed++
+		require.ErrorContains(t, step.Err, "Duplicate entry")
+		require.NotContains(t, step.Err.Error(), "INSERT INTO")
+		require.NotContains(t, step.Err.Error(), "example.com")
+	}
+	require.Equal(t, 2, failed)
+	require.EqualValues(t, 1200, queryInt(t, db, "SELECT COUNT(*) FROM order_items"))
+
+	// Appending only what is missing works.
+	execSQL(t, db, "DELETE FROM order_items WHERE id > 10")
+	result, err = transfer(t, client, siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst},
+		Selection: siphon.Objects{Tables: []string{"order_items"}}, Content: engine.ContentDataAppend,
+		Rows: siphon.Rows{Where: map[string]string{"order_items": "id > 10"}}})
+	requireDone(t, result, err)
+	require.EqualValues(t, 1200, queryInt(t, db, "SELECT COUNT(*) FROM order_items"))
+}
+
+// With KeepDefiner the definers stay as they were, which only a user who
+// may name any definer can load.
+func TestTransfer_KeepDefiner(t *testing.T) {
+	t.Parallel()
+	client := newClient(t)
+	srcDB := srcServer.database(t, "src", "shop", "objects")
+	dstDB := dstServer.database(t, "dst")
+	src := target(source, srcDB)
+	dst := target(destination, dstDB)
+	dst.User, dst.Credential = "root", engine.Password{Value: rootPassword}
+
+	result, err := transfer(t, client, siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst}, KeepDefiner: true})
+	requireDone(t, result, err)
+	definers := func(db *sql.DB, database string) []string {
+		return column(t, db, `SELECT CONCAT(ROUTINE_NAME, ' ', DEFINER) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ?
+			UNION ALL SELECT CONCAT(TABLE_NAME, ' ', DEFINER) FROM information_schema.VIEWS WHERE TABLE_SCHEMA = ?
+			UNION ALL SELECT CONCAT(TRIGGER_NAME, ' ', DEFINER) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ?
+			UNION ALL SELECT CONCAT(EVENT_NAME, ' ', DEFINER) FROM information_schema.EVENTS WHERE EVENT_SCHEMA = ?
+			ORDER BY 1`, database, database, database, database)
+	}
+	want := definers(srcServer.root(t), srcDB)
+	require.Len(t, want, 7)
+	require.Equal(t, want, definers(dstServer.root(t), dstDB))
+	for _, d := range want {
+		require.True(t, strings.HasSuffix(d, " root@%"), d)
+	}
+}
