@@ -3,6 +3,7 @@ package siphon_test
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"slices"
 	"strings"
 	"sync"
@@ -501,6 +502,50 @@ func TestTransfer_FileEngine(t *testing.T) {
 	db, err := fakeengine.ReadFile(dstHost)
 	require.NoError(t, err)
 	require.Len(t, db.Tables["orders"].Rows, 400)
+}
+
+// A file that is read must be there: opening it would make an empty
+// database, and a dump into it would empty it before it is read.
+func TestFileEngine_SourceFiles(t *testing.T) {
+	t.Parallel()
+	sb := sandbox.NewSandbox(t, nil)
+	rt := sb.Runtime()
+	client, err := siphon.New(siphon.Options{
+		Runtime: rt, Engines: []engine.Engine{fakeengine.New(fakeengine.Options{Files: true})},
+		Connector: connect.Direct(rt, nil), LookPath: fakeengine.LookPath,
+	})
+	require.NoError(t, err)
+	ctx := context.Background()
+
+	typo := engine.Target{Name: "typo", Kind: fakeengine.FileKind, Address: engine.Address{Path: "/data/typo.fake"}}
+	dst := engine.Target{Name: "dst", Kind: fakeengine.FileKind, Address: engine.Address{Path: "/data/dst.fake"}}
+	_, err = client.PrepareTransfer(ctx, siphon.TransferRequest{From: typo, To: siphon.ToDatabase{Target: dst}})
+	require.ErrorIs(t, err, siphon.ErrNoSuchDatabase)
+	require.ErrorContains(t, err, "typo has no database file /data/typo.fake")
+	_, err = client.PrepareTransfer(ctx, siphon.TransferRequest{From: typo, To: siphon.ToFile{Path: "/data/out.sql"}})
+	require.ErrorIs(t, err, siphon.ErrNoSuchDatabase)
+	_, err = client.Inspect(ctx, typo)
+	require.ErrorIs(t, err, siphon.ErrNoSuchDatabase)
+	_, err = client.Ping(ctx, typo)
+	require.ErrorIs(t, err, siphon.ErrNoSuchDatabase)
+	_, err = client.Query(ctx, siphon.QueryRequest{On: typo, SQL: "SELECT 1"})
+	require.ErrorIs(t, err, siphon.ErrNoSuchDatabase)
+	for _, path := range []string{"/data/typo.fake", "/data/dst.fake", "/data/out.sql"} {
+		_, err = rt.Stat(path, false)
+		require.ErrorIs(t, err, fs.ErrNotExist, "%s was made", path)
+	}
+
+	host, err := rt.HostPath("/data/src.fake")
+	require.NoError(t, err)
+	require.NoError(t, fakeengine.WriteFile(host, fakeengine.Shop()))
+	src := engine.Target{Name: "src", Kind: fakeengine.FileKind, Address: engine.Address{Path: "/data/src.fake"}}
+	for _, path := range []string{"/data/src.fake", "/data/./src.fake"} {
+		_, err = client.PrepareTransfer(ctx, siphon.TransferRequest{From: src, To: siphon.ToFile{Path: path}})
+		require.ErrorIs(t, err, siphon.ErrSameDatabase, path)
+	}
+	db, err := fakeengine.ReadFile(host)
+	require.NoError(t, err)
+	require.Len(t, db.Tables["orders"].Rows, 400, "the source is untouched")
 }
 
 // counting is a connector that records what each link was asked for, and

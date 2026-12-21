@@ -55,7 +55,7 @@ func (c *Client) query(ctx context.Context, req QueryRequest) (*QueryResult, err
 	if req.MaxRows < 0 {
 		return nil, fmt.Errorf("%w: max rows must not be negative", ErrInvalidRequest)
 	}
-	t, e, err := c.prepareTarget(req.On)
+	t, e, err := c.prepareSource(req.On)
 	if err != nil {
 		return nil, err
 	}

@@ -11,6 +11,9 @@ package siphon
 import (
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 
 	"github.com/jlrickert/cli-toolkit/toolkit"
 	"github.com/jlrickert/siphon/engine"
@@ -117,4 +120,49 @@ func (c *Client) findTool(e engine.Engine, tool string, overrides map[string]str
 		aliases = a.ToolAliases(tool)
 	}
 	return proc.Find(tool, aliases, overrides, c.lookPath)
+}
+
+// prepareSource is prepareTarget for a database that is read. One that is
+// a file must be there already: opening a file that is not makes an empty
+// database of it, and a mistyped path would read as an empty database.
+func (c *Client) prepareSource(t engine.Target) (engine.Target, engine.Engine, error) {
+	t, e, err := c.prepareTarget(t)
+	if err != nil {
+		return t, nil, err
+	}
+	if err := c.requireFile(t, e.Caps()); err != nil {
+		return t, nil, err
+	}
+	return t, e, nil
+}
+
+// requireFile refuses a target whose database is a file that does not
+// exist. A server's database is looked for once connected.
+func (c *Client) requireFile(t engine.Target, caps engine.Caps) error {
+	if caps.Servers || t.Address.Path == "" {
+		return nil
+	}
+	if _, err := c.rt.Stat(t.Address.Path, true); errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%w: %s has no database file %s", ErrNoSuchDatabase, t.Label(), t.Address.Path)
+	} else if err != nil {
+		return err
+	}
+	return nil
+}
+
+// samePath reports whether two paths of the runtime name one file: spelt
+// alike once cleaned, alike on the host, or, when both exist, one file
+// reached by a link.
+func (c *Client) samePath(a, b string) bool {
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	hostA, errA := c.rt.HostPath(a)
+	hostB, errB := c.rt.HostPath(b)
+	if errA == nil && errB == nil && hostA == hostB {
+		return true
+	}
+	infoA, errA := c.rt.Stat(a, true)
+	infoB, errB := c.rt.Stat(b, true)
+	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
 }

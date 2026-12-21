@@ -119,14 +119,18 @@ Things to keep true about the package `siphon` and what it runs on:
   policies, before anything is connected to: an unknown engine, a database
   a target may not use, a write on a read-only target, a lock, snapshot,
   chunk size or definer the engine cannot do, a move onto itself
-  (`sameDatabase`). Callers fill defaults from `Caps` (a `ChunkRows` on an
+  (`sameDatabase`, and `samePath` for files: a dump into the source's own
+  file is `ErrSameDatabase`, as opening it for writing would empty it). Callers fill defaults from `Caps` (a `ChunkRows` on an
   engine without `ParallelData` is refused, not ignored).
 - `PrepareTransfer` writes nothing: no database, file or directory is made.
   What `Run` will make first is in `Job.Pending`. A missing database is
   `ErrNoSuchDatabase` unless the request says `CreateDatabase` (made like
   the source) or the engine is a file engine; preparing never opens a
-  missing file, because a file engine makes one when it opens it. A
-  destination server named without a database takes the source's name.
+  missing file, because a file engine makes one when it opens it. For the
+  same reason a file that is read (by ping, inspect, query or as a
+  transfer's source) must exist first: `prepareSource` and `requireFile`
+  make a missing one `ErrNoSuchDatabase`. A destination server named
+  without a database takes the source's name.
 - Whether a destination database exists is asked of its server over a
   link with no tools, closed at once (`lookForDatabase`). Only a request
   with `CreateDatabase` asks for the server with tools, and only when the

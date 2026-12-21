@@ -22,7 +22,8 @@ var (
 	// server without one.
 	ErrNoDatabase = errors.New("no database named")
 	// ErrNoSuchDatabase: a destination database does not exist and was not
-	// asked to be created.
+	// asked to be created, or a database that is read is a file that does
+	// not exist.
 	ErrNoSuchDatabase = errors.New("database does not exist")
 	// ErrDatabaseNotAllowed: a target names a database its policy does not
 	// let it use.

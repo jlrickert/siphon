@@ -33,7 +33,7 @@ func (c *Client) Ping(ctx context.Context, t engine.Target) (*PingResult, error)
 }
 
 func (c *Client) ping(ctx context.Context, t engine.Target) (*PingResult, error) {
-	t, e, err := c.prepareTarget(t)
+	t, e, err := c.prepareSource(t)
 	if err != nil {
 		return nil, err
 	}
@@ -92,7 +92,7 @@ func (c *Client) Inspect(ctx context.Context, t engine.Target) (*Inspection, err
 }
 
 func (c *Client) inspect(ctx context.Context, t engine.Target) (*Inspection, error) {
-	t, e, err := c.prepareTarget(t)
+	t, e, err := c.prepareSource(t)
 	if err != nil {
 		return nil, err
 	}

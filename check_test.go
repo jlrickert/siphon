@@ -98,6 +98,14 @@ func TestCheckTransfer(t *testing.T) {
 	file := engine.Target{Name: "lite", Kind: fakeengine.FileKind, Address: engine.Address{Path: "/data/a.fake"}}
 	require.ErrorIs(t, check(TransferRequest{From: src, To: to(file)}), engine.ErrUnsupported)
 	require.ErrorIs(t, check(TransferRequest{From: file, To: to(file)}), ErrSameDatabase)
+	respelt := file
+	respelt.Address.Path = "/data/../data/a.fake"
+	require.ErrorIs(t, check(TransferRequest{From: file, To: to(respelt)}), ErrSameDatabase)
+	// A dump into the source's own file would empty it before reading it.
+	err = check(TransferRequest{From: file, To: ToFile{Path: "/data/./a.fake"}})
+	require.ErrorIs(t, err, ErrSameDatabase)
+	require.ErrorContains(t, err, "/data/./a.fake is the source's own file")
+	require.NoError(t, check(TransferRequest{From: file, To: ToFile{Path: "/data/a.sql"}}))
 	viaFile := file
 	viaFile.Via = engine.SSHRoute{Host: "hop"}
 	require.ErrorIs(t, check(TransferRequest{From: viaFile, To: ToFile{Path: "x"}}), engine.ErrUnsupported)

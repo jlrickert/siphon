@@ -385,6 +385,20 @@ func (s *suite) prepareWritesNothing(t *testing.T) {
 
 func (s *suite) missingDatabase(t *testing.T) {
 	src, missing := s.h.Seeded(t), s.h.Missing(t)
+
+	// A missing source is refused, and reading it makes nothing.
+	_, err := s.h.Client.Inspect(s.ctx, missing)
+	require.Error(t, err)
+	out := filepath.Join(t.TempDir(), "missing.sql")
+	err = s.prepareErr(t, siphon.TransferRequest{From: missing, To: siphon.ToFile{Path: out}})
+	require.Error(t, err)
+	if !s.caps.Servers {
+		require.ErrorIs(t, err, siphon.ErrNoSuchDatabase)
+	}
+	require.False(t, s.exists(t, missing), "reading made it")
+	_, err = s.h.Client.Runtime().Stat(out, false)
+	require.Error(t, err, "preparing wrote the file")
+
 	if s.caps.Servers {
 		err := s.prepareErr(t, whole(src, missing))
 		require.ErrorIs(t, err, siphon.ErrNoSuchDatabase)
@@ -444,6 +458,12 @@ func (s *suite) refusals(t *testing.T) {
 	require.ErrorContains(t, err, "no_such_table")
 
 	require.ErrorIs(t, s.prepareErr(t, whole(src, src)), siphon.ErrSameDatabase)
+	if src.Address.Path != "" {
+		// A dump into the source's own file would empty it first.
+		into := siphon.TransferRequest{From: src, To: siphon.ToFile{Path: src.Address.Path}}
+		require.ErrorIs(t, s.prepareErr(t, into), siphon.ErrSameDatabase)
+		require.Equal(t, int64(400), s.count(t, src, "orders"))
+	}
 
 	// Rows only go into tables that are there.
 	req = whole(src, dst)

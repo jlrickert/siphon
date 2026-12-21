@@ -149,6 +149,9 @@ func (c *Client) prepareTransfer(ctx context.Context, req TransferRequest) (_ *J
 		return nil, err
 	}
 	caps := e.Caps()
+	if err := c.requireFile(from, caps); err != nil {
+		return nil, err
+	}
 	j := &Job{c: c, engine: e, sc: scope.New(c.rt), req: req, planner: e.Planner(), From: from.Label()}
 	defer func() {
 		if err != nil {
@@ -288,6 +291,10 @@ func (c *Client) checkTransfer(req *TransferRequest) (from, to engine.Target, e 
 		if req.Content == engine.ContentDataAppend {
 			return from, to, nil, fmt.Errorf("%w: rows are appended to tables, and a file has none", ErrInvalidRequest)
 		}
+		if from.Address.Path != "" && c.samePath(from.Address.Path, dst.Path) {
+			// The file is emptied before the dump reads it.
+			return from, to, nil, fmt.Errorf("%w: %s is the source's own file", ErrSameDatabase, dst.Path)
+		}
 	case ToDatabase:
 		to = dst.Target
 		if to.Kind != from.Kind {
@@ -306,7 +313,7 @@ func (c *Client) checkTransfer(req *TransferRequest) (from, to engine.Target, e 
 		if dst.CreateDatabase && !caps.CreateDatabase {
 			return from, to, nil, fmt.Errorf("%w: %s cannot create a database", engine.ErrUnsupported, to.Kind)
 		}
-		if sameDatabase(from, to) {
+		if sameDatabase(from, to) || (from.Address.Path != "" && to.Address.Path != "" && c.samePath(from.Address.Path, to.Address.Path)) {
 			return from, to, nil, ErrSameDatabase
 		}
 		dst.Target = to
