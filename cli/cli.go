@@ -170,6 +170,7 @@ func NewRootCmd(app *App) *cobra.Command {
 		newRestoreCmd(app),
 		newSecretCmd(app),
 		newAgentCmd(app),
+		newMCPCmd(app),
 	)
 	return cmd
 }
