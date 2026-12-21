@@ -1,0 +1,355 @@
+//go:build integration
+
+package login
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	_ "github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/stretchr/testify/require"
+)
+
+// The stack's databases: user siphon, password siphonpass, database shop.
+// These tests only read shop; the users some of them make are their own.
+const (
+	stackUser     = "siphon"
+	stackPassword = "siphonpass"
+)
+
+type stackServer struct{ name, version string }
+
+var (
+	mariaServers = []stackServer{{"maria-src", "13.1"}, {"maria-dst", "11.8"}}
+	pgServers    = []stackServer{{"pg-src", "19"}, {"pg-dst", "18"}}
+)
+
+// serve starts a proxy to address on a unix socket and returns the socket's
+// path. Errors of connections that were not logged in are collected.
+func serve(t *testing.T, handshake Handshake, address, socketName, user, password, database string) (socket string, failures func() []string) {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "login-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socket = filepath.Join(dir, socketName)
+	ln, err := net.Listen("unix", socket)
+	require.NoError(t, err)
+
+	dial := func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", address)
+	}
+	errs := make(chan string, 64)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		Serve(ctx, ln, handshake, Server{Dial: dial, User: user, Password: []byte(password), Database: database},
+			func(err error) { errs <- err.Error() })
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	return socket, func() []string {
+		var out []string
+		for {
+			select {
+			case e := <-errs:
+				out = append(out, e)
+			default:
+				return out
+			}
+		}
+	}
+}
+
+// tool runs a client tool with an environment that holds no password, and
+// returns its standard output.
+func tool(t *testing.T, env []string, name string, args ...string) (string, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH"), "HOME=/nonexistent"}, env...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		return stdout.String(), fmt.Errorf("%s: %w: %s", name, err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.String(), nil
+}
+
+// without drops the lines of a dump that differ between two runs of the same
+// dump: the host it names, and pg_dump's random restrict token.
+func without(dump string) string {
+	var kept []string
+	for _, line := range strings.Split(dump, "\n") {
+		if strings.HasPrefix(line, "-- Host:") || strings.HasPrefix(line, `\restrict`) || strings.HasPrefix(line, `\unrestrict`) {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.Join(kept, "\n")
+}
+
+func mariadb(socket string, args ...string) []string {
+	return append([]string{"--no-defaults", "--skip-ssl", "--socket=" + socket, "--user=whoever"}, args...)
+}
+
+func TestMariaDB_ClientsLogInWithoutAPassword(t *testing.T) {
+	for _, server := range mariaServers {
+		t.Run(server.name, func(t *testing.T) {
+			socket, failures := serve(t, MariaDB, server.name+":3306", "mysql.sock", stackUser, stackPassword, "shop")
+
+			// The client: any user name, no password.
+			out, err := tool(t, nil, "mariadb", mariadb(socket, "-N", "-e", "SELECT CURRENT_USER(), DATABASE(), VERSION()", "shop")...)
+			require.NoError(t, err)
+			require.Contains(t, out, "siphon@%\tshop\t"+server.version)
+
+			// A client that sends a password of its own, and names no
+			// database, changes nothing: the session's database is used.
+			out, err = tool(t, nil, "mariadb", mariadb(socket, "--password=not-it", "-N", "-e", "SELECT CURRENT_USER(), DATABASE()")...)
+			require.NoError(t, err)
+			require.Contains(t, out, "siphon@%\tshop")
+
+			// One that names another database gets the session's.
+			out, err = tool(t, nil, "mariadb", mariadb(socket, "-N", "-e", "SELECT DATABASE()", "mysql")...)
+			require.NoError(t, err)
+			require.Equal(t, "shop\n", out)
+
+			// A large result.
+			out, err = tool(t, nil, "mariadb", mariadb(socket, "--max-allowed-packet=64M", "-N", "-e",
+				"SELECT LENGTH(REPEAT('x', 10000000)), REPEAT('y', 10000000)")...)
+			require.NoError(t, err)
+			require.Len(t, out, len("10000000\t")+10_000_000+1)
+
+			// The Go driver.
+			db, err := sql.Open("mysql", "whoever@unix("+socket+")/shop")
+			require.NoError(t, err)
+			defer func() { _ = db.Close() }()
+			// With arguments, so the statement is prepared and its rows come
+			// in the binary form.
+			var user string
+			var sum int
+			require.NoError(t, db.QueryRow("SELECT CURRENT_USER(), ? + ?", 20, 22).Scan(&user, &sum))
+			require.Equal(t, "siphon@%", user)
+			require.Equal(t, 42, sum)
+
+			require.Empty(t, failures())
+		})
+	}
+}
+
+// A session for the server names no database.
+func TestMariaDB_ServerSession(t *testing.T) {
+	for _, server := range mariaServers {
+		t.Run(server.name, func(t *testing.T) {
+			socket, failures := serve(t, MariaDB, server.name+":3306", "mysql.sock", stackUser, stackPassword, "")
+			out, err := tool(t, nil, "mariadb", mariadb(socket, "-N", "-e", "SELECT IFNULL(DATABASE(), 'none')", "shop")...)
+			require.NoError(t, err)
+			require.Equal(t, "none\n", out)
+			require.Empty(t, failures())
+		})
+	}
+}
+
+func TestMariaDB_ADumpThroughTheProxyIsTheSameDump(t *testing.T) {
+	for _, server := range mariaServers {
+		t.Run(server.name, func(t *testing.T) {
+			socket, failures := serve(t, MariaDB, server.name+":3306", "mysql.sock", stackUser, stackPassword, "shop")
+
+			args := []string{"--no-defaults", "--skip-dump-date", "--single-transaction", "--routines", "--triggers", "--events"}
+			direct, err := tool(t, []string{"MYSQL_PWD=" + stackPassword}, "mariadb-dump",
+				append(args, "--skip-ssl", "--host="+server.name, "--user="+stackUser, "shop")...)
+			require.NoError(t, err)
+			proxied, err := tool(t, nil, "mariadb-dump", append(args, "--skip-ssl", "--socket="+socket, "--user=whoever", "shop")...)
+			require.NoError(t, err)
+
+			if strings.HasSuffix(server.name, "-src") {
+				require.Contains(t, direct, "INSERT INTO `orders`", "the seed is loaded (mise run seed)")
+			}
+			require.Equal(t, without(direct), without(proxied))
+			require.Empty(t, failures())
+		})
+	}
+}
+
+// mariaRoot is a root connection to server, for making a test's own users.
+func mariaRoot(t *testing.T, server string) *sql.DB {
+	t.Helper()
+	root, err := sql.Open("mysql", "root:rootpass@tcp("+server+":3306)/")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = root.Close() })
+	return root
+}
+
+func TestMariaDB_Ed25519(t *testing.T) {
+	const user = "login_ed25519"
+	for _, server := range mariaServers {
+		t.Run(server.name, func(t *testing.T) {
+			root := mariaRoot(t, server.name)
+			_, _ = root.Exec("INSTALL SONAME 'auth_ed25519'") // an error when it is installed already
+			_, err := root.Exec("CREATE OR REPLACE USER " + user + "@'%' IDENTIFIED VIA ed25519 USING PASSWORD('ed-secret')")
+			require.NoError(t, err)
+			t.Cleanup(func() { _, _ = root.Exec("DROP USER IF EXISTS " + user + "@'%'") })
+			_, err = root.Exec("GRANT SELECT ON shop.* TO " + user + "@'%'")
+			require.NoError(t, err)
+
+			socket, failures := serve(t, MariaDB, server.name+":3306", "mysql.sock", user, "ed-secret", "shop")
+			out, err := tool(t, nil, "mariadb", mariadb(socket, "-N", "-e", "SELECT CURRENT_USER()", "shop")...)
+			require.NoError(t, err)
+			require.Contains(t, out, user+"@%")
+			require.Empty(t, failures())
+
+			// And the wrong password for it is the server's refusal.
+			socket, _ = serve(t, MariaDB, server.name+":3306", "mysql.sock", user, "wrong", "shop")
+			_, err = tool(t, nil, "mariadb", mariadb(socket, "-e", "SELECT 1")...)
+			require.ErrorContains(t, err, "Access denied for user '"+user+"'")
+		})
+	}
+}
+
+func TestMariaDB_AWrongPasswordIsTheServersRefusal(t *testing.T) {
+	for _, server := range mariaServers {
+		t.Run(server.name, func(t *testing.T) {
+			socket, failures := serve(t, MariaDB, server.name+":3306", "mysql.sock", stackUser, "wrong", "shop")
+
+			_, err := tool(t, nil, "mariadb", mariadb(socket, "-e", "SELECT 1")...)
+			require.ErrorContains(t, err, "Access denied for user 'siphon'")
+			require.NotContains(t, err.Error(), "wrong")
+			require.Len(t, failures(), 1)
+
+			// The Go driver gets the same refusal.
+			db, err := sql.Open("mysql", "whoever@unix("+socket+")/shop")
+			require.NoError(t, err)
+			defer func() { _ = db.Close() }()
+			require.ErrorContains(t, db.Ping(), "Access denied for user 'siphon'")
+		})
+	}
+}
+
+func pgTarget(socket, database string) string {
+	return "host=" + filepath.Dir(socket) + " port=5432 user=whoever dbname=" + database
+}
+
+func TestPostgres_ClientsLogInWithoutAPassword(t *testing.T) {
+	for _, server := range pgServers {
+		t.Run(server.name, func(t *testing.T) {
+			socket, failures := serve(t, Postgres, server.name+":5432", ".s.PGSQL.5432", stackUser, stackPassword, "shop")
+			target := pgTarget(socket, "shop")
+
+			out, err := tool(t, nil, "psql", "-X", "-At", "-c", "SELECT current_user, current_database(), current_setting('server_version_num')::int / 10000", target)
+			require.NoError(t, err)
+			require.Equal(t, "siphon|shop|"+server.version+"\n", out)
+
+			// The newest protocol, which has longer cancel keys.
+			out, err = tool(t, nil, "psql", "-X", "-At", "-c", "SELECT current_user", target+" max_protocol_version=latest")
+			require.NoError(t, err)
+			require.Equal(t, "siphon\n", out)
+
+			// A large result.
+			out, err = tool(t, nil, "psql", "-X", "-At", "-c", "SELECT repeat('y', 10000000)", target)
+			require.NoError(t, err)
+			require.Len(t, out, 10_000_001)
+
+			// The Go driver, and a cancel, which arrives as a connection of
+			// its own.
+			ctx := context.Background()
+			conn, err := pgx.Connect(ctx, target+" sslmode=disable")
+			require.NoError(t, err)
+			defer func() { _ = conn.Close(ctx) }()
+			var user string
+			require.NoError(t, conn.QueryRow(ctx, "SELECT current_user").Scan(&user))
+			require.Equal(t, "siphon", user)
+
+			// A cancel request names the server's process and key, which the
+			// client got from the proxy, and must reach the server.
+			started := time.Now()
+			go func() {
+				time.Sleep(300 * time.Millisecond)
+				_ = conn.PgConn().CancelRequest(ctx)
+			}()
+			_, err = conn.Exec(ctx, "SELECT pg_sleep(30)")
+			var pgErr *pgconn.PgError
+			require.True(t, errors.As(err, &pgErr), "%v", err)
+			require.Equal(t, "57014", pgErr.Code, "query_canceled")
+			require.Less(t, time.Since(started), 5*time.Second)
+
+			// The connection is still good afterwards.
+			require.NoError(t, conn.QueryRow(ctx, "SELECT current_user").Scan(&user))
+
+			require.Empty(t, failures())
+		})
+	}
+}
+
+// Only the session's database may be named; a server session works in the
+// postgres database.
+func TestPostgres_OnlyTheSessionsDatabase(t *testing.T) {
+	for _, server := range pgServers {
+		t.Run(server.name, func(t *testing.T) {
+			socket, failures := serve(t, Postgres, server.name+":5432", ".s.PGSQL.5432", stackUser, stackPassword, "shop")
+			_, err := tool(t, nil, "psql", "-X", "-At", "-c", "SELECT 1", pgTarget(socket, "postgres"))
+			require.ErrorContains(t, err, `this session is for the database "shop", not "postgres"`)
+			require.Len(t, failures(), 1)
+
+			socket, failures = serve(t, Postgres, server.name+":5432", ".s.PGSQL.5432", stackUser, stackPassword, "")
+			out, err := tool(t, nil, "psql", "-X", "-At", "-c", "SELECT current_database()", pgTarget(socket, "postgres"))
+			require.NoError(t, err)
+			require.Equal(t, "postgres\n", out)
+			_, err = tool(t, nil, "psql", "-X", "-At", "-c", "SELECT 1", pgTarget(socket, "shop"))
+			require.ErrorContains(t, err, `this session is for the database "postgres"`)
+			require.Len(t, failures(), 1)
+		})
+	}
+}
+
+func TestPostgres_ADumpThroughTheProxyIsTheSameDump(t *testing.T) {
+	for _, server := range pgServers {
+		t.Run(server.name, func(t *testing.T) {
+			socket, failures := serve(t, Postgres, server.name+":5432", ".s.PGSQL.5432", stackUser, stackPassword, "shop")
+
+			direct, err := tool(t, []string{"PGPASSWORD=" + stackPassword}, "pg_dump", "host="+server.name+" user=siphon dbname=shop")
+			require.NoError(t, err)
+			proxied, err := tool(t, nil, "pg_dump", pgTarget(socket, "shop"))
+			require.NoError(t, err)
+
+			if strings.HasSuffix(server.name, "-src") {
+				require.Contains(t, direct, "COPY public.orders", "the seed is loaded (mise run seed)")
+			}
+			require.Equal(t, without(direct), without(proxied))
+			require.Empty(t, failures())
+		})
+	}
+}
+
+func TestPostgres_AWrongPasswordIsTheServersRefusal(t *testing.T) {
+	for _, server := range pgServers {
+		t.Run(server.name, func(t *testing.T) {
+			socket, failures := serve(t, Postgres, server.name+":5432", ".s.PGSQL.5432", stackUser, "wrong", "shop")
+
+			_, err := tool(t, nil, "psql", "-X", "-c", "SELECT 1", pgTarget(socket, "shop"))
+			require.ErrorContains(t, err, `password authentication failed for user "siphon"`)
+			require.NotContains(t, err.Error(), "wrong")
+			require.Len(t, failures(), 1)
+
+			// The Go driver gets the same refusal, as the server's error.
+			_, err = pgx.Connect(context.Background(), pgTarget(socket, "shop")+" sslmode=disable")
+			var pgErr *pgconn.PgError
+			require.True(t, errors.As(err, &pgErr), "%v", err)
+			require.Equal(t, "28P01", pgErr.Code)
+		})
+	}
+}

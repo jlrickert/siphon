@@ -1,0 +1,166 @@
+// Package login logs in to a database server for a client that holds no
+// password.
+//
+// [Serve] accepts connections on a listener, usually a unix socket in a
+// private directory. For each one it dials the server, lets the client
+// believe it logged in with whatever it sent, logs in to the server itself
+// as the real user with the real password, and then copies bytes both ways.
+// The client is never sent the password, nor anything made from it it could
+// replay: the challenge it answers is the proxy's own.
+//
+// Only login methods that prove the password without sending it are
+// spoken: PostgreSQL's SCRAM, MariaDB's mysql_native_password and ed25519.
+// A server that asks for the password in the clear is refused, and the
+// client told so.
+//
+// What a client must know to use such a socket:
+//
+//   - Any user name will do and no password is asked for; one that is sent
+//     is ignored.
+//   - The socket offers no TLS: it is local, and what runs between the
+//     proxy and the server is the proxy's business. MariaDB's clients
+//     insist on TLS unless told otherwise, so the tools get --skip-ssl
+//     (and the Go driver tls=false, its default); PostgreSQL's ask, are
+//     told no, and go on, or are given sslmode=disable.
+//   - A connection is for the session's database ([Server.Database]); see
+//     [Postgres] and [MariaDB] for what each engine does with another.
+package login
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/jlrickert/siphon/engine"
+)
+
+// Dialer opens a connection to the database server.
+type Dialer func(ctx context.Context) (net.Conn, error)
+
+// Server is the server a proxy logs in to, and as whom. A client never sees
+// any of it but the database.
+type Server struct {
+	Dial     Dialer
+	User     string
+	Password []byte
+	// Database is the database the session is for. Empty is the server
+	// itself; for PostgreSQL that is its postgres database.
+	Database string
+}
+
+// Handshake logs the client in to s, and returns the server's connection
+// ready for the client's first command. On an error it has told the client
+// what the client may know, in the server's words when the server refused.
+type Handshake func(ctx context.Context, client net.Conn, s Server) (net.Conn, error)
+
+// For returns the handshake of an engine.
+func For(kind engine.Kind) (Handshake, error) {
+	switch kind {
+	case engine.MariaDB:
+		return MariaDB, nil
+	case engine.PostgreSQL:
+		return Postgres, nil
+	}
+	return nil, fmt.Errorf("siphon cannot log in for a client of %s", kind)
+}
+
+// handshakeTime is how long a client has to finish logging in. A client
+// that connects and says nothing does not hold a connection for ever.
+const handshakeTime = 30 * time.Second
+
+// Serve accepts connections on ln until ctx ends or ln is closed. Each one
+// is logged in with handshake and then copied to its server connection.
+// onError, when set, is told about each connection that could not be
+// logged in; the client was told too.
+//
+// When ctx ends, ln is closed and so is every connection still open, and
+// Serve returns once they are gone.
+func Serve(ctx context.Context, ln net.Listener, handshake Handshake, s Server, onError func(error)) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		wg    sync.WaitGroup
+		mu    sync.Mutex
+		conns = map[net.Conn]struct{}{}
+	)
+	track := func(c net.Conn) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if ctx.Err() != nil {
+			return false
+		}
+		conns[c] = struct{}{}
+		return true
+	}
+	untrack := func(c net.Conn) {
+		mu.Lock()
+		delete(conns, c)
+		mu.Unlock()
+		_ = c.Close()
+	}
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+		mu.Lock()
+		for c := range conns {
+			_ = c.Close()
+		}
+		mu.Unlock()
+	}()
+	defer wg.Wait()
+
+	for {
+		client, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		if !track(client) {
+			_ = client.Close()
+			return
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer untrack(client)
+			_ = client.SetDeadline(time.Now().Add(handshakeTime))
+			hctx, stop := context.WithTimeout(ctx, handshakeTime)
+			server, err := handshake(hctx, client, s)
+			stop()
+			if err != nil {
+				if onError != nil && !errors.Is(err, errHandled) && ctx.Err() == nil {
+					onError(err)
+				}
+				return
+			}
+			if !track(server) {
+				_ = server.Close()
+				return
+			}
+			defer untrack(server)
+			_ = client.SetDeadline(time.Time{})
+			_ = server.SetDeadline(time.Time{})
+			splice(client, server)
+		}()
+	}
+}
+
+// errHandled marks a connection that ended as it should without a session,
+// such as a cancel request.
+var errHandled = errors.New("handled")
+
+// splice copies both ways until either side ends, then closes both so the
+// other copy ends too.
+func splice(a, b net.Conn) {
+	done := make(chan struct{}, 2)
+	go func() { _, _ = io.Copy(a, b); done <- struct{}{} }()
+	go func() { _, _ = io.Copy(b, a); done <- struct{}{} }()
+	<-done
+	_ = a.Close()
+	_ = b.Close()
+	<-done
+}
