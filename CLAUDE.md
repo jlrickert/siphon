@@ -8,10 +8,12 @@ siphon moves databases around: transfer between databases, and backup and
 restore, for MariaDB, PostgreSQL and SQLite. It is being rebuilt on the
 `next` branch. So far there is the binary with `version`, the development
 stack, the checks, the contracts in `engine/`, reading the configuration
-(`config/`), SSH hops (`transport/`), and the vault, the login proxy and
+(`config/`), SSH hops (`transport/`), the vault, the login proxy and
 the password agent (`secret/`, `login/`, `agent/`), which no command uses
-yet; **no feature is written yet**. This file describes only what exists
-in the tree. Update it when code lands, never ahead of it.
+yet, and the library's core (ping, inspect, query and transfer), proven
+on a fake engine; **no real engine and no command for them is written
+yet**. This file describes only what exists in the tree. Update it when
+code lands, never ahead of it.
 
 ## Branches
 
@@ -78,6 +80,15 @@ and a password agent for all three engines. It is there to read.
 | `secret/` | The vault, format 2: entries (`Entry`: a password, the `Binding` it may be used for, and a `Policy`) under one passphrase, as bytes in and out (argon2id, XChaCha20-Poly1305). No file I/O. |
 | `login/` | Logs in to a server for a client that holds no password: the PostgreSQL and MariaDB handshakes, and `Serve`, which serves them on a listener. |
 | `agent/` | The password agent: `Keyring` (the unlocked vault), `Decide` (the policy), a queue of requests waiting, sessions served with `login`, the audit log, and the HTTP protocol on its socket. `Client` is the other side. `DefaultApprover` asks with a dialog on a Mac and at the agent's terminal. |
+| `siphon.go`, `inspect.go`, `query.go`, `transfer.go`, `selection.go`, `database.go`, `errors.go` | The library (package `siphon`): `New(Options)` gives a `Client` with `Ping`, `Inspect`, `Query` and `PrepareTransfer`, which returns a `*Job` (`Steps`, `Notices`, `Pending`) to `Run` once and `Close`. Requests are sum types (`Destination` is `ToDatabase` or `ToFile`; `Selection` is `Objects` or `Only`); `Rows` filters rows. Errors are `*OpError` around sentinels (`ErrNoSuchDatabase`, `ErrReadOnly`, `ErrSameDatabase`, ...); a run that fails wraps `ErrTransferFailed` and a `*Failure`. |
+| `engine/filter.go`, `chunk.go`, `excerpt.go` | Helpers engines share: `RowFilter.Render` and `SelectTail` (a `Rows` filter as SQL in an engine's `FilterSyntax`), `SplitRange` (key ranges for chunks, at most `MaxChunks`), `Excerpt` (a tool's error cut down). |
+| `proc/` | Running client programs: `Find` (a target's override, else the injected `LookFunc`), `Prepare` (a `ToolCall` with `{file:...}` refs made paths), `Pipe.Run` (source into sink, through an optional rewrite, counting bytes), `Output`, `ToolError` (program, exit, stderr tail). |
+| `connect/` | `Direct(rt, hopper)`: the connector that dials a target itself, over TCP, a unix socket, or an SSH hop, and runs a `password_command`. It refuses an agent `Secret` (`ErrNeedsAgent`). |
+| `internal/job/` | Runs a plan's steps (`Run`): parallel groups on a pool, largest first, a failed table's later steps skipped, cleanups always run, progress events on the runtime's clock, plan files written private. |
+| `internal/scope/` | `Scope`: what an operation opened, closed in reverse once; `MakePrivateDir`. |
+| `internal/pool/`, `internal/topo/`, `internal/sqlclass/`, `internal/format/` | A bounded worker pool; a deterministic topological sort; whether SQL plainly writes; query results as a table, CSV or JSON (`columns` and `rows`). |
+| `internal/fakeengine/` | A complete engine for unit tests, server (`StartServer`) and file (`Options{Files: true}`) kinds, whose dump and load tools are real processes: the test binary run again (`RunToolIfAsked`, `LookPath`). `Shop()` is the stack's dataset. |
+| `internal/conformance/` | The cases every engine must pass (`Run(t, Harness)`), run on the fake engine as unit tests. |
 | `internal/outdated/` | The program behind `mise run outdated`. A development tool, no part of siphon. |
 | `stack/` | Development stack: compose file, forwarding-only sshd image, the `tools` image (Go and every engine's client tools), scripts. |
 | `fixtures/<engine>/` | Seed SQL for the stack. Dates in it are fixed, never relative to now. |
@@ -99,6 +110,38 @@ Things to keep true about `engine/`:
   inventory, its session gathers as `Facts` first.
 - Capabilities are declared once, in `Caps`, and requests are checked
   against them before anything is connected to.
+
+## The library
+
+Things to keep true about the package `siphon` and what it runs on:
+
+- A request is checked whole, against the engine's `Caps` and the targets'
+  policies, before anything is connected to: an unknown engine, a database
+  a target may not use, a write on a read-only target, a lock, snapshot,
+  chunk size or definer the engine cannot do, a move onto itself
+  (`sameDatabase`). Callers fill defaults from `Caps` (a `ChunkRows` on an
+  engine without `ParallelData` is refused, not ignored).
+- `PrepareTransfer` writes nothing: no database, file or directory is made.
+  What `Run` will make first is in `Job.Pending`. A missing database is
+  `ErrNoSuchDatabase` unless the request says `CreateDatabase` (made like
+  the source) or the engine is a file engine; preparing never opens a
+  missing file, because a file engine makes one when it opens it. A
+  destination server named without a database takes the source's name.
+- A `Job` runs once (`ErrJobUsed`). Read-only for a query rests on the
+  server's read-only transaction; `sqlclass` only turns away what plainly
+  writes before connecting.
+- Tools are found through `Options.LookPath` and the target's `Tools`
+  overrides, never `exec.LookPath` directly. A tool that is missing is a
+  notice when preparing and `ErrToolNotFound` when running.
+- Passwords reach tools only in files the plan names (`{file:...}`),
+  written 0600 in a private directory; never in arguments or environment.
+- When the source of a pipe fails, the sink is killed before anything else,
+  so a half-written load is never committed. Cleanups run after a failure
+  and after cancellation. With `ContinueOnError` the other tables go on and
+  every failure is in `*Failure`.
+- A dump into a file that fails is removed, unless `ContinueOnError`.
+- The library never prints and reads no configuration: `connect.Direct`
+  reads only what the target names (a `password_command`).
 
 ## Configuration
 
@@ -307,6 +350,8 @@ has logged in to the database itself. Things to keep true:
 mise run check             # verify, and outdated
 mise run verify            # build, lint (go vet + golangci-lint), unit tests with the race detector
 mise run outdated          # what has a newer release
+mise run test              # unit tests, with the race detector
+go test ./internal/conformance/ -run TestConformance_FakeServer -v  # shared cases, fake engine
 go test ./cli/ -run TestRun_Version -v   # one test
 mise run stack             # build and start the development stack
 mise run doctor            # the container engine, and the tools in the image
@@ -377,3 +422,13 @@ Things to keep true about the stack:
   `golang.org/x/crypto/ssh`, and checks that no client's arguments or
   environment hold a password:
   `stack/stack.sh run go test -race -tags integration -count=1 ./login/... ./agent/...`.
+- A package whose tests run the fake engine's tools has a `TestMain` that
+  calls `fakeengine.RunToolIfAsked()` first, and passes
+  `fakeengine.LookPath` as the client's `LookPath`. The tools' environment
+  sets `GORACE=atexit_sleep_ms=0`, or every race-built tool would wait a
+  second as it exits.
+- A behaviour every engine shares is a case in `internal/conformance/`, not
+  a test of one engine. `Run` takes a `Harness` (a client, the engine, and
+  targets that are seeded, empty and missing), so it is tied to no engine.
+- Tests that pipe programs use `/bin/sh` and are built only off windows
+  (`//go:build !windows`).
