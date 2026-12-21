@@ -7,9 +7,10 @@ Guidance for working in this repository.
 siphon moves databases around: transfer between databases, and backup and
 restore, for MariaDB, PostgreSQL and SQLite. It is being rebuilt on the
 `next` branch. So far there is the binary with `version`, the development
-stack, the checks, the contracts in `engine/`, and reading the
-configuration (`config/`); **no feature is written yet**. This file describes
-only what exists in the tree. Update it when code lands, never ahead of it.
+stack, the checks, the contracts in `engine/`, reading the configuration
+(`config/`), and SSH hops (`transport/`); **no feature is written yet**.
+This file describes only what exists in the tree. Update it when code lands,
+never ahead of it.
 
 ## Branches
 
@@ -71,6 +72,8 @@ and a password agent for all three engines. It is there to read.
 | `cli/` | Cobra commands. `App` is what every command shares, made once per run. Currently `version` only. |
 | `engine/` | The contracts the rest is built against, and no behaviour: `Kind` and `Caps`; `Target` (what config resolves, plain data); `Link`, `Login`, `ToolAccess` and `Connector`; `Hopper` and `Hop` (an SSH hop); `Engine`, `Session`, `Planner`; the move model (`Spec`, `DumpPlan`, `Step`, `Coverage`, `Loader`, `Notice`) and `Event`. |
 | `config/` | The configuration file (`Config`, `ConnectionConfig`, `SSHConfig`, `TableGroup`, `Profile`), strict parsing (`ParseConfig`, `DecodeStrict`, `retiredKeys`), merging (`MergeConfig`), validation (`Validate`, problems as `*Error`), `Service` (tiers, `ProjectRoot`, `EditTier`, the backup directory and backup references), `UpdateConfig` (keeps comments), and `Resolver`, which turns a reference into an `engine.Target`. |
+| `transport/` | SSH hops: `New(rt, Options)` is the `engine.Hopper`. The ssh program's carrier (`program_unix.go`, and `mux_unix.go`, the client side of OpenSSH's multiplexing protocol), siphon's own client (`builtin.go`), what it reads from ssh configuration (`ResolveSSH`, `sshconfig.go`), tool sockets (`relay.go`), and socket directories (`sockdir.go`). |
+| `internal/sshtest/` | An SSH host in the test's own process that only forwards, to the addresses it permits, and an echo server to forward to. |
 | `internal/outdated/` | The program behind `mise run outdated`. A development tool, no part of siphon. |
 | `stack/` | Development stack: compose file, forwarding-only sshd image, the `tools` image (Go and every engine's client tools), scripts. |
 | `fixtures/<engine>/` | Seed SQL for the stack. Dates in it are fixed, never relative to now. |
@@ -154,6 +157,68 @@ true about `config/`:
   values that did not change (`syncNode`). A new file is written 0600, an
   existing one keeps its mode.
 
+## SSH hops
+
+`transport.New(rt, Options)` opens an `engine.Hop`: a way to one host and
+port as an SSH host sees it. Things to keep true:
+
+- Two carriers. `SSHRoute.Client` `ssh` always runs the installed ssh
+  program, `builtin` always uses siphon's own client, and `auto` (the
+  default) runs the program when there is one on the runtime's PATH, so
+  everything in the user's ssh configuration works, and siphon's own client
+  only when there is none.
+- The program carrier is one master connection per hop:
+  `ssh -N -M -S <private dir>/ctl -o ControlPersist=no -o ClearAllForwardings=yes ... -- host`.
+  Open waits for its control socket, which ssh creates only once it is
+  logged in. Each `Dial` speaks OpenSSH's multiplexing protocol on that
+  socket (`MUX_C_NEW_STDIO_FWD`, what `ssh -W` asks a master) and hands the
+  master one end of a socket pair; the other end is the connection. So
+  there is no program per connection, the connection has deadlines, and a
+  refused forward is an error of `Dial` itself (`ErrRefused`).
+- The master's end of the pair is closed only after the master has
+  answered. A socket whose last descriptor is in flight can be reclaimed by
+  the kernel (macOS does), and the master then reads an end of stream from a
+  forward nobody closed.
+- A refusal is reported in the SSH host's words: the program carrier waits
+  (boundedly, `reportWait`) for the master's own line about it, which
+  reaches siphon through a pipe and can lag the answer. A failed start is
+  reported once the program has exited, when its error output is whole.
+- Nothing weakens host key checking. The program is given no
+  `StrictHostKeyChecking`; whatever the user's configuration says stands.
+  Siphon's own client fails an unknown or changed key with its fingerprint
+  and, for an unknown one, the `known_hosts` line to add; it never asks,
+  never writes `known_hosts`, and never uses `InsecureIgnoreHostKey`.
+- The program runs with `BatchMode=yes` unless `Options.Interactive`, so it
+  never prompts when nobody is there. Siphon's own client asks
+  `Options.Passphrase` for an encrypted key only when `Interactive`. Keys
+  come from the agent (`SSH_AUTH_SOCK`), then identity files.
+- `ResolveSSH` reads `HostName`, `Port`, `User`, `IdentityFile`,
+  `IdentitiesOnly`, `UserKnownHostsFile` and `StrictHostKeyChecking yes|ask`
+  for siphon's own client. Any other key that changes how the host is
+  reached or trusted (the `unsupported` list, `Match`, `%` tokens) is
+  `ErrNeedsSSHProgram`, never ignored. In `auto` that only matters when there
+  is no ssh program, and the error says so too (`ErrNoSSHProgram`).
+- The SSH host is always passed after `--`, and hosts or users starting
+  with `-` are refused, so configuration cannot inject ssh options. Paths in
+  the route are the runtime's and are given to ssh as host paths.
+- The far host is never looked up locally: it belongs to the SSH host.
+- No TCP port is ever opened locally. A tool socket (`Hop.ToolSocket`) is a
+  unix socket siphon serves in a new 0700 directory under `Options.TempDir`
+  (default `/tmp`, short enough for socket paths), whatever the carrier;
+  each connection to it is carried like one from `Dial`, and the end of one
+  direction is passed on without ending the other.
+- Siphon's own client's `Dial` returns one end of a `net.Pipe` copied to the
+  channel: an SSH channel has no deadlines, and drivers set them.
+- Socket directories are made with the `os` package and the SSH host is
+  dialed with `net`: the sanctioned exception to the runtime rule, since ssh
+  and client tools need real, short host paths. Keys, `known_hosts` and ssh
+  configuration are read through the runtime.
+- `Close` closes the tool sockets and every connection handed out, ends the
+  master (SIGTERM, then kill) and removes the directories. It may be called
+  more than once.
+- The program carrier and tool sockets need unix sockets (`//go:build
+  unix`); elsewhere `auto` is siphon's own client and `ToolSocket` refuses.
+
 ## Commands
 
 ```sh
@@ -206,3 +271,14 @@ Things to keep true about the stack:
 - Configuration is tested on files in the sandbox (`newService` and
   `writeTier` in `config/service_test.go`); `Resolver` on a `Config` built
   in the test, with its own `Getenv`.
+- Both SSH carriers are tested without the stack against `internal/sshtest`
+  (`transport/*_test.go`); the program carrier's tests run the installed
+  ssh program and are skipped where there is none. Socket directories go in
+  a short root made for the test, which is checked to be empty after
+  `Close`.
+- `transport/transport_integration_test.go` takes both carriers through the
+  stack's `remote` (its ssh config in `$SIPHON_STACK_STATE/ssh/config`, host
+  `siphon-remote`) to MariaDB and PostgreSQL, with the real client tools on
+  a tool socket, and checks refusals, an unknown host key, ssh-agent logins,
+  and that no directory or ssh program is left behind (child processes of
+  the test only). `stack/stack.sh run go test -race -tags integration -count=1 ./transport/...`

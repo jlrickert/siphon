@@ -1,0 +1,319 @@
+//go:build unix
+
+package transport
+
+import (
+	"context"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jlrickert/siphon/engine"
+	"github.com/jlrickert/siphon/internal/sshtest"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/ssh/knownhosts"
+)
+
+// openProgramHop opens a hop to the fixture's echo server with the ssh
+// program.
+func (f *sshFixture) openProgramHop(t *testing.T, far engine.Address) *programHop {
+	t.Helper()
+	hopper := New(f.rt, Options{Program: sshProgram(t), TempDir: f.root})
+	hop, err := hopper.Open(context.Background(), f.route(engine.SSHProgram), far)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = hop.Close() })
+	return hop.(*programHop)
+}
+
+func TestProgram_RoundTrip(t *testing.T) {
+	t.Parallel()
+	f := newSSHFixture(t)
+	hop := f.openProgramHop(t, f.far)
+
+	conn, err := hop.Dial(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "echo: hello", sshtest.RoundTrip(t, conn, "hello"))
+	require.Equal(t, "echo: again", sshtest.RoundTrip(t, conn, "again"))
+	require.Equal(t, 1, f.server.Channels())
+
+	// The connection is a socket of its own, with deadlines.
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(50*time.Millisecond)))
+	_, err = conn.Read(make([]byte, 1))
+	var timeout net.Error
+	require.ErrorAs(t, err, &timeout)
+	require.True(t, timeout.Timeout())
+
+	// Closing it ends its channel, and the master stays up for the next.
+	require.NoError(t, conn.Close())
+	require.Eventually(t, func() bool { return f.server.Channels() == 0 }, 5*time.Second, 10*time.Millisecond)
+	again, err := hop.Dial(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "echo: more", sshtest.RoundTrip(t, again, "more"))
+	require.Empty(t, hop.Diagnostic())
+
+	// Closing the hop ends the master, its connections, and its directory.
+	require.NoError(t, hop.Close())
+	require.NoError(t, hop.Close())
+	requireExited(t, hop)
+	_, err = again.Read(make([]byte, 1))
+	require.Error(t, err, "the hop closed what it had handed out")
+	requireEmpty(t, f.root)
+	_, err = hop.Dial(context.Background())
+	require.ErrorIs(t, err, ErrClosed)
+}
+
+func TestProgram_ManyAtOnce(t *testing.T) {
+	t.Parallel()
+	f := newSSHFixture(t)
+	hop := f.openProgramHop(t, f.far)
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			conn, err := hop.Dial(context.Background())
+			if err != nil {
+				t.Errorf("dial %d: %v", i, err)
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			message := "job " + strconv.Itoa(i)
+			if got := sshtest.RoundTrip(t, conn, message); got != "echo: "+message {
+				t.Errorf("got %q", got)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func requireExited(t *testing.T, hop *programHop) {
+	t.Helper()
+	select {
+	case <-hop.exited:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the ssh program was left running")
+	}
+}
+
+func TestProgram_RefusedDestination(t *testing.T) {
+	t.Parallel()
+	f := newSSHFixture(t)
+	hop := f.openProgramHop(t, engine.Address{Host: "localhost", Port: 9})
+
+	// The refusal is the SSH host's, in its words, and Dial says so itself.
+	_, err := hop.Dial(context.Background())
+	require.ErrorIs(t, err, ErrRefused)
+	require.ErrorContains(t, err, "the ssh host refused to open localhost:9")
+	require.ErrorContains(t, err, "administratively prohibited")
+	require.Contains(t, hop.Diagnostic(), "refused to open localhost:9: administratively prohibited")
+
+	// The master is still up, and refuses again.
+	_, err = hop.Dial(context.Background())
+	require.ErrorIs(t, err, ErrRefused)
+}
+
+func TestProgram_ToolSocket(t *testing.T) {
+	t.Parallel()
+	f := newSSHFixture(t)
+	hop := f.openProgramHop(t, f.far)
+
+	socket, err := hop.ToolSocket(".s.PGSQL.5432")
+	require.NoError(t, err)
+	require.Equal(t, ".s.PGSQL.5432", filepath.Base(socket))
+	info, err := os.Stat(filepath.Dir(socket))
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o700), info.Mode().Perm())
+
+	// Several connections at once, each carried on its own.
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			conn, err := net.Dial("unix", socket)
+			if err != nil {
+				t.Errorf("connect %d: %v", i, err)
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			message := "tool " + strconv.Itoa(i)
+			if got := sshtest.RoundTrip(t, conn, message); got != "echo: "+message {
+				t.Errorf("got %q", got)
+			}
+		})
+	}
+	wg.Wait()
+
+	// Any name will do when the engine does not care.
+	other, err := hop.ToolSocket("")
+	require.NoError(t, err)
+	require.NotEqual(t, filepath.Dir(socket), filepath.Dir(other))
+
+	_, err = hop.ToolSocket("../escape")
+	require.ErrorContains(t, err, "invalid socket name")
+
+	open, err := net.Dial("unix", socket)
+	require.NoError(t, err)
+	require.Equal(t, "echo: open", sshtest.RoundTrip(t, open, "open"))
+	require.NoError(t, hop.Close())
+	_, err = net.Dial("unix", socket)
+	require.Error(t, err)
+	require.NoError(t, open.SetDeadline(time.Now().Add(5*time.Second)))
+	_, err = open.Read(make([]byte, 1))
+	require.Error(t, err)
+	requireEmpty(t, f.root)
+	_, err = hop.ToolSocket("again.sock")
+	require.ErrorIs(t, err, ErrClosed)
+}
+
+func TestProgram_RefusedThroughTheToolSocketIsExplained(t *testing.T) {
+	t.Parallel()
+	f := newSSHFixture(t)
+	hop := f.openProgramHop(t, engine.Address{Host: "localhost", Port: 9})
+	socket, err := hop.ToolSocket("mysql.sock")
+	require.NoError(t, err)
+
+	conn, err := net.Dial("unix", socket)
+	require.NoError(t, err)
+	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+	_, err = conn.Read(make([]byte, 1))
+	require.Error(t, err, "the connection is dropped")
+	require.Contains(t, hop.Diagnostic(), "refused to open localhost:9: administratively prohibited")
+}
+
+func TestProgram_HostKeys(t *testing.T) {
+	t.Parallel()
+	program := sshProgram(t)
+
+	for name, known := range map[string]func(*testing.T, *sshFixture) []byte{
+		"unknown": func(*testing.T, *sshFixture) []byte { return nil },
+		"changed": func(t *testing.T, f *sshFixture) []byte {
+			other, _ := sshtest.NewKey(t, "")
+			return []byte(knownhosts.Line([]string{knownhosts.Normalize(f.server.Addr)}, other.PublicKey()) + "\n")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newSSHFixture(t)
+			require.NoError(t, f.rt.WriteFile("/keys/known_hosts", known(t, f), 0o600))
+			hopper := New(f.rt, Options{Program: program, TempDir: f.root})
+			_, err := hopper.Open(context.Background(), f.route(engine.SSHProgram), f.far)
+			require.ErrorContains(t, err, "ssh exited before the connection was up")
+			require.ErrorContains(t, err, "Host key verification failed")
+			requireEmpty(t, f.root)
+			// Nothing was added to known_hosts.
+			content, err := f.rt.ReadFile("/keys/known_hosts")
+			require.NoError(t, err)
+			require.Equal(t, known(t, f) == nil, len(content) == 0)
+		})
+	}
+}
+
+func TestProgram_ThatExitsReportsItsOutput(t *testing.T) {
+	t.Parallel()
+	f := newSSHFixture(t)
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "ssh")
+	require.NoError(t, os.WriteFile(fake, []byte("#!/bin/sh\necho 'no route to host' >&2\nexit 255\n"), 0o700))
+
+	// The account is whole by the time it is reported: no waiting it out,
+	// and nothing left behind.
+	hopper := New(f.rt, Options{Program: fake, TempDir: f.root})
+	_, err := hopper.Open(context.Background(), f.route(engine.SSHProgram), f.far)
+	require.ErrorContains(t, err, "ssh exited before the connection was up: no route to host")
+	requireEmpty(t, f.root)
+}
+
+func TestProgram_OpenStopsWithTheContext(t *testing.T) {
+	t.Parallel()
+	f := newSSHFixture(t)
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "ssh")
+	// An ssh that never connects.
+	require.NoError(t, os.WriteFile(fake, []byte("#!/bin/sh\nexec sleep 60\n"), 0o700))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	hopper := New(f.rt, Options{Program: fake, TempDir: f.root})
+	_, err := hopper.Open(ctx, f.route(engine.SSHProgram), f.far)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	requireEmpty(t, f.root)
+}
+
+func TestProgram_ConnectionLost(t *testing.T) {
+	t.Parallel()
+	f := newSSHFixture(t)
+	hop := f.openProgramHop(t, f.far)
+
+	f.server.Close()
+	requireExited(t, hop)
+	_, err := hop.Dial(context.Background())
+	require.ErrorIs(t, err, ErrClosed)
+	require.NoError(t, hop.Close())
+	requireEmpty(t, f.root)
+}
+
+func TestMasterArgs(t *testing.T) {
+	t.Parallel()
+
+	args := masterArgs(engine.SSHRoute{
+		Host: "bastion", Port: 2222, User: "deploy", IdentityFile: "/k/id", ConfigFile: "/k/config",
+	}, "/tmp/siphon-1/ctl", true)
+	require.Equal(t, []string{
+		"-N", "-M", "-S", "/tmp/siphon-1/ctl",
+		"-o", "ControlPersist=no",
+		"-o", "ClearAllForwardings=yes",
+		"-o", "ServerAliveInterval=30",
+		"-o", "BatchMode=yes",
+		"-F", "/k/config",
+		"-i", "/k/id", "-o", "IdentitiesOnly=yes",
+		"-p", "2222",
+		"-l", "deploy",
+		"--", "bastion",
+	}, args)
+
+	// Nothing optional is passed, so ssh's own configuration decides; a
+	// person at the terminal may be asked.
+	args = masterArgs(engine.SSHRoute{Host: "bastion"}, "/tmp/s/ctl", false)
+	require.Equal(t, []string{
+		"-N", "-M", "-S", "/tmp/s/ctl",
+		"-o", "ControlPersist=no",
+		"-o", "ClearAllForwardings=yes",
+		"-o", "ServerAliveInterval=30",
+		"--", "bastion",
+	}, args)
+	require.NotContains(t, strings.Join(args, " "), "StrictHostKeyChecking")
+}
+
+func TestCleanSSHOutput(t *testing.T) {
+	t.Parallel()
+
+	output := "setsockopt TCP_NODELAY: Operation not supported on socket\n" +
+		"channel 1: open failed: administratively prohibited: open failed\n\n"
+	require.Equal(t, "channel 1: open failed: administratively prohibited: open failed", cleanSSHOutput(output))
+	require.Empty(t, cleanSSHOutput("setsockopt TCP_NODELAY: Operation not supported on socket\n"))
+	require.Equal(t, "administratively prohibited: open failed", lastOpenFailure(output))
+	require.Empty(t, lastOpenFailure("Connection closed\n"))
+}
+
+func TestWatchedBuffer(t *testing.T) {
+	t.Parallel()
+	b := newWatchedBuffer()
+	found := func(s string) (string, bool) { return s, strings.Contains(s, "open failed") }
+
+	// What comes a little later is waited for.
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		_, _ = b.Write([]byte("channel 2: "))
+		_, _ = b.Write([]byte("open failed: prohibited\n"))
+	}()
+	got, ok := b.waitFor(5*time.Second, found)
+	require.True(t, ok)
+	require.Contains(t, got, "prohibited")
+
+	// What never comes is waited for only so long.
+	_, ok = newWatchedBuffer().waitFor(30*time.Millisecond, found)
+	require.False(t, ok)
+}
