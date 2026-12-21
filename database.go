@@ -58,24 +58,9 @@ func (c *Client) openDestination(ctx context.Context, sc *scope.Scope, e engine.
 
 	exists := true
 	if caps.Servers {
-		need := d.need
-		need.Database = ""
-		server, link, err := c.open(ctx, sc, e, t, need)
-		if err != nil {
+		var err error
+		if exists, err = c.lookForDatabase(ctx, sc, e, d, create); err != nil {
 			return nil, err
-		}
-		databases, err := server.Databases(ctx)
-		if err != nil {
-			return nil, err
-		}
-		exists = false
-		for _, db := range databases {
-			if db.Name == t.Database {
-				exists = true
-			}
-		}
-		if !exists {
-			d.server, d.link = server, link
 		}
 	} else if t.Address.Path != "" {
 		if _, err := c.rt.Stat(t.Address.Path, true); errors.Is(err, fs.ErrNotExist) {
@@ -117,6 +102,46 @@ func (c *Client) openDestination(ctx context.Context, sc *scope.Scope, e engine.
 		return nil, err
 	}
 	return d, nil
+}
+
+// lookForDatabase asks d's server whether d's database is there. The
+// session on the server is closed at once, unless the database is missing
+// and create is set: it is then kept in sc as d.server, to make the
+// database with, and as d.link it serves the tools too. Without create it
+// asks for no more than a list of databases needs, so an agent is asked for
+// nothing the tools could use, and an SSH host serves the tools no socket.
+func (c *Client) lookForDatabase(ctx context.Context, sc *scope.Scope, e engine.Engine, d *destination, create bool) (bool, error) {
+	need := engine.Need{Purpose: d.need.Purpose}
+	if create {
+		need.Tools, need.ToolSocket = true, d.need.ToolSocket
+	}
+	check := scope.New(c.rt)
+	server, link, err := c.open(ctx, check, e, d.target, need)
+	if err != nil {
+		_ = check.Close()
+		return false, err
+	}
+	databases, err := server.Databases(ctx)
+	if err != nil {
+		_ = check.Close()
+		return false, err
+	}
+	for _, db := range databases {
+		if db.Name == d.target.Database {
+			// Only listed: what closing it says changes nothing.
+			_ = check.Close()
+			return true, nil
+		}
+	}
+	if !create {
+		_ = check.Close()
+		return false, nil
+	}
+	if err := sc.Add(check.Close); err != nil {
+		return false, err
+	}
+	d.server, d.link = server, link
+	return false, nil
 }
 
 // databaseName names t's database in messages.

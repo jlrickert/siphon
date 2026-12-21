@@ -3,6 +3,7 @@ package siphon_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -502,3 +503,85 @@ func TestTransfer_FileEngine(t *testing.T) {
 	require.Len(t, db.Tables["orders"].Rows, 400)
 }
 
+// counting is a connector that records what each link was asked for, and
+// which are still open.
+type counting struct {
+	engine.Connector
+	mu    sync.Mutex
+	needs []engine.Need
+	open  map[int]bool
+}
+
+type countedLink struct {
+	engine.Link
+	c *counting
+	n int
+}
+
+func (l countedLink) Close() error {
+	l.c.mu.Lock()
+	delete(l.c.open, l.n)
+	l.c.mu.Unlock()
+	return l.Link.Close()
+}
+
+func (c *counting) Connect(ctx context.Context, t engine.Target, need engine.Need) (engine.Link, error) {
+	link, err := c.Connector.Connect(ctx, t, need)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.open == nil {
+		c.open = map[int]bool{}
+	}
+	c.needs = append(c.needs, engine.Need{Database: need.Database, Tools: need.Tools})
+	c.open[len(c.needs)-1] = true
+	return countedLink{Link: link, c: c, n: len(c.needs) - 1}, nil
+}
+
+func (c *counting) take() (needs []engine.Need, open []int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	needs, c.needs = c.needs, nil
+	for n := range c.open {
+		open = append(open, n)
+	}
+	slices.Sort(open)
+	c.open = nil
+	return needs, open
+}
+
+// Whether a destination database is there is asked of its server with the
+// narrowest session there is, closed at once; the server's session is
+// kept, for the tools too, only to make a database that is missing.
+func TestTransfer_DestinationServerSessions(t *testing.T) {
+	t.Parallel()
+	var conn *counting
+	s := newStack(t, func(o *siphon.Options) { conn = &counting{Connector: o.Connector}; o.Connector = conn })
+	s.server.Put("src", fakeengine.Shop())
+	s.server.Put("dst", fakeengine.NewDB())
+	ctx := context.Background()
+
+	for _, create := range []bool{false, true} {
+		job, err := s.client.PrepareTransfer(ctx, siphon.TransferRequest{
+			From: s.target("src", "src"), To: siphon.ToDatabase{Target: s.target("dst", "dst"), CreateDatabase: create},
+		})
+		require.NoError(t, err)
+		needs, open := conn.take()
+		require.Equal(t, []engine.Need{{Database: "src", Tools: true}, {Database: "", Tools: create}, {Database: "dst", Tools: true}}, needs)
+		require.Equal(t, []int{0, 2}, open, "the server's session is closed once the database is found")
+		require.NoError(t, job.Close())
+	}
+
+	job, err := s.client.PrepareTransfer(ctx, siphon.TransferRequest{
+		From: s.target("src", "src"), To: siphon.ToDatabase{Target: s.target("dst", "new"), CreateDatabase: true},
+	})
+	require.NoError(t, err)
+	needs, open := conn.take()
+	require.Equal(t, []engine.Need{{Database: "src", Tools: true}, {Database: "", Tools: true}}, needs)
+	require.Equal(t, []int{0, 1}, open, "kept to make the database")
+	_, err = job.Run(ctx, nil)
+	require.NoError(t, err)
+	require.NoError(t, job.Close())
+}
