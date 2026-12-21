@@ -18,10 +18,17 @@ var testBuild = cli.Build{Version: "1.2.3", License: "the license text\n"}
 // a command promises.
 func run(t *testing.T, sb *sandbox.Sandbox, args ...string) (stdout, stderr string, err error) {
 	t.Helper()
+	return runWith(t, sb, "", nil, args...)
+}
+
+// runWith runs one command line with standard input in and the options
+// given.
+func runWith(t *testing.T, sb *sandbox.Sandbox, in string, opts []cli.Option, args ...string) (stdout, stderr string, err error) {
+	t.Helper()
 	rt := sb.Runtime()
 	var out, errOut bytes.Buffer
-	require.NoError(t, rt.SetStream(&toolkit.Stream{In: &bytes.Buffer{}, Out: &out, Err: &errOut}))
-	err = cli.Run(context.Background(), rt, testBuild, args)
+	require.NoError(t, rt.SetStream(&toolkit.Stream{In: bytes.NewBufferString(in), Out: &out, Err: &errOut}))
+	err = cli.Run(context.Background(), rt, testBuild, args, opts...)
 	return out.String(), errOut.String(), err
 }
 

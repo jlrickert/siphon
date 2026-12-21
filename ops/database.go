@@ -3,9 +3,11 @@ package ops
 import (
 	"context"
 	"fmt"
+	"io"
 
 	"github.com/jlrickert/siphon"
 	"github.com/jlrickert/siphon/engine"
+	"github.com/jlrickert/siphon/internal/format"
 )
 
 // The names of the operations, as their envelopes give them.
@@ -204,4 +206,17 @@ func (o *Ops) query(ctx context.Context, inv Invocation, req QueryRequest) (*Que
 		On: r.On, ReadOnly: r.ReadOnly, Columns: r.Columns, Rows: r.Rows,
 		Truncated: r.Truncated, Affected: r.Affected, Elapsed: Duration(r.Elapsed),
 	}, nil
+}
+
+// QueryFormats are the forms WriteRows writes a result's rows in.
+func QueryFormats() []string { return []string{"table", "csv", "json"} }
+
+// WriteRows writes the result's rows to w as a table, CSV or JSON (its
+// columns and rows); the empty format is a table.
+func (r *QueryResult) WriteRows(w io.Writer, form string) error {
+	f, err := format.NewFormatter(format.OutputFormat(form))
+	if err != nil {
+		return fmt.Errorf("%w: %w", errInvalid, err)
+	}
+	return f.Format(w, &engine.QueryResult{Columns: r.Columns, Rows: r.Rows, Truncated: r.Truncated, Affected: r.Affected})
 }

@@ -272,6 +272,9 @@ type ConfigShowResult struct {
 	Config  *config.Config `json:"config"`
 }
 
+// YAML is the configuration as a file would hold it.
+func (r *ConfigShowResult) YAML() ([]byte, error) { return config.MarshalConfig(r.Config) }
+
 // ConfigShow returns the merged configuration with every password hidden.
 func (o *Ops) ConfigShow(_ context.Context, inv Invocation, _ ConfigShowRequest) (*ConfigShowResult, error) {
 	result, err := o.configShow(inv)

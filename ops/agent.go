@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"path/filepath"
 	"time"
 
 	"github.com/jlrickert/cli-toolkit/broker"
@@ -136,4 +138,20 @@ func (o *Ops) AgentRun(ctx context.Context, _ Invocation, req AgentRunRequest, o
 		err = fmt.Errorf("%w: an agent is already running on %s", err, socket)
 	}
 	return wrap(OpAgentRun, err)
+}
+
+// DefaultApprover asks a person about the entries that need a yes: a
+// dialog on a Mac, and the terminal in and out when they are given. Nil
+// for both asks only where there is a dialog.
+func DefaultApprover(in io.Reader, out io.Writer) broker.Approver {
+	if in == nil || out == nil {
+		return agent.DefaultApprover(nil, nil)
+	}
+	return agent.DefaultApprover(in, out)
+}
+
+// AgentLog is the file a detached agent writes its log to, in siphon's
+// state directory, as the runtime reads it.
+func (o *Ops) AgentLog() string {
+	return filepath.Join(o.cfg.Paths.StateRoot, "agent", "agent.log")
 }

@@ -68,8 +68,12 @@ func Engines() []engine.Engine {
 type Options struct {
 	// Runtime does all of the I/O. Required.
 	Runtime *toolkit.Runtime
-	// Config reads the configuration. Required.
+	// Config reads the configuration. Nil reads it for the runtime's
+	// working directory, or only ConfigPath when that is set.
 	Config *config.Service
+	// ConfigPath, when Config is nil, is the one configuration file read:
+	// no tiers.
+	ConfigPath string
 	// Engines are the engines operations can use. Nil is Engines().
 	Engines []engine.Engine
 	// LookPath finds a client program. Nil looks on the runtime's PATH.
@@ -113,7 +117,16 @@ func New(opts Options) (*Ops, error) {
 		return nil, errors.New("ops: a runtime is required")
 	}
 	if opts.Config == nil {
-		return nil, errors.New("ops: a configuration service is required")
+		wd, err := opts.Runtime.Getwd()
+		if err != nil {
+			return nil, err
+		}
+		svc, err := config.NewService(opts.Runtime, wd)
+		if err != nil {
+			return nil, err
+		}
+		svc.ConfigPath = opts.ConfigPath
+		opts.Config = svc
 	}
 	if opts.Engines == nil {
 		opts.Engines = Engines()
