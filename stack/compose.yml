@@ -1,0 +1,113 @@
+# Development stack: example databases to transfer between and back up.
+# Start it with `mise run stack`. Credentials here are throwaway.
+#
+# No service publishes a port: nothing that holds data listens on the host.
+# Whatever talks to the databases runs in the `tools` service, on this
+# network.
+#
+# The sources run the newest release and the destinations an older one that
+# is still supported, so a move always crosses versions.
+name: ${SIPHON_STACK:-siphon-dev}
+
+x-maria-env: &maria-env
+  MARIADB_ROOT_PASSWORD: rootpass
+  MARIADB_DATABASE: shop
+  MARIADB_USER: siphon
+  MARIADB_PASSWORD: siphonpass
+
+x-maria-health: &maria-health
+  test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+  interval: 3s
+  timeout: 5s
+  retries: 40
+
+x-pg-env: &pg-env
+  POSTGRES_USER: siphon
+  POSTGRES_PASSWORD: siphonpass
+  POSTGRES_DB: shop
+
+x-pg-health: &pg-health
+  test: ["CMD-SHELL", "pg_isready -U siphon -d shop -h 127.0.0.1"]
+  interval: 3s
+  timeout: 5s
+  retries: 40
+
+services:
+  maria-src:
+    image: mariadb:13.1
+    environment: *maria-env
+    healthcheck: *maria-health
+
+  maria-dst:
+    image: mariadb:11.8 # older on purpose
+    environment: *maria-env
+    healthcheck: *maria-health
+
+  pg-src:
+    image: postgres:19
+    environment: *pg-env
+    healthcheck: *pg-health
+
+  pg-dst:
+    image: postgres:18 # older on purpose
+    environment: *pg-env
+    healthcheck: *pg-health
+
+  # Writes the hop's throwaway keys into the state volume, then exits.
+  keys:
+    build: ./sshd
+    entrypoint: ["/keygen.sh"]
+    volumes: ["state:/state"]
+
+  # An SSH hop in its strictest form: forwarding only, no shell, and only to
+  # the two database ports on its own loopback. remote-maria and remote-pg
+  # share its network namespace and listen on loopback only, so they are
+  # reachable only through it.
+  remote:
+    build: ./sshd
+    depends_on:
+      keys:
+        condition: service_completed_successfully
+    volumes: ["state:/state:ro"]
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 22"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  remote-maria:
+    image: mariadb:13.1
+    environment: *maria-env
+    command: ["--bind-address=127.0.0.1"]
+    network_mode: "service:remote"
+    depends_on: [remote]
+    healthcheck: *maria-health
+
+  remote-pg:
+    image: postgres:19
+    environment: *pg-env
+    command: ["postgres", "-c", "listen_addresses=localhost"]
+    network_mode: "service:remote"
+    depends_on: [remote]
+    healthcheck: *pg-health
+
+  # Go and every engine's client tools. Not started with the stack: it is run
+  # for one command at a time (`compose run --rm tools ...`), with the
+  # repository mounted at /src and the stack's state at /state.
+  tools:
+    build: ./tools
+    profiles: [tools]
+    working_dir: /src
+    environment:
+      SIPHON_STACK_STATE: /state
+    volumes:
+      - ..:/src
+      - state:/state
+      - gocache:/root/.cache/go-build
+      - gomod:/go/pkg/mod
+
+volumes:
+  # The hop's ssh keys, and whatever else the stack keeps between runs.
+  state:
+  gocache:
+  gomod:

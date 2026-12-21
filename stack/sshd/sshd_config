@@ -1,0 +1,18 @@
+# Forwarding-only sshd for the siphon development stack.
+Port 22
+HostKey /etc/ssh/ssh_host_ed25519_key
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+AuthorizedKeysFile .ssh/authorized_keys
+AllowUsers tunnel
+
+AllowTcpForwarding local
+PermitOpen localhost:3306 127.0.0.1:3306 localhost:5432 127.0.0.1:5432
+AllowStreamLocalForwarding no
+AllowAgentForwarding no
+GatewayPorts no
+X11Forwarding no
+PermitTTY no
+PermitTunnel no
+ForceCommand /bin/false

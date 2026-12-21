@@ -36,3 +36,7 @@ go.work.sum
 
 # Worktrees of other branches
 /.worktrees/
+
+# Build output
+/bin/
+/dist/
