@@ -24,6 +24,10 @@ type Session struct {
 
 var _ engine.Session = (*Session)(nil)
 
+// errInTransaction refuses a read-only statement on a session that is in a
+// transaction already.
+var errInTransaction = errors.New("a read-only statement needs a session outside a transaction; this one is in one")
+
 // Ping checks the server answers.
 func (s *Session) Ping(ctx context.Context) error {
 	s.mu.Lock()
@@ -59,13 +63,21 @@ func (s *Session) Version(ctx context.Context) (string, error) {
 //
 // A read-only one runs in a READ ONLY transaction that is rolled back. The
 // statement goes alone in the extended protocol, which refuses several, so
-// it cannot first switch the transaction back.
+// it cannot first switch the transaction back. A session in a transaction
+// already (an earlier statement began one) is refused it: BEGIN would only
+// warn, and the statement run in that transaction.
 func (s *Session) Query(ctx context.Context, statement string, opts engine.QueryOptions) (*engine.QueryResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	pg := s.conn.PgConn()
 	if !opts.ReadOnly {
 		return runStatement(ctx, pg, statement, opts)
+	}
+	// In a transaction already (an earlier statement began one), BEGIN
+	// only warns and the statement would run in that transaction, which
+	// may write. Ending it is not this statement's to decide.
+	if pg.TxStatus() != 'I' {
+		return nil, fmt.Errorf("postgresql: %w", errInTransaction)
 	}
 	if err := pg.Exec(ctx, "BEGIN READ ONLY").Close(); err != nil {
 		return nil, fmt.Errorf("postgresql: %w", err)
