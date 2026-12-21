@@ -66,6 +66,9 @@ func MariaDB(ctx context.Context, client net.Conn, s Server) (net.Conn, error) {
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = server.SetDeadline(deadline)
 	}
+	// A server that says nothing holds the login only until ctx ends.
+	stopWatching := context.AfterFunc(ctx, func() { _ = server.Close() })
+	defer stopWatching()
 	ok := false
 	defer func() {
 		if !ok {
@@ -137,6 +140,9 @@ func MariaDB(ctx context.Context, client net.Conn, s Server) (net.Conn, error) {
 		case 0x00:
 			// Logged in. The client is waiting for packet 2 whatever the
 			// server and the proxy exchanged.
+			if !stopWatching() {
+				return nil, ctx.Err()
+			}
 			if err := writePacket(client, 2, payload); err != nil {
 				return nil, err
 			}

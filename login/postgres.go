@@ -61,8 +61,9 @@ func Postgres(ctx context.Context, client net.Conn, s Server) (net.Conn, error) 
 	config.DialFunc = func(ctx context.Context, _, _ string) (net.Conn, error) { return s.Dial(ctx) }
 	config.LookupFunc = func(_ context.Context, host string) ([]string, error) { return []string{host}, nil }
 	// The password is only ever proven, never sent: a server that asks for it
-	// in the clear, or by md5, is refused.
-	config.RequireAuth = "scram-sha-256"
+	// in the clear, or by md5, is refused. One that trusts the connection
+	// and asks for nothing is taken as it is: nothing is sent to it either.
+	config.RequireAuth = "scram-sha-256,none"
 	config.RuntimeParams = map[string]string{}
 	for name, value := range startup.Parameters {
 		switch name {
