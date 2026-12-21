@@ -42,6 +42,11 @@ type Harness struct {
 	Missing func(t *testing.T) engine.Target
 	// DumpNeedle is text a dump of the shop's orders table holds.
 	DumpNeedle string
+	// TablesAlone: a move of some tables takes those tables and nothing
+	// they need, neither the types their columns have nor the tables their
+	// foreign keys point at, so it goes into a database that has those
+	// already. PostgreSQL's pg_dump picks tables so.
+	TablesAlone bool
 	// Timeout bounds each case; a minute when zero.
 	Timeout time.Duration
 }
@@ -218,8 +223,17 @@ func (s *suite) someTables(t *testing.T) {
 	src, dst := s.h.Seeded(t), s.h.Empty(t)
 	req := whole(src, dst)
 	req.Selection = siphon.Objects{Tables: []string{"orders", "order_items"}}
-	s.transfer(t, req)
-	require.ElementsMatch(t, []string{"order_items", "orders"}, tableNames(s.inventory(t, dst)))
+	if s.h.TablesAlone {
+		// What the two tables need is there, and they are not.
+		s.transfer(t, whole(src, dst))
+		s.query(t, dst, "DROP TABLE order_items")
+		s.query(t, dst, "DROP TABLE orders")
+		s.transfer(t, req)
+		require.ElementsMatch(t, ShopTables, tableNames(s.inventory(t, dst)))
+	} else {
+		s.transfer(t, req)
+		require.ElementsMatch(t, []string{"order_items", "orders"}, tableNames(s.inventory(t, dst)))
+	}
 	s.same(t, src, dst, "orders", "order_items")
 
 	// Again, over what is there.
