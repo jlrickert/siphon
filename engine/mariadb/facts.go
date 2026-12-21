@@ -72,6 +72,9 @@ func (s *session) Facts(ctx context.Context, spec engine.Spec) (engine.Facts, er
 			var low, high sql.NullInt64
 			query := "SELECT MIN(" + quoteIdent(key) + "), MAX(" + quoteIdent(key) + ") FROM " + quoteIdent(work.Table.Name)
 			if err := conn.QueryRowContext(ctx, query).Scan(&low, &high); err != nil {
+				if ctx.Err() != nil {
+					return nil, fmt.Errorf("mariadb: reading the key range of %s: %w", work.Table.Name, err)
+				}
 				// The table still moves, in one piece.
 				if facts.Unsplit == nil {
 					facts.Unsplit = map[string]string{}
