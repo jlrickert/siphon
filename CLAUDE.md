@@ -7,8 +7,8 @@ Guidance for working in this repository.
 siphon moves databases around: transfer between databases, and backup and
 restore, for MariaDB, PostgreSQL and SQLite. It is being rebuilt on the
 `next` branch. So far there is the binary with `version`, the development
-stack, the checks, and the contracts in `engine/`; **no feature is written
-yet**. This file describes
+stack, the checks, the contracts in `engine/`, and reading the
+configuration (`config/`); **no feature is written yet**. This file describes
 only what exists in the tree. Update it when code lands, never ahead of it.
 
 ## Branches
@@ -70,6 +70,7 @@ and a password agent for all three engines. It is there to read.
 | `cmd/siphon/` | Binary entrypoint: builds the runtime and calls `cli.Run` with the version and the license text. |
 | `cli/` | Cobra commands. `App` is what every command shares, made once per run. Currently `version` only. |
 | `engine/` | The contracts the rest is built against, and no behaviour: `Kind` and `Caps`; `Target` (what config resolves, plain data); `Link`, `Login`, `ToolAccess` and `Connector`; `Hopper` and `Hop` (an SSH hop); `Engine`, `Session`, `Planner`; the move model (`Spec`, `DumpPlan`, `Step`, `Coverage`, `Loader`, `Notice`) and `Event`. |
+| `config/` | The configuration file (`Config`, `ConnectionConfig`, `SSHConfig`, `TableGroup`, `Profile`), strict parsing (`ParseConfig`, `DecodeStrict`, `retiredKeys`), merging (`MergeConfig`), validation (`Validate`, problems as `*Error`), `Service` (tiers, `ProjectRoot`, `EditTier`, the backup directory and backup references), `UpdateConfig` (keeps comments), and `Resolver`, which turns a reference into an `engine.Target`. |
 | `internal/outdated/` | The program behind `mise run outdated`. A development tool, no part of siphon. |
 | `stack/` | Development stack: compose file, forwarding-only sshd image, the `tools` image (Go and every engine's client tools), scripts. |
 | `fixtures/<engine>/` | Seed SQL for the stack. Dates in it are fixed, never relative to now. |
@@ -91,6 +92,61 @@ Things to keep true about `engine/`:
   inventory, its session gathers as `Facts` first.
 - Capabilities are declared once, in `Caps`, and requests are checked
   against them before anything is connected to.
+
+## Configuration
+
+Tiers, most specific last: user (`~/.config/siphon/config.yaml`), project
+(`.siphon/config.yaml` in `ProjectRoot`, the nearest of the working
+directory and its parents that holds `.siphon/`), local
+(`.siphon/config.local.yaml`), then `SIPHON_DEFAULT_CONNECTION`. Relative
+paths in the configuration are taken from the project root. Things to keep
+true about `config/`:
+
+- A file that is missing is skipped; one that cannot be parsed is an error,
+  not a tier left out. The merged result is validated when it is loaded
+  (`Service.Config`), and `EditTier` writes nothing that would not load.
+- Unknown keys are found by walking the YAML nodes against the Go types
+  (`walk`), never by reading the decoder's error text. Each comes with its
+  line and dotted path; keys earlier versions read (`retiredKeys`) say what
+  to do, among them `repos`, `default_repo`, `connection_map`, `policies`,
+  `schedules` and `retention`. Those features are not coming back.
+- Scalars are pointers, so a key that is absent and one set to its zero
+  value stay apart when tiers merge.
+- A connection's address is a url or the fields `engine`, `host`, `port`,
+  `socket`, `path`, `user`, `database`, never both in one file; where the
+  database is (`host`/`port`, `socket` or `path`) is one of three. Its
+  password is one of `password`, `password_env`, `password_command`,
+  `secret`. Each union merges as a unit (`mergeConnection`): a local tier's
+  secret replaces a user tier's `password_env`, a socket replaces a host,
+  and fields over a url are merged over what the url says.
+- What one file can be faulted for is checked when it is parsed, with lines
+  (`fileProblems`); whether a connection is complete only on the merged
+  configuration (`Validate`). Both are one function, `problems`, and
+  neither reads the environment.
+- `Resolver.Resolve` is pure: the environment only through `Getenv`, no
+  program run, no agent asked, no file read. `password_env` becomes an
+  `engine.Password` (an unset variable is an error), `password_command` an
+  `engine.Command`, `secret` an `engine.Secret`. A connection that does not
+  validate is refused there too.
+- A URL never carries a password, takes no parameters, and no error quotes
+  one (`redactURL`). Schemes: `mariadb`, `postgres`, `postgresql`, `sqlite`.
+- `Target.Port` is 0 when not given: the engine's default is the caller's
+  to fill in. config knows `engine.Kind` and nothing else of an engine. An
+  address with neither host nor socket is `localhost`, on the machine or as
+  the SSH host sees it.
+- Hosts and users of an SSH route that start with `-` are refused, and the
+  route's client is always set (`auto` when not given).
+- Transfer profiles are kept as written (`Profile`, a `yaml.Node`); whoever
+  owns the transfer request decodes them with `Profile.Decode`, which
+  refuses unknown keys the same way.
+- config imports no operation package and no backup format: backup naming
+  is not here, only `backup_dir` (`Service.BackupRoot`, by default
+  `backups` under siphon's data directory) and backup references
+  (`Service.BackupDir`: a name in that directory, or a path when it has a
+  separator or a leading `~`, `IsBackupPath`).
+- `UpdateConfig` and `EditTier` keep comments, key order and the style of
+  values that did not change (`syncNode`). A new file is written 0600, an
+  existing one keeps its mode.
 
 ## Commands
 
@@ -141,3 +197,6 @@ Things to keep true about the stack:
   error apart (`run` in `cli/cli_test.go`).
 - Tests that need the stack carry `//go:build integration` and run in the
   tools container.
+- Configuration is tested on files in the sandbox (`newService` and
+  `writeTier` in `config/service_test.go`); `Resolver` on a `Config` built
+  in the test, with its own `Getenv`.

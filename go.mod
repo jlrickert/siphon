@@ -6,6 +6,7 @@ require (
 	github.com/jlrickert/cli-toolkit v1.5.3
 	github.com/spf13/cobra v1.10.2
 	github.com/stretchr/testify v1.12.1
+	go.yaml.in/yaml/v4 v4.0.0
 )
 
 require (
