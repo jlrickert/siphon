@@ -90,6 +90,32 @@ func TestResolve_DatabaseOverrideAndDefault(t *testing.T) {
 	require.ErrorIs(t, err, ErrNoDefaultConnection)
 }
 
+// A database's name may end up in a file's name (a backup's), so a reference
+// cannot name one that is empty or holds a separator, a colon or NUL, however
+// it names it.
+func TestResolve_DatabaseNamesAreChecked(t *testing.T) {
+	t.Parallel()
+	r := testResolver()
+	for _, ref := range []string{
+		"prod:", ":", "prod:a/b", "prod:../../etc", `prod:a\b`, "prod:a:b", "prod:a\x00b", ":a/b",
+		"mariadb://db1/a%2Fb", `mariadb://db1/a%5Cb`, "mariadb://db1/a:b", "mariadb://db1/a%00b",
+	} {
+		_, err := r.Resolve(ref, RefOptions{})
+		require.ErrorContains(t, err, "names a", ref)
+	}
+	_, err := r.Resolve("prod:", RefOptions{})
+	require.ErrorContains(t, err, "names an empty database")
+	_, err = r.Resolve("prod:../../etc", RefOptions{})
+	require.ErrorContains(t, err, "names a database with / in it")
+	_, err = r.Resolve("prod:a:b", RefOptions{})
+	require.ErrorContains(t, err, "names a database with : in it")
+
+	// A file's database is checked when the connection is.
+	r.Config.Connections["prod"].Database = ptr("../shop")
+	_, err = r.Resolve("prod", RefOptions{})
+	require.ErrorContains(t, err, "connections.prod.database: names a database with / in it")
+}
+
 // The port is the engine's to default; config leaves it 0.
 func TestResolve_PortIsLeftZero(t *testing.T) {
 	t.Parallel()
@@ -142,6 +168,10 @@ func TestResolve_Errors(t *testing.T) {
 	require.ErrorContains(t, err, "cannot be reached through ssh")
 	_, err = r.Resolve("lite:other", RefOptions{})
 	require.ErrorContains(t, err, "names no other")
+	_, err = r.Resolve("lite", RefOptions{PasswordEnv: "PROD_PW"})
+	require.ErrorContains(t, err, "has no login")
+	_, err = r.Resolve("sqlite:app.db", RefOptions{PasswordEnv: "PROD_PW"})
+	require.ErrorContains(t, err, "has no login")
 	_, err = r.Resolve("sock", RefOptions{SSH: "bastion"})
 	require.ErrorContains(t, err, "a socket cannot be reached through ssh")
 

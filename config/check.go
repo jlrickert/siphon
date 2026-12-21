@@ -165,6 +165,13 @@ func (c *ConnectionConfig) problems(name string, complete bool) []Problem {
 	if c.User != nil && strings.HasPrefix(*c.User, "-") {
 		add("user", "cannot start with -")
 	}
+	if c.Database != nil {
+		if *c.Database == "" {
+			add("database", "is empty: give a value, or remove it")
+		} else if err := checkDatabaseName(*c.Database); err != nil {
+			add("database", "%s", err)
+		}
+	}
 
 	// The password: one way.
 	if forms := c.passwordForms(); len(forms) > 1 {
@@ -216,11 +223,15 @@ func (c *ConnectionConfig) problems(name string, complete bool) []Problem {
 			set bool
 		}{
 			{"host", addr.Host != ""}, {"port", addr.Port != 0}, {"socket", addr.Socket != ""},
-			{"user", addr.user != ""}, {"database", addr.database != ""}, {"ssh", c.SSH != nil},
+			{"user", addr.user != ""}, {"database", addr.database != ""}, {"databases", len(c.Databases) > 0},
+			{"ssh", c.SSH != nil},
 		} {
 			if f.set {
 				add(f.key, "is not for a sqlite connection, which is one file (path)")
 			}
+		}
+		for _, form := range c.passwordForms() {
+			add(form, "is not for a sqlite connection, which is a file and has no login")
 		}
 	default:
 		if addr.Path != "" {

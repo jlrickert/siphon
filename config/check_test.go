@@ -30,15 +30,25 @@ func TestValidate_CompleteConnections(t *testing.T) {
 		conn *ConnectionConfig
 		want string
 	}{
-		"no settings":         {nil, "connections.c: has no settings"},
-		"no engine":           {&ConnectionConfig{Host: ptr("db")}, "connections.c: no engine: give engine, or a url"},
-		"sqlite without path": {&ConnectionConfig{Engine: kind(engine.SQLite)}, "connections.c.path: a sqlite connection needs the path"},
-		"sqlite with host":    {&ConnectionConfig{URL: ptr("sqlite:app.db"), Engine: nil, SSH: &SSHConfig{Host: ptr("h")}}, "connections.c.ssh: is not for a sqlite connection"},
-		"sqlite database":     {&ConnectionConfig{Engine: kind(engine.SQLite), Path: ptr("a.db"), Database: ptr("main")}, "connections.c.database: is not for a sqlite connection"},
-		"path on mariadb":     {&ConnectionConfig{Engine: kind(engine.MariaDB), Path: ptr("a.db")}, "connections.c.path: is only for sqlite connections"},
-		"socket through ssh":  {&ConnectionConfig{Engine: kind(engine.MariaDB), Socket: ptr("/s"), SSH: &SSHConfig{Host: ptr("h")}}, "connections.c.socket: cannot be combined with ssh"},
-		"ssh without host":    {&ConnectionConfig{Engine: kind(engine.MariaDB), SSH: &SSHConfig{User: ptr("u")}}, "connections.c.ssh.host: ssh needs a host"},
-		"its own database":    {&ConnectionConfig{URL: ptr("mariadb://db/other"), Databases: []string{"shop"}}, "connections.c.database: other is not one of its databases (shop)"},
+		"no settings":               {nil, "connections.c: has no settings"},
+		"no engine":                 {&ConnectionConfig{Host: ptr("db")}, "connections.c: no engine: give engine, or a url"},
+		"sqlite without path":       {&ConnectionConfig{Engine: kind(engine.SQLite)}, "connections.c.path: a sqlite connection needs the path"},
+		"sqlite with host":          {&ConnectionConfig{URL: ptr("sqlite:app.db"), Engine: nil, SSH: &SSHConfig{Host: ptr("h")}}, "connections.c.ssh: is not for a sqlite connection"},
+		"sqlite database":           {&ConnectionConfig{Engine: kind(engine.SQLite), Path: ptr("a.db"), Database: ptr("main")}, "connections.c.database: is not for a sqlite connection"},
+		"sqlite password":           {&ConnectionConfig{Engine: kind(engine.SQLite), Path: ptr("a.db"), Password: ptr("pw")}, "connections.c.password: is not for a sqlite connection"},
+		"sqlite password_env":       {&ConnectionConfig{Engine: kind(engine.SQLite), Path: ptr("a.db"), PasswordEnv: ptr("PW")}, "connections.c.password_env: is not for a sqlite connection"},
+		"sqlite password_command":   {&ConnectionConfig{Engine: kind(engine.SQLite), Path: ptr("a.db"), PasswordCommand: []string{"pass"}}, "connections.c.password_command: is not for a sqlite connection"},
+		"sqlite secret":             {&ConnectionConfig{URL: ptr("sqlite:a.db"), Secret: ptr("x")}, "connections.c.secret: is not for a sqlite connection"},
+		"sqlite databases":          {&ConnectionConfig{Engine: kind(engine.SQLite), Path: ptr("a.db"), Databases: []string{"main"}}, "connections.c.databases: is not for a sqlite connection"},
+		"database with a slash":     {&ConnectionConfig{Engine: kind(engine.MariaDB), Database: ptr("../../etc")}, "connections.c.database: names a database with / in it"},
+		"database with a colon":     {&ConnectionConfig{Engine: kind(engine.MariaDB), Database: ptr("a:b")}, "connections.c.database: names a database with : in it"},
+		"database with a backslash": {&ConnectionConfig{Engine: kind(engine.MariaDB), Database: ptr(`a\b`)}, `connections.c.database: names a database with \ in it`},
+		"database with NUL":         {&ConnectionConfig{Engine: kind(engine.MariaDB), Database: ptr("a\x00b")}, "connections.c.database: names a database with NUL in it"},
+		"empty database":            {&ConnectionConfig{Engine: kind(engine.MariaDB), Database: ptr("")}, "connections.c.database: is empty"},
+		"path on mariadb":           {&ConnectionConfig{Engine: kind(engine.MariaDB), Path: ptr("a.db")}, "connections.c.path: is only for sqlite connections"},
+		"socket through ssh":        {&ConnectionConfig{Engine: kind(engine.MariaDB), Socket: ptr("/s"), SSH: &SSHConfig{Host: ptr("h")}}, "connections.c.socket: cannot be combined with ssh"},
+		"ssh without host":          {&ConnectionConfig{Engine: kind(engine.MariaDB), SSH: &SSHConfig{User: ptr("u")}}, "connections.c.ssh.host: ssh needs a host"},
+		"its own database":          {&ConnectionConfig{URL: ptr("mariadb://db/other"), Databases: []string{"shop"}}, "connections.c.database: other is not one of its databases (shop)"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

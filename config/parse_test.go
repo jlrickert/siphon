@@ -42,15 +42,15 @@ func TestParseConfig_UnknownKeys(t *testing.T) {
 func TestParseConfig_RetiredKeysSayWhatToDo(t *testing.T) {
 	t.Parallel()
 	for key, want := range map[string]string{
-		"version: \"1\"\n":                     "line 1: version: no longer read: remove it",
-		"repos:\n  stack: {path: x}\n":         "line 1: repos: named backup repositories were removed",
-		"default_repo: stack\n":                "line 1: default_repo: named backup repositories were removed",
-		"connection_map: []\n":                 "line 1: connection_map: the connection map was removed",
-		"schedules: {}\n":                      "line 1: schedules: scheduling was removed",
-		"retention: {}\n":                      "line 1: retention: retention was removed",
-		"policies: {}\n":                       "line 1: policies: per-surface policies were removed",
-		"connections:\n  a: {name: a}\n":       "line 2: connections.a.name: a connection is named by its key",
-		"fallback_connection: a\n":             "line 1: fallback_connection: no longer read",
+		"version: \"1\"\n":                    "line 1: version: no longer read: remove it",
+		"repos:\n  stack: {path: x}\n":        "line 1: repos: named backup repositories were removed",
+		"default_repo: stack\n":               "line 1: default_repo: named backup repositories were removed",
+		"connection_map: []\n":                "line 1: connection_map: the connection map was removed",
+		"schedules: {}\n":                     "line 1: schedules: scheduling was removed",
+		"retention: {}\n":                     "line 1: retention: retention was removed",
+		"policies: {}\n":                      "line 1: policies: per-surface policies were removed",
+		"connections:\n  a: {name: a}\n":      "line 2: connections.a.name: a connection is named by its key",
+		"fallback_connection: a\n":            "line 1: fallback_connection: no longer read",
 		"log_level: debug\nlog_file: x.log\n": "line 1: log_level: no longer read: remove it",
 	} {
 		problems := parseProblems(t, key)

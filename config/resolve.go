@@ -109,6 +109,9 @@ func (r *Resolver) Resolve(ref string, opts RefOptions) (engine.Target, error) {
 		t.Via = route
 	}
 	if opts.PasswordEnv != "" {
+		if t.Kind == engine.SQLite {
+			return engine.Target{}, fmt.Errorf("%s: a sqlite database is a file and has no login to give a password to", label)
+		}
 		t.Credential, err = r.fromEnv(opts.PasswordEnv)
 		if err != nil {
 			return engine.Target{}, fmt.Errorf("%s: %w", label, err)
@@ -126,7 +129,12 @@ func (r *Resolver) Resolve(ref string, opts RefOptions) (engine.Target, error) {
 // fromConnection resolves NAME, NAME:DATABASE, :DATABASE or the empty
 // reference.
 func (r *Resolver) fromConnection(ref string) (engine.Target, error) {
-	name, database, _ := strings.Cut(ref, ":")
+	name, database, named := strings.Cut(ref, ":")
+	if named {
+		if err := checkDatabaseName(database); err != nil {
+			return engine.Target{}, fmt.Errorf("%q: %w", ref, err)
+		}
+	}
 	if name == "" {
 		if r.Config == nil || r.Config.DefaultConnection == nil || *r.Config.DefaultConnection == "" {
 			return engine.Target{}, ErrNoDefaultConnection
@@ -337,10 +345,29 @@ func parseURL(ref string, inConfig bool) (address, error) {
 		a.user = u.User.Username()
 	}
 	a.database = strings.TrimPrefix(u.Path, "/")
-	if strings.Contains(a.database, "/") {
-		return address{}, errors.New("names a database with a / in it")
+	if a.database != "" {
+		if err := checkDatabaseName(a.database); err != nil {
+			return address{}, err
+		}
 	}
 	return a, nil
+}
+
+// checkDatabaseName refuses a database name that could not be one, or that
+// would reach outside a directory when a file is named after it (a backup's
+// name holds its database's): an empty one, and one holding /, \, : or NUL.
+func checkDatabaseName(name string) error {
+	if name == "" {
+		return errors.New("names an empty database: give its name after the colon, or leave the colon out")
+	}
+	if i := strings.IndexAny(name, "/\\:\x00"); i >= 0 {
+		c := name[i : i+1]
+		if c == "\x00" {
+			c = "NUL"
+		}
+		return fmt.Errorf("names a database with %s in it: a database's name holds no /, \\, : or NUL", c)
+	}
+	return nil
 }
 
 // redactURL is ref fit for a message: without a password it might hold.

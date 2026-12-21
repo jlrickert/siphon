@@ -130,6 +130,12 @@ true about `config/`:
   validate is refused there too.
 - A URL never carries a password, takes no parameters, and no error quotes
   one (`redactURL`). Schemes: `mariadb`, `postgres`, `postgresql`, `sqlite`.
+- A database's name, however it is given (`NAME:DATABASE`, a URL's path,
+  the `database` field), is never empty and holds no `/`, `\`, `:` or NUL
+  (`checkDatabaseName`): a backup's file name holds it.
+- A sqlite connection is a file: it takes no password of any form, no
+  `databases`, no `database`, user, host, port, socket or ssh, and a
+  password given from outside (`RefOptions.PasswordEnv`) is refused for it.
 - `Target.Port` is 0 when not given: the engine's default is the caller's
   to fill in. config knows `engine.Kind` and nothing else of an engine. An
   address with neither host nor socket is `localhost`, on the machine or as
