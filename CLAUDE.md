@@ -7,7 +7,8 @@ Guidance for working in this repository.
 siphon moves databases around: transfer between databases, and backup and
 restore, for MariaDB, PostgreSQL and SQLite. It is being rebuilt on the
 `next` branch. So far there is the binary with `version`, the development
-stack and the checks; **no feature is written yet**. This file describes
+stack, the checks, and the contracts in `engine/`; **no feature is written
+yet**. This file describes
 only what exists in the tree. Update it when code lands, never ahead of it.
 
 ## Branches
@@ -68,9 +69,28 @@ and a password agent for all three engines. It is there to read.
 | --- | --- |
 | `cmd/siphon/` | Binary entrypoint: builds the runtime and calls `cli.Run` with the version and the license text. |
 | `cli/` | Cobra commands. `App` is what every command shares, made once per run. Currently `version` only. |
+| `engine/` | The contracts the rest is built against, and no behaviour: `Kind` and `Caps`; `Target` (what config resolves, plain data); `Link`, `Login`, `ToolAccess` and `Connector`; `Hopper` and `Hop` (an SSH hop); `Engine`, `Session`, `Planner`; the move model (`Spec`, `DumpPlan`, `Step`, `Coverage`, `Loader`, `Notice`) and `Event`. |
 | `internal/outdated/` | The program behind `mise run outdated`. A development tool, no part of siphon. |
 | `stack/` | Development stack: compose file, forwarding-only sshd image, the `tools` image (Go and every engine's client tools), scripts. |
 | `fixtures/<engine>/` | Seed SQL for the stack. Dates in it are fixed, never relative to now. |
+
+## The contracts
+
+Things to keep true about `engine/`:
+
+- It imports nothing of siphon's and does no I/O. Engines are passed to the
+  library; there is no registry.
+- A `Target` is plain data: no functions, connections or open files. A
+  `Link` is what is live.
+- A password is never held outside the `Connector` that logs in.
+  `engine.Password` is only for passwords given in configuration or the
+  environment, and prints as `[password]` whatever the format. A
+  `Secret` stays in the agent, which logs in itself; its links are
+  `Preauthenticated`.
+- A `Planner` is pure. What it needs to know about the source beyond the
+  inventory, its session gathers as `Facts` first.
+- Capabilities are declared once, in `Caps`, and requests are checked
+  against them before anything is connected to.
 
 ## Commands
 
