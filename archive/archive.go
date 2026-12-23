@@ -87,6 +87,11 @@ type Manifest struct {
 	// Object.String, how the rows of those not taken whole were narrowed.
 	Tables  []engine.Object   `json:"tables"`
 	Filters map[string]Filter `json:"filters,omitempty"`
+	// Parents are, by each table's Object.String, the tables it is a
+	// partition or a child of (engine.Table.Parents), whether or not the
+	// backup holds them. A backup of triggers without their tables has
+	// those of the tables the triggers are on.
+	Parents map[string][]engine.Object `json:"parents,omitempty"`
 
 	// Units are the backup's files, in the order they are restored.
 	Units []Unit `json:"units"`

@@ -73,6 +73,58 @@ func TestSession_Inventory(t *testing.T) {
 	require.NotContains(t, listed, "template1")
 }
 
+// Rows of a partition or a child are its parents' rows too, so a guard is
+// told of every table above one, and a backup remembers them.
+func TestGuard_PartitionsAndChildren(t *testing.T) {
+	t.Parallel()
+	src := newDatabase(t, srcHost, conformance.Name(t, "src"))
+	ctx := testContext(t, time.Minute)
+	_, err := adminConn(t, srcHost, src.Database).Exec(ctx, `
+		CREATE SCHEMA crm;
+		CREATE TABLE crm.users (id int, region text, y int) PARTITION BY LIST (region);
+		CREATE TABLE eu PARTITION OF crm.users FOR VALUES IN ('eu') PARTITION BY RANGE (y);
+		CREATE TABLE eu_2026 PARTITION OF eu FOR VALUES FROM (2026) TO (2027);
+		CREATE TABLE people (id int);
+		CREATE TABLE staff (badge int) INHERITS (people);
+		CREATE TABLE orders (id int)`)
+	require.NoError(t, err)
+
+	users, eu := engine.Object{Schema: "crm", Name: "users"}, engine.Object{Name: "eu"}
+	want := map[string][]engine.Object{
+		"crm.users": nil, "eu": {users}, "eu_2026": {users, eu}, "people": nil, "staff": {{Name: "people"}}, "orders": nil,
+	}
+	var parents map[string][]engine.Object
+	guard := func(tables []siphon.GuardedTable) error {
+		parents = map[string][]engine.Object{}
+		for _, table := range tables {
+			parents[table.String()] = table.Parents
+		}
+		return nil
+	}
+	client := newClient(t)
+	dir := "/backups/guarded"
+	backup, err := client.PrepareBackup(ctx, siphon.BackupRequest{From: src, Dir: dir, Guard: guard})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, backup.Close()) }()
+	compare := func() {
+		t.Helper()
+		require.Len(t, parents, len(want))
+		for table, above := range want {
+			require.ElementsMatch(t, above, parents[table], table)
+		}
+	}
+	compare()
+	_, err = backup.Run(ctx, nil)
+	require.NoError(t, err)
+
+	restore, err := client.PrepareRestore(ctx, siphon.RestoreRequest{
+		Dir: dir, To: newDatabase(t, dstHost, conformance.Name(t, "dst")), Guard: guard,
+	})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, restore.Close()) }()
+	compare()
+}
+
 func TestSession_Query(t *testing.T) {
 	t.Parallel()
 	src := newDatabase(t, srcHost, conformance.Name(t, "src"), "shop", "edge")

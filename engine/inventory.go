@@ -34,6 +34,9 @@ type Table struct {
 	Bytes      int64    `json:"bytes"`
 	PrimaryKey []string `json:"primary_key,omitempty"`
 	Columns    []Column `json:"columns,omitempty"`
+	// Parents are the tables this one is a partition or a child of, however
+	// far up: its rows are theirs too. Empty on engines without either.
+	Parents []Object `json:"parents,omitempty"`
 }
 
 // Column returns the named column and whether the table has it.

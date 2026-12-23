@@ -53,6 +53,8 @@ type RestoreRequest struct {
 	// ContinueOnError carries on with the steps that can still succeed
 	// after one fails.
 	ContinueOnError bool
+	// Guard, when set, may refuse what the selection came to.
+	Guard Guard
 }
 
 // The codes of the notices a restore gives.
@@ -139,6 +141,9 @@ func (c *Client) prepareRestore(ctx context.Context, req RestoreRequest) (_ *Res
 	}
 	units, err := restoreUnits(manifest, req.Selection)
 	if err != nil {
+		return nil, err
+	}
+	if err := req.Guard.checkUnits(manifest, units); err != nil {
 		return nil, err
 	}
 	if err := archive.Verify(ctx, c.rt, req.Dir, manifest); err != nil {

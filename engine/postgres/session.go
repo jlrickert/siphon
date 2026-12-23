@@ -159,6 +159,10 @@ func (s *Session) Inventory(ctx context.Context) (*engine.Inventory, error) {
 	if err != nil {
 		return nil, err
 	}
+	parents, err := s.parents(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	// relkind: r table, p partitioned table, v view, m materialized view.
 	// A table the server has not counted yet (reltuples -1) is estimated by
@@ -184,7 +188,7 @@ func (s *Session) Inventory(ctx context.Context) (*engine.Inventory, error) {
 		}
 		inv.Tables = append(inv.Tables, engine.Table{
 			Object: o, Rows: max(estimate, 0), Bytes: bytes,
-			PrimaryKey: primaryKeys[o], Columns: columns[o],
+			PrimaryKey: primaryKeys[o], Columns: columns[o], Parents: parents[o],
 		})
 		return nil
 	})
@@ -271,6 +275,38 @@ func (s *Session) primaryKeys(ctx context.Context) (map[engine.Object][]string, 
 		return nil, fmt.Errorf("postgresql: listing primary keys: %w", err)
 	}
 	return keys, nil
+}
+
+// parents returns the tables each table is a partition or a child of, its
+// parents' parents included.
+func (s *Session) parents(ctx context.Context) (map[engine.Object][]engine.Object, error) {
+	parents := map[engine.Object][]engine.Object{}
+	err := s.each(ctx, `
+		WITH RECURSIVE up (relid, parent) AS (
+			SELECT inhrelid, inhparent FROM pg_inherits
+			UNION
+			SELECT up.relid, i.inhparent FROM up JOIN pg_inherits i ON i.inhrelid = up.parent
+		)
+		SELECT n.nspname, c.relname, pn.nspname, p.relname
+		FROM up
+		JOIN pg_class c ON c.oid = up.relid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		JOIN pg_class p ON p.oid = up.parent
+		JOIN pg_namespace pn ON pn.oid = p.relnamespace
+		WHERE c.relkind IN ('r', 'p') AND `+userSchemas+`
+		ORDER BY n.nspname, c.relname, pn.nspname, p.relname`, func(rows pgx.Rows) error {
+		var schema, table, parentSchema, parent string
+		if err := rows.Scan(&schema, &table, &parentSchema, &parent); err != nil {
+			return err
+		}
+		o := object(schema, table)
+		parents[o] = append(parents[o], object(parentSchema, parent))
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("postgresql: listing partitions and children: %w", err)
+	}
+	return parents, nil
 }
 
 // columns returns each table's columns in declaration order, with their

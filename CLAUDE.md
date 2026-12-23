@@ -88,6 +88,7 @@ and a password agent for all three engines. It is there to read.
 | `agent/` | The password agent: `Keyring` (the unlocked vault), `Decide` (the policy), a queue of requests waiting, sessions served with `login`, the audit log, and the HTTP protocol on its socket. `Client` is the other side. `DefaultApprover` asks with a dialog on a Mac and at the agent's terminal. |
 | `siphon.go`, `inspect.go`, `query.go`, `transfer.go`, `selection.go`, `database.go`, `errors.go` | The library (package `siphon`): `New(Options)` gives a `Client` with `Ping`, `Inspect`, `Query` and `PrepareTransfer`, which returns a `*Job` (`Steps`, `Notices`, `Pending`, `Recovery`, a `RecoveryPlan`) to `Run` once and `Close`. Requests are sum types (`Destination` is `ToDatabase` or `ToFile`; `Selection` is `Objects` or `Only`); `Rows` filters rows. Errors are `*OpError` around sentinels (`ErrNoSuchDatabase`, `ErrReadOnly`, `ErrSameDatabase`, ...); a run that fails wraps `ErrTransferFailed` and a `*Failure`. |
 | `backup.go`, `restore.go`, `units.go`, `plan.go` | Backups in the library: `PrepareBackup` (a `*BackupJob`), `PrepareRestore` (a `*RestoreJob`), `VerifyBackup`, `ListBackups`, `ExtractBackup`, and a transfer's recovery backup (`prepareRecovery`, over the destination's own link). `unitSink` and `unitSource` are the `job.Sink` and `job.Source` of a backup's files; `restoreUnits` is what a restore's `Selection` keeps. `plan.go` reads a source for a transfer and a backup alike (`openSource`, `planSource`). |
+| `guard.go` | `Guard`, a caller's say over the tables a move takes (the `Guard` of a transfer, backup or restore request). The patterns a selection takes are exported as `Patterns` (`CompilePatterns`, `Match`), so a guard's rules can match as a selection does. |
 | `archive/` | The backup format: `Manifest` (format 2) and its `Unit`s with their `engine.Coverage`, `Create`, `CreateUnit`, `WriteManifest`, `ReadManifest`, `OpenUnit`, `Verify`, `List`, `Extract`, and `Compression`, the one place siphon compresses (a dump into a `.gz` or `.zst` file too). |
 | `engine/sqlite/` | The SQLite engine (`New()`): a session on the file through `modernc.org/sqlite` (`sqlite.go`), one statement at a time by SQLite's own rule (`countStatements`, `query.go`), and the pure planner over the `sqlite3` shell (`planner.go`), with `Facts` gathered first. |
 | `engine/filter.go`, `chunk.go`, `excerpt.go` | Helpers engines share: `RowFilter.Render` and `SelectTail` (a `Rows` filter as SQL in an engine's `FilterSyntax`), `SplitRange` (key ranges for chunks, at most `MaxChunks`), `Excerpt` (a tool's error cut down). |
@@ -139,6 +140,12 @@ Things to keep true about the package `siphon` and what it runs on:
   (`sameDatabase`, and `samePath` for files: a dump into the source's own
   file is `ErrSameDatabase`, as opening it for writing would empty it). Callers fill defaults from `Caps` (a `ChunkRows` on an
   engine without `ParallelData` is refused, not ignored).
+- A `Guard` is asked once, while preparing, about every table anything of
+  which moves (its definition, rows or triggers), after the selection is
+  resolved and before anything is planned or a destination opened. A unit
+  of a backup that names no table counts as all of them. A table is given
+  with its `Parents` (`engine.Table.Parents`, every table it is a partition
+  or child of, however far up), which the manifest keeps for a restore.
 - `PrepareTransfer` writes nothing: no database, file or directory is made.
   What `Run` will make first is in `Job.Pending`. A missing database is
   `ErrNoSuchDatabase` unless the request says `CreateDatabase` (made like

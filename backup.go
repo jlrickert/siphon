@@ -39,6 +39,8 @@ type BackupRequest struct {
 	Compression archive.Compression
 	// Jobs is how many steps read at once. Zero chooses.
 	Jobs int
+	// Guard, when set, may refuse what the selection came to.
+	Guard Guard
 }
 
 // BackupJob is a prepared backup: what it will do, and nothing done yet.
@@ -112,6 +114,9 @@ func (c *Client) prepareBackup(ctx context.Context, req BackupRequest) (_ *Backu
 	}
 	src, err := c.openSource(ctx, sc, e, from, need, req.Selection, req.Rows, engine.ContentAll, req.Read, req.KeepDefiner)
 	if err != nil {
+		return nil, err
+	}
+	if err := req.Guard.checkSource(src); err != nil {
 		return nil, err
 	}
 	j, err := c.newBackupJob(ctx, sc, src, req, compression)
@@ -260,8 +265,21 @@ func (j *BackupJob) manifest(units []archive.Unit, start time.Time) *archive.Man
 		len(spec.Routines) < len(inventory.Routines) ||
 		len(spec.Events) < len(inventory.Events) ||
 		len(spec.Triggers) < len(inventory.Triggers)
+	parents := func(table engine.Table) {
+		if len(table.Parents) == 0 {
+			return
+		}
+		if m.Parents == nil {
+			m.Parents = map[string][]engine.Object{}
+		}
+		m.Parents[table.String()] = table.Parents
+	}
+	for _, table := range triggerTables(src) {
+		parents(table)
+	}
 	for _, work := range spec.Tables {
 		m.Tables = append(m.Tables, work.Table.Object)
+		parents(work.Table)
 		if work.Filter.IsZero() {
 			continue
 		}

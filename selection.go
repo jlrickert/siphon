@@ -131,6 +131,33 @@ type matcher struct {
 	used    bool
 }
 
+// matches reports whether the pattern matches the object, by its bare or
+// its schema-qualified name.
+func (m *matcher) matches(object engine.Object) bool {
+	return m.match(object.Name) || (object.Schema != "" && m.match(object.String()))
+}
+
+// Patterns are compiled table patterns, as Objects takes them.
+type Patterns struct{ matchers []*matcher }
+
+// CompilePatterns compiles patterns. One that cannot be is
+// ErrInvalidRequest.
+func CompilePatterns(patterns []string) (Patterns, error) {
+	matchers, err := compilePatterns(patterns)
+	return Patterns{matchers: matchers}, err
+}
+
+// Match returns the first pattern that matches the object, by its bare or
+// its schema-qualified name, as a selection matches it.
+func (p Patterns) Match(object engine.Object) (pattern string, ok bool) {
+	for _, m := range p.matchers {
+		if m.matches(object) {
+			return m.pattern, true
+		}
+	}
+	return "", false
+}
+
 func compilePatterns(patterns []string) ([]*matcher, error) {
 	matchers := make([]*matcher, 0, len(patterns))
 	for _, pattern := range patterns {
@@ -166,7 +193,7 @@ func compilePatterns(patterns []string) ([]*matcher, error) {
 func matchAny(matchers []*matcher, object engine.Object) bool {
 	matched := false
 	for _, m := range matchers {
-		if m.match(object.Name) || (object.Schema != "" && m.match(object.String())) {
+		if m.matches(object) {
 			m.used = true
 			matched = true
 		}

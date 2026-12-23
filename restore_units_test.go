@@ -247,3 +247,26 @@ func TestCheckRestore(t *testing.T) {
 	_, err = c.PrepareRestore(context.Background(), RestoreRequest{Dir: "/nowhere", To: to})
 	require.ErrorIs(t, err, ErrNotBackup)
 }
+
+func TestGuard_Units(t *testing.T) {
+	t.Parallel()
+	m := &archive.Manifest{
+		Tables:  []engine.Object{{Name: "users_2026"}, {Name: "orders"}},
+		Parents: map[string][]engine.Object{"users_2026": {{Name: "users"}}, "crm.notes": {{Name: "all_notes"}}},
+	}
+	unit := func(kind engine.CoverKind, table string) archive.Unit {
+		return archive.Unit{Covers: engine.Coverage{Kind: kind, Table: table}}
+	}
+	ask := func(units ...archive.Unit) (tables []GuardedTable) {
+		require.NoError(t, Guard(func(got []GuardedTable) error { tables = got; return nil }).checkUnits(m, units))
+		return tables
+	}
+	users := GuardedTable{Object: engine.Object{Name: "users_2026"}, Parents: []engine.Object{{Name: "users"}}}
+	orders := GuardedTable{Object: engine.Object{Name: "orders"}}
+	require.Equal(t, []GuardedTable{users}, ask(unit(engine.CoverTable, "users_2026")))
+	require.Equal(t, []GuardedTable{users, orders}, ask(unit(engine.CoverAll, "")))
+	require.Equal(t, []GuardedTable{users, orders}, ask(unit(engine.CoverTriggers, "")))
+	require.Empty(t, ask(unit(engine.CoverViews, "")))
+	require.Equal(t, []GuardedTable{{Object: engine.Object{Schema: "crm", Name: "notes"}, Parents: []engine.Object{{Name: "all_notes"}}}},
+		ask(unit(engine.CoverTriggers, "crm.notes")), "a table the manifest does not list")
+}

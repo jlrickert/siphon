@@ -74,6 +74,8 @@ type TransferRequest struct {
 	// looked at, when there is nothing to lose: the destination holds none
 	// of them, it is missing, it is a file, or rows are only appended.
 	RecoveryDir string
+	// Guard, when set, may refuse what the selection came to.
+	Guard Guard
 }
 
 // Action is something a job does besides moving data, which a dry run
@@ -193,6 +195,9 @@ func (c *Client) prepareTransfer(ctx context.Context, req TransferRequest) (_ *J
 		return nil, err
 	}
 	spec := src.spec
+	if err := req.Guard.checkSource(src); err != nil {
+		return nil, err
+	}
 	j.Notices = append(j.Notices, src.notices...)
 
 	if dst, ok := req.To.(ToDatabase); ok {
