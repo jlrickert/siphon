@@ -235,6 +235,7 @@ func TestNoServer(t *testing.T) {
 	s := open(t, seeded(t))
 	_, err := s.Databases(ctx)
 	require.ErrorIs(t, err, engine.ErrUnsupported)
+	require.ErrorIs(t, s.DropDatabase(ctx, "x"), engine.ErrUnsupported)
 	_, err = s.CreateDatabase(ctx, engine.Database{Name: "x"})
 	require.ErrorIs(t, err, engine.ErrUnsupported)
 }

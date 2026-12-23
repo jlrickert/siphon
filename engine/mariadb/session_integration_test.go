@@ -179,6 +179,10 @@ func TestSession_DatabasesAndCreate(t *testing.T) {
 
 	_, err = s.CreateDatabase(ctx, engine.Database{Name: names["latin"]})
 	require.Error(t, err, "it is there already")
+
+	require.NoError(t, s.DropDatabase(ctx, names["latin"]))
+	require.Error(t, s.DropDatabase(ctx, names["latin"]), "it is gone")
+	require.ErrorContains(t, s.DropDatabase(ctx, "MySQL"), "not a database to drop")
 }
 
 // A database the transfer creates keeps the source's character set.

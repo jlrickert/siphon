@@ -284,6 +284,12 @@ func (s *Server) handle(database string, req request) (*response, error) {
 		db.Charset = req.Create.Charset
 		s.databases[req.Create.Name] = db
 		return &response{}, nil
+	case "drop-database":
+		if req.Create == nil || s.databases[req.Create.Name] == nil {
+			return nil, errors.New("drop-database: no such database")
+		}
+		delete(s.databases, req.Create.Name)
+		return &response{}, nil
 	}
 	if database == "" {
 		if req.Op == "ping" {
@@ -387,7 +393,7 @@ func (b *fileBackend) do(_ context.Context, req request) (*response, error) {
 	switch req.Op {
 	case "version":
 		return &response{Version: b.version}, nil
-	case "databases", "create-database":
+	case "databases", "create-database", "drop-database":
 		return nil, fmt.Errorf("%s: %w", req.Op, engine.ErrUnsupported)
 	}
 	var resp *response

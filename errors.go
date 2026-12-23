@@ -26,6 +26,8 @@ var (
 	// asked to be created, or a database that is read is a file that does
 	// not exist.
 	ErrNoSuchDatabase = errors.New("database does not exist")
+	// ErrDatabaseExists: a database to create is there already.
+	ErrDatabaseExists = errors.New("database exists already")
 	// ErrDatabaseNotAllowed: a target names a database its policy does not
 	// let it use.
 	ErrDatabaseNotAllowed = errors.New("database not allowed")
@@ -70,8 +72,8 @@ var (
 
 // OpError is the error of an operation: which, on what, and why.
 type OpError struct {
-	// Op is the operation: ping, inspect, query, transfer, backup, restore,
-	// verify, list, extract.
+	// Op is the operation: ping, inspect, query, create, drop, transfer,
+	// backup, restore, verify, list, extract.
 	Op string
 	// Target names what it failed on, as Target.Label does, or the backup
 	// directory of verify, list and extract; empty when the failure is not

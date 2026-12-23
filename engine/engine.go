@@ -47,6 +47,9 @@ type Session interface {
 	// character set and collation where the server knows them, and says
 	// what it could not keep. ErrUnsupported without Caps.CreateDatabase.
 	CreateDatabase(ctx context.Context, db Database) ([]Notice, error)
+	// DropDatabase drops the database named, and all it holds. The server's
+	// own databases are refused. ErrUnsupported without Caps.Servers.
+	DropDatabase(ctx context.Context, name string) error
 	Close() error
 }
 

@@ -570,4 +570,8 @@ func TestSession_CreateDatabaseSaysWhatItDidNotKeep(t *testing.T) {
 
 	_, err = session.CreateDatabase(ctx, engine.Database{Name: name})
 	require.ErrorContains(t, err, "already exists")
+
+	require.NoError(t, session.DropDatabase(ctx, name))
+	require.ErrorContains(t, session.DropDatabase(ctx, name), "does not exist")
+	require.ErrorContains(t, session.DropDatabase(ctx, "postgres"), "not a database to drop")
 }

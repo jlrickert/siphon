@@ -447,6 +447,34 @@ func (s *suite) missingDatabase(t *testing.T) {
 	require.True(t, hasNotice(result.Notices, siphon.NoticeCreatedDatabase))
 	require.True(t, s.exists(t, missing))
 	s.same(t, src, missing)
+	s.createAndDrop(t, missing)
+}
+
+// createAndDrop drops there, a database that is there, and makes it again.
+func (s *suite) createAndDrop(t *testing.T, there engine.Target) {
+	t.Helper()
+	client := s.h.Client
+	if !s.caps.Servers {
+		require.ErrorIs(t, client.CreateDatabase(s.ctx, there), engine.ErrUnsupported)
+		require.ErrorIs(t, client.DropDatabase(s.ctx, there), engine.ErrUnsupported)
+		return
+	}
+	readOnly, server := there, there
+	readOnly.Policy.ReadOnly, server.Database = true, ""
+	require.ErrorIs(t, client.DropDatabase(s.ctx, readOnly), siphon.ErrReadOnly)
+	require.ErrorIs(t, client.DropDatabase(s.ctx, server), siphon.ErrNoDatabase)
+	require.ErrorIs(t, client.CreateDatabase(s.ctx, there), siphon.ErrDatabaseExists)
+	require.True(t, s.exists(t, there))
+
+	require.NoError(t, client.DropDatabase(s.ctx, there))
+	require.False(t, s.exists(t, there))
+	require.ErrorIs(t, client.DropDatabase(s.ctx, there), siphon.ErrNoSuchDatabase)
+
+	require.NoError(t, client.CreateDatabase(s.ctx, there))
+	require.True(t, s.exists(t, there))
+	made, err := client.Inspect(s.ctx, there)
+	require.NoError(t, err)
+	require.Empty(t, made.Inventory.Tables)
 }
 
 // exists reports whether t's database is there, without making it: on a

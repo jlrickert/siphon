@@ -159,6 +159,11 @@ Things to keep true about the package `siphon` and what it runs on:
   link with no tools, closed at once (`lookForDatabase`). Only a request
   with `CreateDatabase` asks for the server with tools, and only when the
   database is missing is that kept, to make it.
+- `Client.CreateDatabase` and `Client.DropDatabase` change which databases a
+  server has, and nothing else: a drop keeps no copy, which is the caller's
+  to take first. Both ask the server for its list and go by the exact name,
+  so the server's own databases, never listed, are `ErrNoSuchDatabase`; the
+  engines refuse them too. A drop puts nobody out who is connected.
 - A `Job` runs once (`ErrJobUsed`). Read-only for a query rests on the
   server's read-only transaction; `sqlclass` only turns away what plainly
   writes before connecting.

@@ -127,6 +127,11 @@ func (s *session) CreateDatabase(context.Context, engine.Database) ([]engine.Not
 	return nil, fmt.Errorf("sqlite: a file is made by opening it: %w", engine.ErrUnsupported)
 }
 
+// DropDatabase is unsupported: a file is removed as a file.
+func (s *session) DropDatabase(context.Context, string) error {
+	return fmt.Errorf("sqlite: a file holds one database: %w", engine.ErrUnsupported)
+}
+
 // Query runs one statement. A read-only one runs on a connection of its
 // own to the file opened read-only, with query_only on and ATTACH denied,
 // so it can neither write nor read another file; the server refuses, not

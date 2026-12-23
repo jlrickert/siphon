@@ -198,6 +198,14 @@ func (s *Session) CreateDatabase(ctx context.Context, db engine.Database) ([]eng
 	return notices, nil
 }
 
+func (s *Session) DropDatabase(ctx context.Context, name string) error {
+	if s.files {
+		return engine.ErrUnsupported
+	}
+	_, err := s.b.do(ctx, request{Op: "drop-database", Create: &engine.Database{Name: name}})
+	return err
+}
+
 func (s *Session) Close() error { return s.b.close() }
 
 // ReduceError keeps a load's message and drops the statement it quotes.

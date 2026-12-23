@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -372,6 +373,17 @@ func (s *session) CreateDatabase(ctx context.Context, db engine.Database) ([]eng
 		return nil, fmt.Errorf("mariadb: creating database %s: %w", db.Name, err)
 	}
 	return notices, nil
+}
+
+// DropDatabase drops the database.
+func (s *session) DropDatabase(ctx context.Context, name string) error {
+	if name == "" || slices.ContainsFunc(systemDatabases, func(own string) bool { return strings.EqualFold(own, name) }) {
+		return fmt.Errorf("mariadb: %q is not a database to drop", name)
+	}
+	if _, err := s.db.ExecContext(ctx, "DROP DATABASE "+quoteIdent(name)); err != nil {
+		return fmt.Errorf("mariadb: dropping database %s: %w", name, err)
+	}
+	return nil
 }
 
 // serverError reports whether err is the server's error number.

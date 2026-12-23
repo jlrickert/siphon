@@ -419,3 +419,17 @@ func (s *Session) CreateDatabase(ctx context.Context, db engine.Database) ([]eng
 	}
 	return notices, nil
 }
+
+// DropDatabase drops the database. The server refuses while anyone else is
+// connected to it, and siphon does not put them out.
+func (s *Session) DropDatabase(ctx context.Context, name string) error {
+	if name == "" || name == serverDatabase || name == "template0" || name == "template1" {
+		return fmt.Errorf("postgresql: %q is not a database to drop", name)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.conn.Exec(ctx, "DROP DATABASE "+quoteIdent(name)); err != nil {
+		return fmt.Errorf("postgresql: dropping database %s: %w", name, err)
+	}
+	return nil
+}
