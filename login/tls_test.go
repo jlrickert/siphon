@@ -50,7 +50,21 @@ func pgTrust(server net.Conn, startup *pgproto3.StartupMessage, seen chan<- *pgp
 		return
 	}
 	_ = server.SetReadDeadline(time.Now().Add(2 * time.Second))
-	_, _ = io.Copy(io.Discard, server)
+	// pgconn pings a server that was slow to take a write.
+	backend := pgproto3.NewBackend(server, server)
+	for {
+		msg, err := backend.Receive()
+		if err != nil {
+			return
+		}
+		if _, ok := msg.(*pgproto3.Query); ok {
+			backend.Send(&pgproto3.EmptyQueryResponse{})
+			backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+			if backend.Flush() != nil {
+				return
+			}
+		}
+	}
 }
 
 // pgLoggedIn plays a PostgreSQL client of protocol 3.0 through a handshake
