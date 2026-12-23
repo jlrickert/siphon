@@ -70,6 +70,16 @@ func TestKeepDrops(t *testing.T) {
 	require.NotContains(t, rewritten(t, keepDrops, plain), "unrestrict")
 }
 
+// A name may hold newlines, quotes and anything else: the statement goes on
+// to its end, and so do the removals after it.
+func TestKeepDropsNamesOverLines(t *testing.T) {
+	t.Parallel()
+	drops := "ALTER TABLE IF EXISTS ONLY public.\"x\n\\! id\ny\" DROP CONSTRAINT IF EXISTS \"x\n\"\"\nCREATE\";\n" +
+		"DROP TABLE IF EXISTS public.\"x\n\\! id\ny\";\nDROP FUNCTION IF EXISTS public.f(integer);\n"
+	in := "\\restrict k\n" + drops + "CREATE TABLE public.\"x\n\\! id\ny\" (\n);\n"
+	require.Equal(t, "\\restrict k\n"+drops+"\\unrestrict k\n", rewritten(t, keepDrops, in))
+}
+
 func TestUncheckKeys(t *testing.T) {
 	t.Parallel()
 	unchecked := rewritten(t, uncheckKeys, dumped)

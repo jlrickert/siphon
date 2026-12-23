@@ -30,10 +30,29 @@ func preamble(line string) bool {
 		strings.HasPrefix(line, "SELECT pg_catalog.set_config(")
 }
 
-// removal reports whether a line is one of the statements --clean writes.
-// Each is a single line, and they all come before the first CREATE.
-func removal(line string) bool {
-	return strings.HasPrefix(line, "DROP ") || (strings.HasPrefix(line, "ALTER ") && strings.Contains(line, " DROP "))
+// removal reports whether a statement is one of those --clean writes. They
+// all come before the first CREATE.
+func removal(statement string) bool {
+	return strings.HasPrefix(statement, "DROP ") || (strings.HasPrefix(statement, "ALTER ") && strings.Contains(statement, " DROP "))
+}
+
+// readName reads on while a line of a removal ends inside a quoted name:
+// a name may hold newlines, and the statement goes on after them. A quote
+// in a name is written twice, so it leaves the count even.
+func readName(reader *bufio.Reader, line string) (string, error) {
+	if !strings.HasPrefix(line, "DROP ") && !strings.HasPrefix(line, "ALTER ") {
+		return line, nil
+	}
+	open := strings.Count(line, `"`)%2 == 1
+	for open {
+		more, err := reader.ReadString('\n')
+		line += more
+		open = open != (strings.Count(more, `"`)%2 == 1)
+		if err != nil {
+			return line, err
+		}
+	}
+	return line, nil
 }
 
 // foreignKey reports whether a line is the clause of an ALTER TABLE, as
@@ -72,6 +91,9 @@ func rewriteDump(r io.Reader, w io.Writer, mode int) error {
 	inPreamble := true
 	for {
 		line, err := reader.ReadString('\n')
+		if err == nil && mode == dropsOnly {
+			line, err = readName(reader, line)
+		}
 		if line != "" {
 			text := strings.TrimRight(line, "\r\n")
 			switch {
