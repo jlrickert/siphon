@@ -33,8 +33,8 @@ const (
 
 // What the proxy takes away from a server's offer before a client sees it:
 // the bytes that follow the login are copied, not understood, so nothing may
-// change their framing. TLS to the server is the proxy's own, under the
-// copied bytes.
+// change their framing. TLS and compression to the server are the proxy's
+// own, under the copied bytes.
 const capNotOffered = capSSL | capCompress | capZstdCompression
 
 const (
@@ -64,7 +64,8 @@ const (
 // Unless s says otherwise, the proxy speaks TLS to the server whenever its
 // greeting offers it, before anything of the login is sent; the server's
 // certificate is not verified ([serverTLS]). A server that offers none is
-// spoken to in the clear.
+// spoken to in the clear. Compression to the server, when s asks for it and
+// the greeting offers it, begins after the login ([compressed]).
 func MariaDB(ctx context.Context, client net.Conn, s Server) (net.Conn, error) {
 	raw, err := s.Dial(ctx)
 	if err != nil {
@@ -134,6 +135,11 @@ func MariaDB(ctx context.Context, client net.Conn, s Server) (net.Conn, error) {
 		return nil, refuse(client, errors.New("mariadb: a database name cannot hold a NUL"))
 	}
 	answer.useDatabase(s.Database)
+	compress := s.Compress && greeting.caps&capCompress != 0
+	if compress {
+		answer.caps |= capCompress
+		binary.LittleEndian.PutUint32(answer.fixed, answer.caps)
+	}
 
 	proof, err := prove(greeting.plugin, greeting.scramble, s.Password)
 	if err != nil {
@@ -178,6 +184,9 @@ func MariaDB(ctx context.Context, client net.Conn, s Server) (net.Conn, error) {
 				return nil, err
 			}
 			ok = true
+			if compress {
+				return newCompressed(server), nil
+			}
 			return server, nil
 		case 0xff:
 			_ = writePacket(client, 2, payload)

@@ -38,7 +38,7 @@ var (
 
 // serve starts a proxy to address on a unix socket and returns the socket's
 // path. Errors of connections that were not logged in are collected.
-func serve(t *testing.T, handshake Handshake, address, socketName, user, password, database string) (socket string, failures func() []string) {
+func serve(t *testing.T, handshake Handshake, address, socketName, user, password, database string, sets ...func(*Server)) (socket string, failures func() []string) {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "login-")
 	require.NoError(t, err)
@@ -55,8 +55,11 @@ func serve(t *testing.T, handshake Handshake, address, socketName, user, passwor
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		Serve(ctx, ln, handshake, Server{Dial: dial, User: user, Password: []byte(password), Database: database},
-			func(err error) { errs <- err.Error() })
+		s := Server{Dial: dial, User: user, Password: []byte(password), Database: database}
+		for _, set := range sets {
+			set(&s)
+		}
+		Serve(ctx, ln, handshake, s, func(err error) { errs <- err.Error() })
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -179,6 +182,56 @@ func TestMariaDB_TheServerIsSpokenToOverTLS(t *testing.T) {
 			require.NotEmpty(t, cipher, "the server's side of the session is TLS")
 			require.Empty(t, failures())
 		})
+	}
+}
+
+// With Compress the servers say the session is compressed, under TLS or
+// not, and everything a client does comes out the same.
+func TestMariaDB_Compressed(t *testing.T) {
+	for _, server := range mariaServers {
+		for name, plain := range map[string]bool{"tls": false, "plain": true} {
+			t.Run(server.name+"/"+name, func(t *testing.T) {
+				socket, failures := serve(t, MariaDB, server.name+":3306", "mysql.sock", stackUser, stackPassword, "shop",
+					func(s *Server) { s.Compress, s.Plain = true, plain })
+				out, err := tool(t, nil, "mariadb", mariadb(socket, "-N", "-e", "SHOW SESSION STATUS LIKE 'Compression'", "shop")...)
+				require.NoError(t, err)
+				require.Equal(t, "Compression\tON\n", out)
+
+				// Replies and commands of more than a packet, or a frame.
+				out, err = tool(t, nil, "mariadb", mariadb(socket, "--max-allowed-packet=64M", "-N", "-e",
+					"SELECT REPEAT('y', 10000000); SELECT 1; SELECT SEQ, MD5(SEQ) FROM seq_1_to_50000; SELECT 2")...)
+				require.NoError(t, err)
+				require.True(t, strings.HasSuffix(out, "\n2\n"))
+				require.Equal(t, 50003, strings.Count(out, "\n"))
+
+				// A file loaded by the client is hundreds of packets with no
+				// reply in between.
+				file := filepath.Join(t.TempDir(), "rows")
+				var rows strings.Builder
+				for i := range 400_000 {
+					fmt.Fprintf(&rows, "%d\tsome words for row %d\n", i, i)
+				}
+				require.NoError(t, os.WriteFile(file, []byte(rows.String()), 0o600))
+				out, err = tool(t, nil, "mariadb", mariadb(socket, "--local-infile=1", "-N", "-e",
+					"CREATE TEMPORARY TABLE r (id INT, t TEXT); LOAD DATA LOCAL INFILE '"+file+"' INTO TABLE r; SELECT COUNT(*), SUM(id) FROM r")...)
+				require.NoError(t, err)
+				require.Equal(t, "400000\t79999800000\n", out)
+
+				// Prepared statements, whose close has no reply.
+				db, err := sql.Open("mysql", "whoever@unix("+socket+")/shop")
+				require.NoError(t, err)
+				defer func() { _ = db.Close() }()
+				db.SetMaxOpenConns(1)
+				long := strings.Repeat("z", 3_000_000)
+				for i := range 20 {
+					var sum, size int
+					require.NoError(t, db.QueryRow("SELECT ? + 1, LENGTH(?)", i, long).Scan(&sum, &size))
+					require.Equal(t, i+1, sum)
+					require.Equal(t, len(long), size)
+				}
+				require.Empty(t, failures())
+			})
+		}
 	}
 }
 

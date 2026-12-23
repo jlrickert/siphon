@@ -624,7 +624,10 @@ has logged in to the database itself. Things to keep true:
   offers TLS, so its login goes one sequence number on.
   A caller of the library may set `Server.TLS`, which is then required
   and verified as it says, with nothing in the clear (`ErrNoTLS`), or
-  `Server.Plain`; siphon itself sets neither.
+  `Server.Plain`; siphon itself sets neither. Nor does it set
+  `Server.Compress`, which asks a MariaDB server for the protocol's zlib:
+  `compressed` (`login/compress.go`) packs and unpacks on the server's side
+  only, and numbers the server's packets again for the client.
 - The PostgreSQL login takes nothing from the agent's environment or the
   user's files: `pgConnString` names every key a `PG*` variable could set,
   and `pgServerConfig` sets every field again. A `PGSERVICE` that names no

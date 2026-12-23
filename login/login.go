@@ -63,6 +63,10 @@ type Server struct {
 	// With neither, the server gets TLS, unverified, if it offers it.
 	TLS   *tls.Config
 	Plain bool
+	// Compress asks a MariaDB server to compress what goes between it and
+	// the proxy, with its protocol's zlib. A server that does not offer it
+	// is spoken to without. PostgreSQL's protocol has no such thing.
+	Compress bool
 }
 
 // ErrNoTLS is a server that offers no TLS to a proxy that requires it.
