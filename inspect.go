@@ -3,6 +3,7 @@ package siphon
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jlrickert/siphon/engine"
@@ -63,8 +64,8 @@ func (c *Client) open(ctx context.Context, sc *scope.Scope, e engine.Engine, t e
 		err = session.Ping(ctx)
 	}
 	if err != nil {
-		if diagnostic := link.Diagnostic(); diagnostic != "" {
-			err = fmt.Errorf("%w (ssh: %s)", err, diagnostic)
+		if diagnostic := link.Diagnostic(); diagnostic != "" && !strings.Contains(err.Error(), diagnostic) {
+			err = fmt.Errorf("%w (connection: %s)", err, diagnostic)
 		}
 		return nil, nil, err
 	}

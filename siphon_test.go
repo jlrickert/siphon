@@ -89,25 +89,38 @@ func TestPing(t *testing.T) {
 
 // diagnosing is a connector whose links have something to say about a
 // connection that failed, as an SSH host that refused a forward does.
-type diagnosing struct{ engine.Connector }
+type diagnosing struct {
+	engine.Connector
+	said string
+}
 
-type diagnosedLink struct{ engine.Link }
+type diagnosedLink struct {
+	engine.Link
+	said string
+}
 
-func (diagnosedLink) Diagnostic() string { return "channel 3: open failed: connect failed" }
+func (l diagnosedLink) Diagnostic() string { return l.said }
 
 func (d diagnosing) Connect(ctx context.Context, t engine.Target, need engine.Need) (engine.Link, error) {
 	link, err := d.Connector.Connect(ctx, t, need)
 	if err != nil {
 		return nil, err
 	}
-	return diagnosedLink{link}, nil
+	return diagnosedLink{link, d.said}, nil
 }
 
 func TestPing_SaysWhatTheCarrierSaid(t *testing.T) {
 	t.Parallel()
-	s := newStack(t, func(o *siphon.Options) { o.Connector = diagnosing{o.Connector} })
+	const said = "channel 3: open failed: connect failed"
+	s := newStack(t, func(o *siphon.Options) { o.Connector = diagnosing{o.Connector, said} })
 	_, err := s.client.Ping(context.Background(), s.target("dev", "missing"))
-	require.ErrorContains(t, err, "unknown database missing (ssh: channel 3: open failed: connect failed)")
+	require.ErrorContains(t, err, "unknown database missing (connection: "+said+")")
+
+	// What the error says already is not said again.
+	s = newStack(t, func(o *siphon.Options) { o.Connector = diagnosing{o.Connector, "unknown database missing"} })
+	_, err = s.client.Ping(context.Background(), s.target("dev", "missing"))
+	require.ErrorContains(t, err, "unknown database missing")
+	require.NotContains(t, err.Error(), "(connection:")
 }
 
 func TestInspect(t *testing.T) {
