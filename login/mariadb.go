@@ -61,9 +61,10 @@ const (
 // login keep the framing the proxy copies: MariaDB's tools must be given
 // --skip-ssl, or they refuse a server that does not offer TLS.
 //
-// To the server the proxy speaks TLS whenever its greeting offers it, before
-// anything of the login is sent; the server's certificate is not verified
-// ([serverTLS]). A server that offers none is spoken to in the clear.
+// Unless s says otherwise, the proxy speaks TLS to the server whenever its
+// greeting offers it, before anything of the login is sent; the server's
+// certificate is not verified ([serverTLS]). A server that offers none is
+// spoken to in the clear.
 func MariaDB(ctx context.Context, client net.Conn, s Server) (net.Conn, error) {
 	raw, err := s.Dial(ctx)
 	if err != nil {
@@ -95,6 +96,14 @@ func MariaDB(ctx context.Context, client net.Conn, s Server) (net.Conn, error) {
 	greeting, err := parseGreeting(payload)
 	if err != nil {
 		return nil, err
+	}
+
+	config, required := s.tls()
+	if offered := greeting.caps&capSSL != 0; !offered && required {
+		_ = writePacket(client, 0, errPacket(ErrNoTLS))
+		return nil, fmt.Errorf("mariadb: %w", ErrNoTLS)
+	} else if !offered {
+		config = nil
 	}
 
 	fake := make([]byte, 20)
@@ -131,14 +140,14 @@ func MariaDB(ctx context.Context, client net.Conn, s Server) (net.Conn, error) {
 		return nil, refuse(client, err)
 	}
 	seq = 1
-	if greeting.caps&capSSL != 0 {
+	if config != nil {
 		// SSLRequest: the answer's first 32 bytes, saying TLS follows.
 		answer.caps |= capSSL
 		binary.LittleEndian.PutUint32(answer.fixed, answer.caps)
 		if err := writePacket(server, seq, answer.fixed); err != nil {
 			return nil, err
 		}
-		secured := tls.Client(raw, serverTLS())
+		secured := tls.Client(raw, config)
 		if err := secured.HandshakeContext(ctx); err != nil {
 			return nil, refuse(client, fmt.Errorf("mariadb: TLS to the server: %w", err))
 		}
@@ -195,10 +204,13 @@ func MariaDB(ctx context.Context, client net.Conn, s Server) (net.Conn, error) {
 // refuse tells the client the login failed, without the server's help, and
 // returns the cause.
 func refuse(client net.Conn, cause error) error {
-	// ER_ACCESS_DENIED_ERROR, SQL state 28000.
-	payload := append([]byte{0xff, 0x15, 0x04, '#', '2', '8', '0', '0', '0'}, cause.Error()...)
-	_ = writePacket(client, 2, payload)
+	_ = writePacket(client, 2, errPacket(cause))
 	return cause
+}
+
+// errPacket is ER_ACCESS_DENIED_ERROR, SQL state 28000, saying cause.
+func errPacket(cause error) []byte {
+	return append([]byte{0xff, 0x15, 0x04, '#', '2', '8', '0', '0', '0'}, cause.Error()...)
 }
 
 // prove answers a server's challenge for one login method. A method that

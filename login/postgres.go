@@ -2,11 +2,13 @@ package login
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
@@ -23,6 +25,10 @@ const (
 // itself works in: every server has it, and it holds nothing of anyone's.
 const pgServerDatabase = "postgres"
 
+// pgNoTLS is what pgconn says of a server that has no TLS; it has no error
+// value for it.
+const pgNoTLS = "server refused TLS connection"
+
 // Postgres is the Handshake for PostgreSQL.
 //
 // The server side is pgconn: it connects, logs in, and its Hijack gives the
@@ -35,10 +41,11 @@ const pgServerDatabase = "postgres"
 // the session's. A session for the server works in its postgres database.
 // Replication connections are not passed on.
 //
-// The server is asked for TLS first, unverified, and spoken to in the clear
-// when it has none, as libpq's sslmode=prefer does; see [pgServerConfig].
+// Unless s says otherwise, the server is asked for TLS first, unverified, and
+// spoken to in the clear when it has none, as libpq's sslmode=prefer does; see
+// [pgServerConfig].
 func Postgres(ctx context.Context, client net.Conn, s Server) (net.Conn, error) {
-	startup, err := pgStartup(ctx, client, s.Dial)
+	startup, err := pgStartup(ctx, client, s)
 	if err != nil {
 		return nil, err
 	}
@@ -62,6 +69,9 @@ func Postgres(ctx context.Context, client net.Conn, s Server) (net.Conn, error) 
 
 	conn, err := pgconn.ConnectConfig(ctx, config)
 	if err != nil {
+		if s.TLS != nil && strings.Contains(err.Error(), pgNoTLS) {
+			err = ErrNoTLS
+		}
 		pgRefuse(client, err)
 		return nil, fmt.Errorf("postgres: logging in: %w", err)
 	}
@@ -129,7 +139,8 @@ const pgConnString = "host=database port=5432 user=siphon dbname=postgres passwo
 // Nothing in it comes from the proxy's own environment or its user's files
 // (see [pgConnString]): every field pgconn would fill from them is set here.
 //
-// TLS is tried first and not verified, as libpq's sslmode=prefer: the
+// The TLS is s's. When s says nothing of it, it is tried first and not
+// verified, as libpq's sslmode=prefer: the
 // server's certificate is taken as it is, and a server that has no TLS is
 // spoken to in the clear on a second connection. With TLS, SCRAM binds the
 // login to the channel when the server offers SCRAM-SHA-256-PLUS, which a
@@ -143,8 +154,12 @@ func pgServerConfig(s Server, database string, params map[string]string, wantsNe
 	config.User, config.Password, config.Database = s.User, string(s.Password), database
 	config.DialFunc = func(ctx context.Context, _, _ string) (net.Conn, error) { return s.Dial(ctx) }
 	config.LookupFunc = func(_ context.Context, host string) ([]string, error) { return []string{host}, nil }
-	config.TLSConfig = serverTLS()
-	config.Fallbacks = []*pgconn.FallbackConfig{{Host: config.Host, Port: config.Port}}
+	required := false
+	config.TLSConfig, required = s.tls()
+	config.Fallbacks = nil
+	if config.TLSConfig != nil && !required {
+		config.Fallbacks = []*pgconn.FallbackConfig{{Host: config.Host, Port: config.Port}}
+	}
 	config.SSLNegotiation = "postgres"
 	config.SSLCertMode = "disable"
 	config.ChannelBinding = "prefer"
@@ -174,8 +189,9 @@ func pgServerConfig(s Server, database string, params map[string]string, wantsNe
 // pgStartup reads what a client sends first, exactly and no further, until
 // it is a startup message. It declines encryption, which a unix socket does
 // not need, and passes a cancel request on to the server: the request names
-// the server's process and key, which the client got from the proxy.
-func pgStartup(ctx context.Context, client net.Conn, dial Dialer) (*pgproto3.StartupMessage, error) {
+// the server's process and key, which the client got from the proxy. Where
+// TLS is required, the request goes over it too.
+func pgStartup(ctx context.Context, client net.Conn, s Server) (*pgproto3.StartupMessage, error) {
 	for {
 		var header [4]byte
 		if _, err := io.ReadFull(client, header[:]); err != nil {
@@ -195,13 +211,7 @@ func pgStartup(ctx context.Context, client net.Conn, dial Dialer) (*pgproto3.Sta
 				return nil, err
 			}
 		case pgCancelRequest:
-			server, err := dial(ctx)
-			if err != nil {
-				return nil, err
-			}
-			_, err = server.Write(append(header[:], body...))
-			_ = server.Close()
-			if err != nil {
+			if err := pgCancel(ctx, s, append(header[:], body...)); err != nil {
 				return nil, err
 			}
 			return nil, errHandled
@@ -213,6 +223,38 @@ func pgStartup(ctx context.Context, client net.Conn, dial Dialer) (*pgproto3.Sta
 			return &startup, nil
 		}
 	}
+}
+
+// pgCancel sends a cancel request to the server, on a connection of its own.
+func pgCancel(ctx context.Context, s Server, request []byte) error {
+	server, err := s.Dial(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = server.Close() }()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = server.SetDeadline(deadline)
+	}
+	if config, required := s.tls(); required {
+		ask := binary.BigEndian.AppendUint32(nil, 8)
+		if _, err := server.Write(binary.BigEndian.AppendUint32(ask, pgSSLRequest)); err != nil {
+			return err
+		}
+		var reply [1]byte
+		if _, err := io.ReadFull(server, reply[:]); err != nil {
+			return err
+		}
+		if reply[0] != 'S' {
+			return fmt.Errorf("postgres: %w", ErrNoTLS)
+		}
+		secured := tls.Client(server, config)
+		if err := secured.HandshakeContext(ctx); err != nil {
+			return fmt.Errorf("postgres: TLS to the server: %w", err)
+		}
+		server = secured
+	}
+	_, err = server.Write(request)
+	return err
 }
 
 // pgRefuse tells the client why it has no session, in the server's words

@@ -622,6 +622,9 @@ has logged in to the database itself. Things to keep true:
   when it does not: PostgreSQL asks first and dials again on a no, as
   libpq's `sslmode=prefer`; MariaDB sends its SSLRequest when the greeting
   offers TLS, so its login goes one sequence number on.
+  A caller of the library may set `Server.TLS`, which is then required
+  and verified as it says, with nothing in the clear (`ErrNoTLS`), or
+  `Server.Plain`; siphon itself sets neither.
 - The PostgreSQL login takes nothing from the agent's environment or the
   user's files: `pgConnString` names every key a `PG*` variable could set,
   and `pgServerConfig` sets every field again. A `PGSERVICE` that names no

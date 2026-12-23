@@ -224,6 +224,185 @@ func TestMariaDB_SpeaksTLSToAServerThatOffersIt(t *testing.T) {
 	require.NotContains(t, sent(), "shop\x00", "the login is encrypted")
 }
 
+// trusting is a TLS config that trusts certificate, for a server called name.
+func trusting(t *testing.T, certificate *tls.Config, name string) *tls.Config {
+	t.Helper()
+	parsed, err := x509.ParseCertificate(certificate.Certificates[0].Certificate[0])
+	require.NoError(t, err)
+	pool := x509.NewCertPool()
+	pool.AddCert(parsed)
+	return &tls.Config{RootCAs: pool, ServerName: name, MinVersion: tls.VersionTLS12}
+}
+
+// pgWithTLS plays a PostgreSQL server that answers an SSLRequest with
+// TLS, or with a no when certificate is nil. A handshake the proxy gives up
+// on is no error of the server's.
+func pgWithTLS(t *testing.T, certificate *tls.Config, seen chan<- *pgproto3.StartupMessage) func(net.Conn) {
+	return func(server net.Conn) {
+		var request [8]byte
+		if _, err := io.ReadFull(server, request[:]); err != nil {
+			return
+		}
+		if binary.BigEndian.Uint32(request[4:]) != pgSSLRequest {
+			t.Error("something other than an SSLRequest was sent first")
+			return
+		}
+		if certificate == nil {
+			_, _ = server.Write([]byte{'N'})
+			_, _ = io.Copy(io.Discard, server)
+			return
+		}
+		if _, err := server.Write([]byte{'S'}); err != nil {
+			return
+		}
+		secured := tls.Server(server, certificate)
+		if secured.Handshake() != nil {
+			return
+		}
+		if startup := pgServerStartup(t, secured); startup != nil {
+			pgTrust(secured, startup, seen)
+		}
+	}
+}
+
+// With TLS set, PostgreSQL is logged in to over a certificate that holds,
+// and otherwise not at all: nothing of the login is sent.
+func TestPostgres_RequiredTLS(t *testing.T) {
+	t.Parallel()
+	certificate := selfSigned(t)
+	for name, c := range map[string]struct {
+		config *tls.Config
+		has    *tls.Config
+		fails  string
+	}{
+		"trusted":        {config: trusting(t, certificate, "database"), has: certificate},
+		"another name":   {config: trusting(t, certificate, "elsewhere"), has: certificate, fails: "elsewhere"},
+		"unknown issuer": {config: trusting(t, selfSigned(t), "database"), has: certificate, fails: "certificate"},
+		"none offered":   {config: trusting(t, certificate, "database"), fails: ErrNoTLS.Error()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			seen := make(chan *pgproto3.StartupMessage, 1)
+			dial, sent, dialed := fakeServer(t, pgWithTLS(t, c.has, seen))
+			s := server(dial, "shop")
+			s.TLS = c.config
+			client, done := handshake(t, Postgres, s)
+			if c.fails == "" {
+				pgLoggedIn(t, client, done)
+				return
+			}
+			_, err := client.Write(pgStartupMessage(t, map[string]string{"user": "whoever"}))
+			require.NoError(t, err)
+			go func() { _, _ = io.Copy(io.Discard, client) }()
+			require.ErrorContains(t, <-done, c.fails)
+			require.Equal(t, 1, dialed(), "it does not fall back to a connection in the clear")
+			require.NotContains(t, sent(), "app\x00")
+		})
+	}
+}
+
+// With Plain set, PostgreSQL is not asked for TLS.
+func TestPostgres_Plain(t *testing.T) {
+	t.Parallel()
+	seen := make(chan *pgproto3.StartupMessage, 1)
+	dial, _, dialed := fakeServer(t, func(server net.Conn) {
+		if startup := pgServerStartup(t, server); startup != nil {
+			pgTrust(server, startup, seen)
+		}
+	})
+	s := server(dial, "shop")
+	s.Plain = true
+	client, done := handshake(t, Postgres, s)
+	pgLoggedIn(t, client, done)
+	require.Equal(t, 1, dialed())
+}
+
+// A cancel request goes over TLS where TLS is required.
+func TestPostgres_CancelOverRequiredTLS(t *testing.T) {
+	t.Parallel()
+	certificate := selfSigned(t)
+	request := binary.BigEndian.AppendUint32(nil, 16)
+	for _, v := range []uint32{pgCancelRequest, 7, 0x01020304} {
+		request = binary.BigEndian.AppendUint32(request, v)
+	}
+	got := make(chan []byte, 1)
+	dial, sent, _ := fakeServer(t, func(server net.Conn) {
+		if _, err := io.ReadFull(server, make([]byte, 8)); err != nil {
+			return
+		}
+		_, _ = server.Write([]byte{'S'})
+		b, _ := io.ReadAll(tls.Server(server, certificate))
+		got <- b
+	})
+	s := server(dial, "shop")
+	s.TLS = trusting(t, certificate, "database")
+	client, done := handshake(t, Postgres, s)
+	_, err := client.Write(request)
+	require.NoError(t, err)
+	require.ErrorIs(t, <-done, errHandled)
+	require.Equal(t, request, <-got)
+	require.NotContains(t, sent(), string(request))
+}
+
+// The same for MariaDB: a certificate that does not hold, or a greeting
+// that offers no TLS, ends it before the login is sent, and Plain takes no
+// TLS from a server that offers it.
+func TestMariaDB_RequiredTLSAndPlain(t *testing.T) {
+	t.Parallel()
+	certificate := selfSigned(t)
+	for name, c := range map[string]struct {
+		set    func(*Server)
+		offers bool
+		fails  string
+	}{
+		"another name":   {set: func(s *Server) { s.TLS = trusting(t, certificate, "elsewhere") }, offers: true, fails: "elsewhere"},
+		"unknown issuer": {set: func(s *Server) { s.TLS = trusting(t, selfSigned(t), "database") }, offers: true, fails: "certificate"},
+		"none offered":   {set: func(s *Server) { s.TLS = trusting(t, certificate, "database") }, fails: ErrNoTLS.Error()},
+		"plain":          {set: func(s *Server) { s.Plain = true }, offers: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			offer := mariaOffer()
+			dial, sent, _ := fakeServer(t, func(server net.Conn) {
+				greeting := offer.forClient(offer.scramble)
+				if c.offers {
+					at := len(offer.head) + 9
+					binary.LittleEndian.PutUint16(greeting[at:], binary.LittleEndian.Uint16(greeting[at:])|capSSL)
+				}
+				if writePacket(server, 0, greeting) != nil {
+					return
+				}
+				payload, _, err := readPacket(server)
+				if err != nil {
+					return
+				}
+				if len(payload) == 32 {
+					_ = tls.Server(server, certificate).Handshake()
+					return
+				}
+				_ = writePacket(server, 2, []byte{0x00, 0, 0, 2, 0, 0, 0})
+				_ = server.SetReadDeadline(time.Now().Add(2 * time.Second))
+				_, _ = io.Copy(io.Discard, server)
+			})
+			s := server(dial, "shop")
+			c.set(&s)
+			client, done := handshake(t, MariaDB, s)
+			if c.offers {
+				mariaClient(t, client, []byte("shop\x00"))
+			}
+			go func() { _, _ = io.Copy(io.Discard, client) }()
+			err := <-done
+			if c.fails == "" {
+				require.NoError(t, err)
+				require.Contains(t, sent(), "shop\x00", "the login is in the clear")
+				return
+			}
+			require.ErrorContains(t, err, c.fails)
+			require.NotContains(t, sent(), "shop\x00")
+		})
+	}
+}
+
 // parseAnswerFromServer reads the login the proxy sent, which says TLS: the
 // proxy's parser refuses that from a client.
 func parseAnswerFromServer(p []byte) (*answer, error) {

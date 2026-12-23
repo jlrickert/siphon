@@ -21,9 +21,9 @@
 //   - Any user name will do and no password is asked for; one that is sent
 //     is ignored.
 //   - The socket offers no TLS: it is local, and what runs between the
-//     proxy and the server is the proxy's business. The proxy speaks TLS
-//     to a server that offers it, unverified, and in the clear to one that
-//     does not. MariaDB's clients
+//     proxy and the server is the proxy's business. Unless [Server] says
+//     otherwise, the proxy speaks TLS to a server that offers it,
+//     unverified, and in the clear to one that does not. MariaDB's clients
 //     insist on TLS unless told otherwise, so the tools get --skip-ssl
 //     (and the Go driver tls=false, its default); PostgreSQL's ask, are
 //     told no, and go on, or are given sslmode=disable.
@@ -56,6 +56,28 @@ type Server struct {
 	// Database is the database the session is for. Empty is the server
 	// itself; for PostgreSQL that is its postgres database.
 	Database string
+	// TLS, when set, is the TLS the proxy speaks to the server, verified as
+	// it says: its ServerName is the name the certificate must have. A
+	// server that has no TLS is then refused before anything of the login
+	// is sent. Plain is no TLS at all, not even to a server that offers it.
+	// With neither, the server gets TLS, unverified, if it offers it.
+	TLS   *tls.Config
+	Plain bool
+}
+
+// ErrNoTLS is a server that offers no TLS to a proxy that requires it.
+var ErrNoTLS = errors.New("the server offers no TLS, which is required")
+
+// tls is the TLS to speak to the server, or nil for none, and whether it
+// must be spoken.
+func (s Server) tls() (config *tls.Config, required bool) {
+	switch {
+	case s.TLS != nil:
+		return s.TLS.Clone(), true
+	case s.Plain:
+		return nil, false
+	}
+	return serverTLS(), false
 }
 
 // Handshake logs the client in to s, and returns the server's connection
@@ -74,7 +96,8 @@ func For(kind engine.Kind) (Handshake, error) {
 	return nil, fmt.Errorf("siphon cannot log in for a client of %s", kind)
 }
 
-// serverTLS is the TLS the proxy speaks to a server that offers it. The
+// serverTLS is the TLS the proxy speaks to a server that offers it, when it
+// was told nothing else. The
 // certificate is not verified: a binding names no certificate authority,
 // and most servers have certificates of their own making. What TLS gives is
 // that nobody listening on the way reads the session or the login.
