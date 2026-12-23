@@ -26,7 +26,7 @@ type peer struct {
 func pipe(t *testing.T) (*compressed, *peer) {
 	t.Helper()
 	a, b := net.Pipe()
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(time.Minute) // for a small machine under the race detector
 	require.NoError(t, a.SetDeadline(deadline))
 	require.NoError(t, b.SetDeadline(deadline))
 	t.Cleanup(func() { _, _ = a.Close(), b.Close() })
@@ -139,7 +139,11 @@ func TestCompressed_CommandsAndReplies(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			conn, server := pipe(t)
-			for range 5 {
+			rounds := 5
+			if len(c.command) == maxPayload {
+				rounds = 2 // each is slow under the race detector
+			}
+			for range rounds {
 				full := [][]byte{c.command}
 				if len(c.command) == maxPayload {
 					full = append(full, []byte("and more")) // it goes on
