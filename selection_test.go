@@ -253,7 +253,37 @@ func TestResolveSpec_LimitAndWhere(t *testing.T) {
 	require.Equal(t, engine.RowFilter{Where: "status = 'open'", TimeColumn: "created_at", Limit: 10}, filterOf(t, spec, "orders"))
 	require.Equal(t, engine.RowFilter{TimeColumn: "created_at", Limit: 10}, filterOf(t, spec, "customers"))
 	require.Equal(t, engine.RowFilter{Limit: 10}, filterOf(t, spec, "log_error"))
-	require.Contains(t, noticeTexts(notices), "no primary key or time column, so which 10 rows are kept is arbitrary for: log_error")
+	require.Contains(t, noticeTexts(notices), "no primary key or time column, so which rows the limit keeps is arbitrary for: log_error")
+}
+
+// What is given for a table replaces what is given for all, and may take
+// all of it back.
+func TestResolveSpec_RowsOfParticularTables(t *testing.T) {
+	t.Parallel()
+	since := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	own := Window{Since: since.AddDate(0, -1, 0), Until: since}
+	spec, notices, err := resolve(nil, Rows{
+		Limit:       10,
+		Limits:      map[string]int{"orders": 5, "order_items": 0, "log_access": 0},
+		Since:       since,
+		Windows:     map[string]Window{"orders": own, "log_access": {}},
+		TimeColumn:  "created_at",
+		TimeColumns: map[string]string{"orders": "placed_at", "log_access": "at"},
+	}, engine.ContentAll)
+	require.NoError(t, err)
+	require.Equal(t, engine.RowFilter{TimeColumn: "created_at", Since: since, Limit: 10}, filterOf(t, spec, "customers"))
+	require.Equal(t, engine.RowFilter{TimeColumn: "placed_at", Since: own.Since, Until: own.Until, Limit: 5}, filterOf(t, spec, "orders"))
+	require.True(t, filterOf(t, spec, "order_items").IsZero())
+	require.True(t, filterOf(t, spec, "log_access").IsZero())
+	require.Contains(t, noticeTexts(notices), "no time column, so every row is taken from: log_error, order_items")
+
+	// They are enough by themselves.
+	spec, notices, err = resolve(nil, Rows{Limits: map[string]int{"orders": 5}}, engine.ContentAll)
+	require.NoError(t, err)
+	require.Equal(t, engine.RowFilter{Limit: 5}, filterOf(t, spec, "orders"))
+	require.True(t, filterOf(t, spec, "customers").IsZero())
+	require.Len(t, notices, 1)
+	require.Equal(t, "orders", notices[0].Subject)
 }
 
 func TestResolveSpec_TimeColumnAloneFiltersNothing(t *testing.T) {
@@ -284,6 +314,16 @@ func TestResolveSpec_RowErrors(t *testing.T) {
 		{"time column for an unknown table", nil, Rows{TimeColumns: map[string]string{"nope": "x"}}, engine.ContentAll, `a time column is given for "nope"`},
 		{"named time column missing", nil, Rows{Since: since, TimeColumns: map[string]string{"orders": "nope"}}, engine.ContentAll,
 			`table orders has no column "nope"`},
+		{"negative limit of a table", nil, Rows{Limits: map[string]int{"orders": -1}}, engine.ContentAll, "limit of orders must not be negative"},
+		{"limit for an unselected table", Objects{Tables: []string{"orders"}}, Rows{Limits: map[string]int{"customers": 1}}, engine.ContentAll,
+			`a row limit is given for "customers", which is not a selected table`},
+		{"window for an unselected table", Objects{Tables: []string{"orders"}}, Rows{Windows: map[string]Window{"customers": {Since: since}}}, engine.ContentAll,
+			`a time window is given for "customers", which is not a selected table`},
+		{"window of a table without a column", nil, Rows{Windows: map[string]Window{"orders": {Since: since}}}, engine.ContentAll,
+			"a time window is given for table orders, which has no time column"},
+		{"window of a table backwards", nil, Rows{TimeColumn: "created_at", Windows: map[string]Window{"orders": {Since: since, Until: since}}}, engine.ContentAll,
+			"table orders: "},
+		{"limit of a table without rows", nil, Rows{Limits: map[string]int{"orders": 5}}, engine.ContentStructure, "row filters apply to rows"},
 		{"filters without rows", nil, Rows{Limit: 5}, engine.ContentStructure, "row filters apply to rows"},
 	}
 	for _, tt := range tests {

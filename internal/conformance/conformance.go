@@ -73,6 +73,7 @@ func Run(t *testing.T, h Harness) {
 		{"rows appended", (*suite).rowsAppended, true},
 		{"rows of some tables, the newest hundred", (*suite).newestHundred, true},
 		{"a time window and a condition", (*suite).timeWindow, true},
+		{"rows of particular tables", (*suite).rowsOfParticularTables, true},
 		{"snapshot", (*suite).snapshot, caps.Snapshot},
 		{"chunked data in parallel", (*suite).chunked, caps.ParallelData},
 		{"into a file", (*suite).intoAFile, true},
@@ -318,6 +319,26 @@ func (s *suite) timeWindow(t *testing.T) {
 	require.Equal(t, want, s.count(t, dst, "orders"))
 	require.Equal(t, s.count(t, src, "order_items"), s.count(t, dst, "order_items"), "a table without the column is taken whole")
 	require.Equal(t, s.count(t, src, "products WHERE price < 50 AND "+inWindow), s.count(t, dst, "products"))
+}
+
+func (s *suite) rowsOfParticularTables(t *testing.T) {
+	src, dst := s.h.Seeded(t), s.h.Empty(t)
+	req := whole(src, dst)
+	req.Rows = siphon.Rows{
+		Limit:       10,
+		Limits:      map[string]int{"order_items": 25, "customers": 0, "orders": 0},
+		TimeColumns: map[string]string{"orders": "created_at"},
+		Windows:     map[string]siphon.Window{"orders": {Until: since}},
+	}
+	s.transfer(t, req)
+
+	require.EqualValues(t, 10, s.count(t, dst, "products"), "the limit of every table")
+	require.EqualValues(t, 25, s.count(t, dst, "order_items"), "a table's own limit")
+	require.Equal(t, s.count(t, src, "customers"), s.count(t, dst, "customers"), "a table taken whole")
+	want := s.count(t, src, "orders WHERE created_at < '"+since.Format("2006-01-02 15:04:05")+"'")
+	require.Positive(t, want)
+	require.Less(t, want, s.count(t, src, "orders"))
+	require.Equal(t, want, s.count(t, dst, "orders"), "a table's own window")
 }
 
 func (s *suite) snapshot(t *testing.T) {

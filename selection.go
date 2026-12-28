@@ -79,10 +79,17 @@ type Rows struct {
 	// Limit keeps at most this many rows of each table, the newest: by the
 	// table's time column when it has one, otherwise by primary key.
 	Limit int
+	// Limits is the limit of particular tables, by name, in place of Limit;
+	// 0 keeps every row.
+	Limits map[string]int
 	// Since and Until keep rows whose time column is in [Since, Until). A
 	// zero time leaves that side open.
 	Since time.Time
 	Until time.Time
+	// Windows is the time window of particular tables, by name, in place of
+	// Since and Until; the zero Window is all of time. A table given a
+	// window must have a time column.
+	Windows map[string]Window
 	// TimeColumn is the time column of every table that has a column of
 	// that name; TimeColumns names it for particular tables. A table with
 	// no time column is taken whole, and a notice says so.
@@ -92,13 +99,29 @@ type Rows struct {
 	Where map[string]string
 }
 
-// IsZero reports whether r takes every row.
-func (r Rows) IsZero() bool {
-	return r.Limit == 0 && r.Since.IsZero() && r.Until.IsZero() &&
-		r.TimeColumn == "" && len(r.TimeColumns) == 0 && len(r.Where) == 0
+// Window is a span of time, [Since, Until). A zero time leaves that side
+// open.
+type Window struct{ Since, Until time.Time }
+
+// IsZero reports whether w is all of time.
+func (w Window) IsZero() bool { return w.Since.IsZero() && w.Until.IsZero() }
+
+func (w Window) check() error {
+	if !w.Since.IsZero() && !w.Until.IsZero() && !w.Until.After(w.Since) {
+		return fmt.Errorf("%w: until (%s) is not after since (%s)", ErrInvalidRequest,
+			w.Until.Format(time.RFC3339), w.Since.Format(time.RFC3339))
+	}
+	return nil
 }
 
-func (r Rows) window() bool { return !r.Since.IsZero() || !r.Until.IsZero() }
+// IsZero reports whether r says nothing, and so takes every row.
+func (r Rows) IsZero() bool {
+	return r.Limit == 0 && r.window().IsZero() && r.TimeColumn == "" &&
+		len(r.Limits)+len(r.Windows)+len(r.TimeColumns)+len(r.Where) == 0
+}
+
+// window is the window of the tables Windows does not name.
+func (r Rows) window() Window { return Window{Since: r.Since, Until: r.Until} }
 
 // check refuses rows that say something impossible, before anything
 // connects.
@@ -106,11 +129,20 @@ func (r Rows) check() error {
 	if r.Limit < 0 {
 		return fmt.Errorf("%w: a row limit must not be negative", ErrInvalidRequest)
 	}
-	if !r.Since.IsZero() && !r.Until.IsZero() && !r.Until.After(r.Since) {
-		return fmt.Errorf("%w: until (%s) is not after since (%s)", ErrInvalidRequest,
-			r.Until.Format(time.RFC3339), r.Since.Format(time.RFC3339))
+	for _, table := range sortedKeys(r.Limits) {
+		if r.Limits[table] < 0 {
+			return fmt.Errorf("%w: the row limit of %s must not be negative", ErrInvalidRequest, table)
+		}
 	}
-	if r.window() && r.TimeColumn == "" && len(r.TimeColumns) == 0 {
+	if err := r.window().check(); err != nil {
+		return err
+	}
+	for _, table := range sortedKeys(r.Windows) {
+		if err := r.Windows[table].check(); err != nil {
+			return fmt.Errorf("table %s: %w", table, err)
+		}
+	}
+	if !r.window().IsZero() && r.TimeColumn == "" && len(r.TimeColumns) == 0 {
 		return fmt.Errorf("%w: a time window needs a time column", ErrInvalidRequest)
 	}
 	return nil
@@ -368,9 +400,10 @@ func resolveRows(spec *engine.Spec, rows Rows, selected map[string]bool) ([]engi
 	}
 	for _, perTable := range []struct {
 		what   string
-		tables map[string]string
-	}{{"a condition", rows.Where}, {"a time column", rows.TimeColumns}} {
-		for _, name := range sortedKeys(perTable.tables) {
+		tables []string
+	}{{"a condition", sortedKeys(rows.Where)}, {"a time column", sortedKeys(rows.TimeColumns)},
+		{"a row limit", sortedKeys(rows.Limits)}, {"a time window", sortedKeys(rows.Windows)}} {
+		for _, name := range perTable.tables {
 			if !selected[name] {
 				return nil, fmt.Errorf("%w: %s is given for %q, which is not a selected table", ErrInvalidRequest, perTable.what, name)
 			}
@@ -383,6 +416,13 @@ func resolveRows(spec *engine.Spec, rows Rows, selected map[string]bool) ([]engi
 		table := work.Table
 		name := table.String()
 		filter := engine.RowFilter{Where: rows.Where[name], Limit: rows.Limit}
+		if limit, own := rows.Limits[name]; own {
+			filter.Limit = limit
+		}
+		window, ownWindow := rows.Windows[name]
+		if !ownWindow {
+			window = rows.window()
+		}
 
 		if column, explicit := rows.TimeColumns[name]; explicit {
 			if _, ok := table.Column(column); !ok {
@@ -392,9 +432,13 @@ func resolveRows(spec *engine.Spec, rows Rows, selected map[string]bool) ([]engi
 		} else if _, ok := table.Column(rows.TimeColumn); ok && rows.TimeColumn != "" {
 			filter.TimeColumn = rows.TimeColumn
 		}
-		if filter.TimeColumn != "" {
-			filter.Since, filter.Until = rows.Since, rows.Until
-		} else if rows.window() {
+		switch {
+		case window.IsZero():
+		case filter.TimeColumn != "":
+			filter.Since, filter.Until = window.Since, window.Until
+		case ownWindow:
+			return nil, fmt.Errorf("%w: a time window is given for table %s, which has no time column", ErrInvalidRequest, name)
+		default:
 			whole = append(whole, name)
 		}
 		if filter.Limit > 0 && filter.TimeColumn == "" && len(table.PrimaryKey) == 0 {
@@ -416,8 +460,7 @@ func resolveRows(spec *engine.Spec, rows Rows, selected map[string]bool) ([]engi
 	}
 	if len(unordered) > 0 {
 		notices = append(notices, engine.Notice{Code: NoticeLimitUnordered, Subject: strings.Join(unordered, ", "),
-			Text: fmt.Sprintf("no primary key or time column, so which %d rows are kept is arbitrary for: %s",
-				rows.Limit, strings.Join(unordered, ", "))})
+			Text: "no primary key or time column, so which rows the limit keeps is arbitrary for: " + strings.Join(unordered, ", ")})
 	}
 	if len(filtered) > 0 {
 		notices = append(notices, engine.Notice{Code: NoticeRowsFiltered, Subject: strings.Join(filtered, ", "),
