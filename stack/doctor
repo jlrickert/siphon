@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Report what the development workflow needs and whether it is present.
+# The host needs only a container engine: Go for the integration tests and
+# every engine's client tools are in the stack's tools image.
+set -uo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+engine="${SIPHON_ENGINE:-docker}"
+
+echo "Host"
+if ! "$engine" compose version > /dev/null 2>&1; then
+  printf '  MISSING  %-14s compose (set SIPHON_ENGINE=podman to use podman)\n' "$engine"
+  exit 1
+fi
+printf '  ok       %-14s %s\n' "$engine" "$("$engine" compose version 2>&1 | head -n 1)"
+
+echo "Tools image"
+"$root/stack/stack.sh" run sh -c '
+missing=0
+for tool in go mariadb-dump mariadb pg_dump psql sqlite3 ssh; do
+  if ! command -v "$tool" > /dev/null; then
+    printf "  MISSING  %s\n" "$tool"
+    missing=1
+    continue
+  fi
+  case "$tool" in
+    go) version=$(go version) ;;
+    ssh) version=$(ssh -V 2>&1) ;;
+    *) version=$("$tool" --version 2>&1 | head -n 1) ;;
+  esac
+  printf "  ok       %-14s %s\n" "$tool" "$version"
+done
+exit $missing'

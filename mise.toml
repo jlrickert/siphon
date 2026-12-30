@@ -1,0 +1,76 @@
+[tools]
+go = "1.27.5"
+golangci-lint = "2.16.0"
+goreleaser = "latest"
+
+[tasks.build]
+description = "Build the siphon binary into ./bin"
+run = "go build -o ./bin/siphon ./cmd/siphon"
+
+[tasks.install]
+description = "Install siphon into the Go bin directory"
+run = "go install ./cmd/siphon"
+
+[tasks.test]
+description = "Unit tests, with the race detector"
+run = "go test -race ./..."
+
+[tasks."test:integration"]
+description = "Integration tests, in the stack's tools container (run `stack` and `seed` first)"
+run = "stack/stack.sh run go test -race -tags integration -count=1 ./..."
+
+[tasks.lint]
+description = "go vet, and golangci-lint (gofmt too), with and without the integration tests"
+run = ["go vet ./...", "golangci-lint run ./...", "golangci-lint run --build-tags integration ./..."]
+
+[tasks.verify]
+description = "Build, lint and unit tests: what must pass whatever the rest of the world released today"
+depends = ["build", "lint", "test"]
+
+[tasks.outdated]
+description = "List Go modules, mise tools, GitHub actions and container images that have a newer release"
+run = "go run ./internal/outdated"
+
+[tasks.check]
+description = "verify, and nothing behind its latest release. Run before every commit"
+depends = ["verify", "outdated"]
+
+[tasks.shell]
+description = "A shell in the stack's tools container with siphon built, on the PATH, and completing"
+run = "stack/stack.sh run stack/shell"
+
+[tasks.doctor]
+description = "Report the container engine, and the client tools in the stack's tools image"
+run = "stack/doctor"
+
+[tasks.stack]
+description = "Start the development stack: MariaDB and PostgreSQL sources and destinations, and a forwarding-only SSH hop"
+run = "stack/stack.sh up"
+
+[tasks."stack:down"]
+description = "Stop the development stack, keeping its data"
+run = "stack/stack.sh down"
+
+[tasks."stack:reset"]
+description = "Remove the development stack and its volumes"
+run = "stack/stack.sh reset"
+
+[tasks."stack:logs"]
+description = "Follow the development stack's logs"
+run = "stack/stack.sh logs"
+
+[tasks.seed]
+description = "Load the base shop dataset into every source database and the stack's SQLite file"
+run = "stack/load shop"
+
+[tasks.fixture]
+description = "Load another dataset into the sources: mise run fixture -- objects|large|edge|app"
+run = "stack/load"
+
+[tasks.siphon]
+description = "Run siphon in the stack's tools container, where the stack's connections resolve: mise run siphon -- conn list"
+run = "stack/stack.sh run go run ./cmd/siphon"
+
+[tasks."release:dry"]
+description = "Build release archives into ./dist without publishing"
+run = "goreleaser release --snapshot --clean"

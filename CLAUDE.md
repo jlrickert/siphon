@@ -1,0 +1,76 @@
+# CLAUDE.md
+
+Guidance for working in this repository. siphon moves databases around:
+transfer between databases, and backup and restore, for MariaDB, PostgreSQL
+and SQLite. It is a Go library with a thin command line.
+
+This file holds the rules, the layout and what crosses packages. What must
+stay true of one package is in that package's doc comment (`go doc`); read it
+before changing the package, and change it with the code. Both describe only
+what is in the tree.
+
+## Rules
+
+- **Library first.** Every feature belongs to the library, which takes
+  explicit values and returns typed results. It never reads configuration
+  files and never prints. The command line is a thin caller.
+- **All I/O goes through `toolkit.Runtime`** (`github.com/jlrickert/cli-toolkit`):
+  its file methods instead of `os`, its stream instead of `os.Stdout`, its
+  clock instead of `time.Now()`, so tests run in a sandbox. A package that
+  must do otherwise says so in its doc comment.
+- **Nothing database-related on the host.** No database server or client tool
+  is installed or run on the development machine, and the stack publishes no
+  port. Whatever talks to a database runs in the stack's `tools` container.
+- **Everything is at its latest release**: Go, every module (indirect ones
+  too), `mise.toml`, GitHub actions, container images. A version kept behind
+  deliberately has the comment `older on purpose` on its line.
+- **No user documentation yet.** No `docs/`, no usage examples, no roadmap:
+  written-down behaviour gets preserved later as if it were promised. A
+  feature is documented when the owner declares it stable.
+- **Removed features stay removed**: scheduling, retention, per-surface
+  policies, the connection map, named backup repositories, and siphon's own
+  agent, vault, MCP server and SSH client. Git history is not a
+  specification.
+
+## Branches and commits
+
+- Work on a topic branch off `main`, rebase it, and merge it with
+  `git merge --ff-only`. There are no merge commits.
+- Commit only when `mise run check` passes.
+- Conventional commits (`feat:`, `fix:`, `refactor:`), subjects of at most 72
+  characters.
+- `next` and `restart` are earlier builds, kept to read. Nothing is merged
+  from them or committed to them.
+
+## Layout
+
+| Path | Holds |
+| --- | --- |
+| `cmd/siphon/` | The binary: builds the runtime and calls `cli.Run`. |
+| `internal/cli/` | The commands. |
+| `internal/outdated/` | The program behind `mise run outdated`. |
+| `stack/`, `fixtures/<engine>/` | The development stack ([stack/README.md](stack/README.md)) and its data. |
+
+## Commands
+
+```sh
+mise run check             # verify, and outdated: before every commit; needs the network
+mise run verify            # build, lint (vet, golangci-lint, gofmt), unit tests with the race detector
+go test ./internal/cli/ -run TestRun_Version -v   # one test
+mise run stack && mise run seed   # start the development stack, load its data
+mise run test:integration  # integration tests, in the tools container
+stack/stack.sh run go test -race -tags integration -count=1 ./PACKAGE/...  # one package's
+mise run siphon -- ARGS    # siphon in the tools container
+```
+
+CI runs `verify` and the integration tests, not `outdated`, so a release
+elsewhere never fails a build.
+
+## Testing
+
+- `sandbox.NewSandbox(t, nil)` from cli-toolkit gives a jailed temporary
+  directory and a test runtime (`sb.Runtime()`). Assertions use
+  `github.com/stretchr/testify/require`.
+- A command is tested through `cli.Run`, with standard output and standard
+  error apart.
+- Tests that need the stack carry `//go:build integration`.

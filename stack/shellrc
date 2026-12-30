@@ -1,0 +1,12 @@
+# Sourced by the shell `mise run shell` starts in the tools container.
+[ -f /etc/bash.bashrc ] && . /etc/bash.bashrc
+. /usr/share/bash-completion/bash_completion
+. <(siphon completion bash)
+
+export EDITOR=vim VISUAL=vim
+
+# Build siphon again after changing the code.
+rebuild() { (cd /src && go build -o /usr/local/bin/siphon ./cmd/siphon); }
+
+PS1='siphon-stack:\w\$ '
+echo "siphon is built from the working tree; run 'rebuild' after changing it."

@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Load a fixture into every source database of the development stack.
+# Usage: stack/load NAME   (fixtures/<engine>/NAME.sql)
+#
+# A fixture goes into shop on maria-src and remote-maria, pg-src and
+# remote-pg, and the SQLite file in the state volume (/state/sqlite/shop.db),
+# wherever fixtures/<engine>/NAME.sql exists. A fixture that is a database
+# of its own (app) goes into a database of its name instead, made again
+# from nothing on the sources and made empty on maria-dst if it is not
+# there, with the stack's user granted it, so it can be moved between them.
+#
+# The SQL goes in through each database container's own client, and for
+# SQLite through the tools container, so this needs no client tools on the
+# host and does not depend on siphon working.
+set -euo pipefail
+
+name="${1:?usage: stack/load NAME}"
+root="$(cd "$(dirname "$0")/.." && pwd)"
+engine="${SIPHON_ENGINE:-docker}"
+
+# Fixtures that are databases of their own.
+own_databases=(app)
+
+compose() {
+  "$engine" compose -f "$root/stack/compose.yml" "$@"
+}
+
+own=0
+for db in "${own_databases[@]}"; do
+  [[ "$db" == "$name" ]] && own=1
+done
+
+loaded=0
+
+maria_root() {
+  local svc="$1"
+  shift
+  compose exec -T "$svc" mariadb --comments --default-character-set=utf8mb4 -uroot -prootpass "$@"
+}
+
+load_maria() {
+  local file="$root/fixtures/mariadb/$name.sql"
+  [[ -f "$file" ]] || return 0
+  local database=shop
+  if [[ "$own" -eq 1 ]]; then
+    database="$name"
+    echo "mariadb    maria-dst    <- database $name"
+    maria_root maria-dst -e "CREATE DATABASE IF NOT EXISTS \`$name\`; GRANT ALL ON \`$name\`.* TO 'siphon'@'%';"
+  fi
+  for svc in maria-src remote-maria; do
+    echo "mariadb    $svc <- $name"
+    if [[ "$own" -eq 1 ]]; then
+      maria_root "$svc" -e "DROP DATABASE IF EXISTS \`$name\`; CREATE DATABASE \`$name\`; GRANT ALL ON \`$name\`.* TO 'siphon'@'%';"
+    fi
+    maria_root "$svc" "$database" < "$file"
+    loaded=$((loaded + 1))
+  done
+}
+
+load_pg() {
+  local file="$root/fixtures/postgresql/$name.sql"
+  [[ -f "$file" ]] || return 0
+  for svc in pg-src remote-pg; do
+    echo "postgresql $svc <- $name"
+    compose exec -T -e PGOPTIONS=--client-min-messages=warning "$svc" psql -q -v ON_ERROR_STOP=1 -U siphon -d shop < "$file" > /dev/null
+    loaded=$((loaded + 1))
+  done
+}
+
+load_sqlite() {
+  local file="$root/fixtures/sqlite/$name.sql"
+  [[ -f "$file" ]] || return 0
+  echo "sqlite     /state/sqlite/shop.db <- $name"
+  "$root/stack/stack.sh" run sh -c 'mkdir -p /state/sqlite && exec sqlite3 -bail /state/sqlite/shop.db' < "$file"
+  loaded=$((loaded + 1))
+}
+
+load_maria
+load_pg
+load_sqlite
+
+if [[ "$loaded" -eq 0 ]]; then
+  echo "no fixture named '$name' under fixtures/" >&2
+  exit 1
+fi

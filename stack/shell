@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# An interactive shell in the tools container: siphon built from the working
+# tree and on the PATH, with its completions. Run it with `mise run shell`.
+set -euo pipefail
+go build -o /usr/local/bin/siphon ./cmd/siphon
+exec bash --rcfile /src/stack/shellrc -i
