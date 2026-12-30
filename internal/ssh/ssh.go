@@ -17,9 +17,9 @@
 //     that starts with "-" is refused, so neither is read as an option.
 //   - The master is in a process group of its own, so a Ctrl-C at the terminal
 //     leaves it up for siphon to clean up through; only Close ends it, with a
-//     proxy command that outlives it. To let
-//     it ask a person for a passphrase it is lent the terminal, until it is
-//     logged in ([lendTerminal]). With nobody there it never asks (BatchMode).
+//     proxy command that outlives it. To let it ask a person for a passphrase
+//     it is lent the terminal, until it is logged in ([lendTerminal]). With
+//     nobody there it never asks (BatchMode).
 //   - The master's end of a socket pair is closed here only once the master has
 //     answered: a socket whose last descriptor is on its way can be reclaimed
 //     by the kernel (macOS does), and the master then reads an end nobody sent.

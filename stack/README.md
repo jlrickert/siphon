@@ -26,7 +26,7 @@ Things to keep true:
   repository, at the sources' release.
 - `tools` is behind a compose profile: it is not started with the stack but
   run for one command, with the working tree it was called from at `/src`.
-  Several worktrees can so share one stack.
+  So several worktrees can share one stack.
 - The `state` volume is at `/state`, outside the source tree, and the tools
   container is told so in `SIPHON_STACK_STATE`. It holds the SSH hop's keys,
   written once by the `keys` service, an ssh config naming the hop

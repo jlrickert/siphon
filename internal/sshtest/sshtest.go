@@ -49,7 +49,6 @@ type Server struct {
 
 	mu       sync.Mutex
 	conns    []net.Conn
-	offered  []string
 	channels int
 	closed   bool
 }
@@ -62,9 +61,6 @@ func Start(t testing.TB, authorized ssh.PublicKey, permitted ...string) *Server 
 	server := &Server{HostKey: hostKey, permitted: map[string]bool{}}
 	config := &ssh.ServerConfig{
 		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
-			server.mu.Lock()
-			server.offered = append(server.offered, ssh.FingerprintSHA256(key))
-			server.mu.Unlock()
 			if string(key.Marshal()) == string(authorized.Marshal()) {
 				return nil, nil
 			}
@@ -200,14 +196,6 @@ func (s *Server) HostPort(t testing.TB) (string, int) {
 // KnownHostsLine is the known_hosts line that trusts the server's key.
 func (s *Server) KnownHostsLine() string {
 	return knownhosts.Line([]string{knownhosts.Normalize(s.Addr)}, s.HostKey.PublicKey()) + "\n"
-}
-
-// Offered returns the fingerprints of every key a client has offered, in
-// order.
-func (s *Server) Offered() []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return append([]string(nil), s.offered...)
 }
 
 // StartEcho listens and answers whatever it reads with "echo: " in front of

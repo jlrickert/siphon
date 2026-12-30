@@ -1,6 +1,8 @@
-// Package sqlclass tells statements that plainly write from the rest. It only
-// saves a connection, and decides whether a statement is run for its rows or
-// its effect: read-only never rests on it, but on the server.
+// Package sqlclass reads a statement's first word. [IsWriteQuery] tells
+// statements that plainly write from the rest: it saves a connection, and
+// decides whether a statement is run for its rows or its effect. By [Keyword]
+// an engine refuses a read-only query of a kind that could leave the server's
+// read-only mode, on which read-only rests otherwise.
 package sqlclass
 
 import (
