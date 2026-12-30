@@ -75,6 +75,12 @@ type Session interface {
 	Close() error
 }
 
+// BrokenViews is a Session that can tell which views no longer work, because
+// something they use is gone. The dump tool of such a server fails on one.
+type BrokenViews interface {
+	BrokenViews(ctx context.Context, views []Object) ([]Object, error)
+}
+
 // Facts is what an engine's session gathered for its planner. Only that
 // engine reads it.
 type Facts any

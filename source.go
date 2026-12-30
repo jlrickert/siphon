@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/jlrickert/siphon/engine"
 	"github.com/jlrickert/siphon/internal/scope"
@@ -19,6 +20,7 @@ type reading struct {
 	read        engine.Read
 	keepDefiner bool
 	guard       Guard
+	skipBroken  bool
 }
 
 // source is a database open to be read, what of it is chosen, and, once
@@ -65,6 +67,13 @@ func newSource(ctx context.Context, e engine.Engine, from engine.Target, session
 		return nil, err
 	}
 	spec.Read, spec.KeepDefiner = r.read, r.keepDefiner
+	if r.skipBroken {
+		left, err := leaveBroken(ctx, session, &spec)
+		if err != nil {
+			return nil, err
+		}
+		notices = append(notices, left...)
+	}
 	version, err := session.Version(ctx)
 	if err != nil {
 		return nil, err
@@ -73,6 +82,25 @@ func newSource(ctx context.Context, e engine.Engine, from engine.Target, session
 		target: from, engine: e, session: session, link: link, version: version,
 		inventory: inventory, spec: spec, notices: notices,
 	}, nil
+}
+
+// leaveBroken takes the views that no longer work out of spec, and says so.
+func leaveBroken(ctx context.Context, session engine.Session, spec *engine.Spec) ([]engine.Notice, error) {
+	asks, ok := session.(engine.BrokenViews)
+	if !ok || len(spec.Views) == 0 {
+		return nil, nil
+	}
+	broken, err := asks.BrokenViews(ctx, spec.Views)
+	if err != nil || len(broken) == 0 {
+		return nil, err
+	}
+	spec.Views = slices.DeleteFunc(slices.Clone(spec.Views), func(v engine.Object) bool { return slices.Contains(broken, v) })
+	names := make([]string, len(broken))
+	for i, v := range broken {
+		names[i] = v.String()
+	}
+	return []engine.Notice{{Code: NoticeBrokenViews,
+		Text: "these views no longer work, because something they use is gone, and are not in the backup: " + strings.Join(names, ", ")}}, nil
 }
 
 // planSource gathers the facts the planner needs, plans reading the source,

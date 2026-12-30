@@ -40,10 +40,20 @@ type BackupRequest struct {
 	Jobs int
 	// Guard, when set, may refuse what the selection came to.
 	Guard Guard
+	// SkipBroken leaves out the views that no longer work, because something
+	// they use is gone, and names them in a notice (NoticeBrokenViews). Without
+	// it such a view fails the backup where the dump tool cannot read it. A
+	// transfer's recovery backup always leaves them out: what is about to be
+	// replaced may well be what is broken.
+	SkipBroken bool
 }
 
+// NoticeBrokenViews is the code of the notice that names the views
+// SkipBroken left out.
+const NoticeBrokenViews = "broken-views"
+
 func (r BackupRequest) reading() reading {
-	return reading{selection: r.Selection, rows: r.Rows, content: engine.ContentAll, read: r.Read, keepDefiner: r.KeepDefiner, guard: r.Guard}
+	return reading{selection: r.Selection, rows: r.Rows, content: engine.ContentAll, read: r.Read, keepDefiner: r.KeepDefiner, guard: r.Guard, skipBroken: r.SkipBroken}
 }
 
 // BackupJob is a prepared backup: what it will do, and nothing done yet.

@@ -25,7 +25,10 @@ type session struct {
 	database string
 }
 
-var _ engine.Session = (*session)(nil)
+var (
+	_ engine.Session     = (*session)(nil)
+	_ engine.BrokenViews = (*session)(nil)
+)
 
 // Close closes the driver's connections. The link is its owner's to close.
 func (s *session) Close() error { return s.db.Close() }
@@ -400,6 +403,25 @@ func (s *session) DropDatabase(ctx context.Context, name string) error {
 		return fmt.Errorf("mariadb: dropping database %s: %w", name, err)
 	}
 	return nil
+}
+
+// viewInvalid is ER_VIEW_INVALID: a table, column or function a view uses is
+// not there, or not for its definer.
+const viewInvalid = 1356
+
+// BrokenViews asks for the columns of each view, as the dump tool does. No
+// list the server has of its views says which it can no longer read.
+func (s *session) BrokenViews(ctx context.Context, views []engine.Object) ([]engine.Object, error) {
+	var broken []engine.Object
+	for _, view := range views {
+		err := each(ctx, s.db, "reading view "+view.Name, "SHOW FIELDS FROM "+quoteIdent(view.Name), func(*sql.Rows) error { return nil })
+		if serverError(err, viewInvalid) {
+			broken = append(broken, view)
+		} else if err != nil {
+			return nil, err
+		}
+	}
+	return broken, nil
 }
 
 // serverError reports whether err is the server's error number.

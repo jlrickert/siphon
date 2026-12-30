@@ -38,7 +38,7 @@ func (j *Job) prepareRecovery(ctx context.Context) error {
 	if lost.empty() {
 		return nil
 	}
-	src, err := newSource(ctx, dst.engine, dst.target, dst.session, dst.link, dst.inventory, reading{selection: lost})
+	src, err := newSource(ctx, dst.engine, dst.target, dst.session, dst.link, dst.inventory, reading{selection: lost, skipBroken: true})
 	if err != nil {
 		return err
 	}

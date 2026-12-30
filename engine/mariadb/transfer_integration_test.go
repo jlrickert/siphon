@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -349,4 +350,70 @@ func TestTransfer_RecoveryBackupOfATableAViewReplaces(t *testing.T) {
 	_, err = job.Run(stacktest.Context(t), nil)
 	require.NoError(t, err)
 	require.Equal(t, []string{"7"}, stacktest.MariaColumn(t, open(dst, wasDB), "SELECT id FROM totals"))
+}
+
+// A view whose table is gone breaks the dump tool. The backup taken before
+// something is replaced leaves it out and says so, so what is broken can be
+// put right; one that is asked for fails unless it may leave it out.
+func TestTransfer_RecoveryBackupOfWhatIsBroken(t *testing.T) {
+	t.Parallel()
+	fixture := []string{"CREATE TABLE t (id INT PRIMARY KEY)", "INSERT INTO t VALUES (1), (2)", "CREATE TABLE u (id INT PRIMARY KEY)",
+		"CREATE VIEW totals AS SELECT COUNT(*) AS n FROM t", "CREATE VIEW twice AS SELECT n * 2 AS n FROM totals", "CREATE VIEW ofu AS SELECT id FROM u"}
+	for _, srv := range []stacktest.Maria{src, dst} {
+		t.Run(srv.Host, func(t *testing.T) {
+			t.Parallel()
+			fromDB, toDB := srv.Database(t, "from"), srv.Database(t, "to")
+			open := func(name string) *sql.DB { return srv.Open(t, stacktest.User, stacktest.Password, name) }
+			stacktest.Exec(t, open(fromDB), fixture...)
+			to := open(toDB)
+			stacktest.Exec(t, to, fixture...)
+			client := newClient(t)
+
+			backup := func(name string, change func(*siphon.BackupRequest)) (*siphon.BackupResult, error) {
+				req := siphon.BackupRequest{From: srv.Target(toDB), Dir: filepath.Join(t.TempDir(), name)}
+				change(&req)
+				job, err := client.PrepareBackup(stacktest.Context(t), req)
+				require.NoError(t, err)
+				defer func() { require.NoError(t, job.Close()) }()
+				return job.Run(stacktest.Context(t), nil)
+			}
+			good, err := backup("good", func(r *siphon.BackupRequest) { r.SkipBroken = true })
+			require.NoError(t, err)
+			require.False(t, good.Manifest.Partial)
+			require.NotContains(t, stacktest.Codes(good.Notices), siphon.NoticeBrokenViews)
+
+			stacktest.Exec(t, to, "DROP TABLE t")
+			_, err = backup("asked", func(*siphon.BackupRequest) {})
+			require.ErrorIs(t, err, siphon.ErrBackupFailed)
+			for name, read := range map[string]engine.Read{"tables": engine.PerTable{}, "snapshot": engine.Snapshot{}} {
+				left, err := backup(name, func(r *siphon.BackupRequest) { r.SkipBroken, r.Read = true, read })
+				require.NoError(t, err, name)
+				require.True(t, left.Manifest.Partial, name)
+				i := slices.IndexFunc(left.Notices, func(n engine.Notice) bool { return n.Code == siphon.NoticeBrokenViews })
+				require.GreaterOrEqual(t, i, 0, name)
+				require.Contains(t, left.Notices[i].Text, "totals, twice", name)
+				require.NotContains(t, left.Notices[i].Text, "ofu", name)
+			}
+
+			result, err := stacktest.Transfer(t, client, siphon.TransferRequest{
+				From: srv.Target(fromDB), To: siphon.ToDatabase{Target: srv.Target(toDB)}, RecoveryDir: filepath.Join(t.TempDir(), "recovery"),
+			})
+			stacktest.RequireDone(t, result, err)
+			require.NotNil(t, result.Recovery)
+			require.Contains(t, stacktest.Codes(result.Recovery.Notices), siphon.NoticeBrokenViews)
+			require.Equal(t, []string{"4"}, stacktest.MariaColumn(t, to, "SELECT n FROM twice"))
+
+			// Nothing is left but views that do not work.
+			stacktest.Exec(t, to, "DROP TABLE t, u")
+			for name, read := range map[string]engine.Read{"none, by table": engine.PerTable{}, "none, in a snapshot": engine.Snapshot{}} {
+				_, err := backup(name, func(r *siphon.BackupRequest) { r.SkipBroken, r.Read = true, read })
+				require.NoError(t, err, name)
+			}
+			result, err = stacktest.Transfer(t, client, siphon.TransferRequest{
+				From: srv.Target(fromDB), To: siphon.ToDatabase{Target: srv.Target(toDB)}, RecoveryDir: filepath.Join(t.TempDir(), "recovery"),
+			})
+			stacktest.RequireDone(t, result, err)
+			require.Equal(t, []string{"4"}, stacktest.MariaColumn(t, to, "SELECT n FROM twice"))
+		})
+	}
 }
