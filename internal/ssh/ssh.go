@@ -16,7 +16,8 @@
 //     about it stands. The host always comes after "--", and a host or user
 //     that starts with "-" is refused, so neither is read as an option.
 //   - The master is in a process group of its own, so a Ctrl-C at the terminal
-//     leaves it up for siphon to clean up through; only Close ends it. To let
+//     leaves it up for siphon to clean up through; only Close ends it, with a
+//     proxy command that outlives it. To let
 //     it ask a person for a passphrase it is lent the terminal, until it is
 //     logged in ([lendTerminal]). With nobody there it never asks (BatchMode).
 //   - The master's end of a socket pair is closed here only once the master has
@@ -72,6 +73,8 @@ const (
 	// reportWait bounds the wait for the master's own account of a forward
 	// the host refused.
 	reportWait = 2 * time.Second
+	// dialTimeout bounds the wait for the SSH host to open a connection.
+	dialTimeout = 20 * time.Second
 	// endWait bounds the wait for a master that was asked to exit.
 	endWait = 3 * time.Second
 )
@@ -134,17 +137,20 @@ func open(ctx context.Context, rt *toolkit.Runtime, route engine.SSHRoute, far e
 			}
 		}
 	}
-	dir, err := newSocketDir(opts.TempDir)
-	if err != nil {
-		return nil, err
+	hop, err := start(ctx, rt, program, masterArgs(route, !opts.Interactive, noFork...), far, opts)
+	if errors.Is(err, ErrLogin) && strings.Contains(strings.ToLower(err.Error()), unknownOption) {
+		// An ssh older than the option, whose configuration cannot have it.
+		return start(ctx, rt, program, masterArgs(route, !opts.Interactive), far, opts)
 	}
-	hop, err := start(ctx, rt, program, dir, route, far, opts)
-	if err != nil {
-		_ = os.RemoveAll(dir)
-		return nil, err
-	}
-	return hop, nil
+	return hop, err
 }
+
+// noFork keeps the master in the foreground, whatever the configuration says: in
+// the background nothing here could end it. unknownOption is how an ssh before
+// 8.7 answers it.
+var noFork = []string{"-o", "ForkAfterAuthentication=no"}
+
+const unknownOption = "bad configuration option: forkafterauthentication"
 
 // ctlName is the master's control socket. ssh binds another name first (the
 // path, a dot and 16 characters) and renames it into place, so the socket
@@ -154,16 +160,25 @@ const (
 	ctlExtra = 17
 )
 
-// start runs the master with its control socket in dir, and waits until it
-// is logged in.
-func start(ctx context.Context, rt *toolkit.Runtime, program, dir string, route engine.SSHRoute, far engine.Address, opts Options) (*Hop, error) {
+// start runs the master with args and a control socket in a new directory, and
+// waits until it is logged in.
+func start(ctx context.Context, rt *toolkit.Runtime, program string, args []string, far engine.Address, opts Options) (_ *Hop, err error) {
+	dir, err := newSocketDir(opts.TempDir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			_ = os.RemoveAll(dir)
+		}
+	}()
 	ctl, err := socketPath(dir, ctlName, ctlExtra)
 	if err != nil {
 		return nil, err
 	}
 	// The master outlives ctx; Close ends it.
 	life, stop := context.WithCancel(context.WithoutCancel(ctx))
-	cmd := exec.CommandContext(life, program, masterArgs(route, ctl, !opts.Interactive)...)
+	cmd := exec.CommandContext(life, program, append([]string{"-S", ctl}, args...)...)
 	cmd.Env = rt.Environ()
 	h := &Hop{far: far, dir: dir, ctl: ctl, cmd: cmd, stderr: newWatchedBuffer(), exited: make(chan struct{}), stop: stop}
 	h.sockets.tempDir = opts.TempDir
@@ -171,8 +186,9 @@ func start(ctx context.Context, rt *toolkit.Runtime, program, dir string, route 
 	cmd.Stderr = h.stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// Ask ssh to exit rather than kill it, so it takes its control socket
-	// and any proxy command with it; it is killed if it does not.
-	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	// with it; it is killed if it does not. A proxy command is in its group,
+	// and may not notice that ssh has gone.
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
 	cmd.WaitDelay = endWait
 
 	run, takeBack := cmd.Start, func() {}
@@ -197,16 +213,17 @@ func start(ctx context.Context, rt *toolkit.Runtime, program, dir string, route 
 	return h, nil
 }
 
-// masterArgs is the master's command line.
-func masterArgs(route engine.SSHRoute, ctl string, batch bool) []string {
-	args := []string{
-		"-N", "-M", "-S", ctl,
+// masterArgs is the master's command line, less its control socket, with
+// options before those of the route.
+func masterArgs(route engine.SSHRoute, batch bool, options ...string) []string {
+	args := append([]string{
+		"-N", "-M",
 		// In the foreground, with no forwards of the configuration's
 		// (which could listen on a port here), and checked now and then.
 		"-o", "ControlPersist=no",
 		"-o", "ClearAllForwardings=yes",
 		"-o", "ServerAliveInterval=30",
-	}
+	}, options...)
 	if batch {
 		args = append(args, "-o", "BatchMode=yes")
 	}
@@ -274,7 +291,10 @@ func (h *Hop) dial(ctx context.Context) (net.Conn, error) {
 		return nil, ErrClosed
 	}
 	before := strings.Count(h.stderr.String(), openFailed)
-	conn, err := muxStdioForward(ctx, h.ctl, h.far.Host, h.far.Port)
+	bounded, done := context.WithTimeout(ctx, dialTimeout)
+	conn, err := muxStdioForward(bounded, h.ctl, h.far.Host, h.far.Port)
+	timedOut := bounded.Err() != nil
+	done()
 	var refused *muxRefusal
 	if errors.As(err, &refused) {
 		message := fmt.Sprintf("the ssh host refused to open %s: %s", h.far, h.reason(before, refused.reason))
@@ -292,6 +312,9 @@ func (h *Hop) dial(ctx context.Context) (net.Conn, error) {
 	case <-h.exited:
 		return nil, h.failure(ErrClosed)
 	default:
+		if timedOut {
+			err = fmt.Errorf("the ssh host did not answer in %s: %w", dialTimeout, err)
+		}
 		return nil, fmt.Errorf("opening %s: %w", h.far, err)
 	}
 }
@@ -346,7 +369,19 @@ func (h *Hop) end() error {
 		_ = h.cmd.Process.Kill()
 		<-h.exited
 	}
+	endGroup(h.cmd.Process.Pid)
 	return errors.Join(err, os.RemoveAll(h.dir))
+}
+
+// endGroup ends what a master that has exited left in its process group: a proxy
+// command that did not notice.
+func endGroup(group int) {
+	for deadline := time.Now().Add(endWait); syscall.Kill(-group, syscall.SIGTERM) == nil; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(-group, syscall.SIGKILL)
+			return
+		}
+	}
 }
 
 // checkRoute refuses a host or user that ssh would read as an option.

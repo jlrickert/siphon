@@ -2,12 +2,15 @@ package ssh
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -275,17 +278,88 @@ func TestHop_ConnectionLost(t *testing.T) {
 	requireEmpty(t, f.root)
 }
 
+// appendConfig adds to the ssh configuration's only host.
+func (f *sshFixture) appendConfig(t *testing.T, line string) {
+	t.Helper()
+	config, err := f.rt.ReadFile("/keys/config")
+	require.NoError(t, err)
+	require.NoError(t, f.rt.WriteFile("/keys/config", append(config, "  "+line+"\n"...), 0o600))
+}
+
+func TestHop_StaysInTheForeground(t *testing.T) {
+	t.Parallel()
+	f := newSSHFixture(t)
+	f.appendConfig(t, "ForkAfterAuthentication yes")
+	hop := f.open(t, f.far)
+	conn, err := hop.Dial(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "echo: hi", sshtest.RoundTrip(t, conn, "hi"))
+	require.NoError(t, hop.Close())
+	requireEmpty(t, f.root)
+}
+
+// An ssh that does not know the option is run again without it.
+func TestHop_AnOlderSSH(t *testing.T) {
+	t.Parallel()
+	f := newSSHFixture(t)
+	old := filepath.Join(t.TempDir(), "ssh")
+	require.NoError(t, os.WriteFile(old, []byte(`#!/bin/sh
+case "$*" in *ForkAfter*)
+	echo "command-line: line 0: Bad configuration option: forkafterauthentication" >&2
+	exit 255
+esac
+exec `+sshProgram(t)+` "$@"
+`), 0o700))
+	hop, err := Open(context.Background(), f.rt, f.route, f.far, Options{Program: old, TempDir: f.root})
+	require.NoError(t, err)
+	require.NoError(t, hop.Close())
+	requireEmpty(t, f.root)
+}
+
+// A proxy command that does not notice that ssh has gone goes with the hop.
+func TestHop_CloseEndsItsProxyCommand(t *testing.T) {
+	t.Parallel()
+	f := newSSHFixture(t)
+	if _, err := exec.LookPath("nc"); err != nil {
+		t.Skip("no nc here to be a proxy command with")
+	}
+	dir := t.TempDir()
+	pid := filepath.Join(dir, "pid")
+	proxy := filepath.Join(dir, "proxy")
+	host, port := f.server.HostPort(t)
+	require.NoError(t, os.WriteFile(proxy, fmt.Appendf(nil, `#!/bin/sh
+trap '' HUP
+echo $$ > %s
+nc %s %d
+exec sleep 60 </dev/null >/dev/null 2>&1
+`, pid, host, port), 0o700))
+	f.appendConfig(t, "ProxyCommand "+proxy)
+	hop := f.open(t, f.far)
+	written, err := os.ReadFile(pid)
+	require.NoError(t, err)
+	id, err := strconv.Atoi(strings.TrimSpace(string(written)))
+	require.NoError(t, err)
+	require.NoError(t, syscall.Kill(id, 0))
+
+	start := time.Now()
+	require.NoError(t, hop.Close())
+	require.Less(t, time.Since(start), endWait)
+	require.Eventually(t, func() bool { return syscall.Kill(id, 0) != nil }, 5*time.Second, 10*time.Millisecond)
+	requireEmpty(t, f.root)
+}
+
 func TestMasterArgs(t *testing.T) {
 	t.Parallel()
 
 	args := masterArgs(engine.SSHRoute{
 		Host: "bastion", Port: 2222, User: "deploy", IdentityFile: "/k/id", ConfigFile: "/k/config",
-	}, "/tmp/siphon-1/ctl", true)
+	}, true, noFork...)
 	require.Equal(t, []string{
-		"-N", "-M", "-S", "/tmp/siphon-1/ctl",
+		"-N", "-M",
 		"-o", "ControlPersist=no",
 		"-o", "ClearAllForwardings=yes",
 		"-o", "ServerAliveInterval=30",
+		"-o", "ForkAfterAuthentication=no",
 		"-o", "BatchMode=yes",
 		"-F", "/k/config",
 		"-i", "/k/id", "-o", "IdentitiesOnly=yes",
@@ -296,9 +370,9 @@ func TestMasterArgs(t *testing.T) {
 
 	// Nothing optional is passed, so ssh's own configuration decides; a
 	// person at the terminal may be asked.
-	args = masterArgs(engine.SSHRoute{Host: "bastion"}, "/tmp/s/ctl", false)
+	args = masterArgs(engine.SSHRoute{Host: "bastion"}, false)
 	require.Equal(t, []string{
-		"-N", "-M", "-S", "/tmp/s/ctl",
+		"-N", "-M",
 		"-o", "ControlPersist=no",
 		"-o", "ClearAllForwardings=yes",
 		"-o", "ServerAliveInterval=30",
