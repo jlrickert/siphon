@@ -49,13 +49,14 @@ what is in the tree.
 | `*.go` | The library, package `siphon`: `Client` with ping, inspect, query, transfer, backup and restore. |
 | `engine/` | The contracts between the library and an engine: targets and links, sessions and planners, the move model. No behaviour. |
 | `archive/` | The backup format: a directory of compressed files, one per step, and a manifest; and all compression. |
-| `connect/` | The connector that goes to a target itself, and runs its password command. |
+| `connect/` | The connector that goes to a target itself, straight or through an SSH host, and runs its password command. |
 | `login/` | Logs in to a MariaDB or PostgreSQL server for a client that holds no password: `Serve` on a listener. |
 | `engine/sqlite/` | SQLite: the Go driver, and the `sqlite3` shell to dump and load. |
 | `engine/mariadb/` | MariaDB: the Go driver, and `mariadb-dump` into `mariadb`. |
 | `engine/postgres/` | PostgreSQL: the pgx driver, and `pg_dump` and `psql` into `psql`. |
 | `internal/enginekit/` | What the engines share: row filters as SQL, key ranges, running a statement. |
 | `internal/{job,proc}/` | Running a plan's steps, and the client programs they name. |
+| `internal/ssh/` | Hops through an SSH host with the installed ssh program, and the sockets client tools get. `internal/sshtest/` is such a host for tests. |
 | `internal/{pool,scope}/` | A bounded worker pool; closing what an operation opened, in reverse. |
 | `internal/{topo,sqlclass}/` | A deterministic topological sort; whether SQL plainly writes. |
 | `internal/fakeengine/` | A whole engine for unit tests, server and file kinds, whose dump and load tools are real processes. |

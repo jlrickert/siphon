@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/jlrickert/cli-toolkit/toolkit"
 	"github.com/jlrickert/siphon/connect"
 	"github.com/jlrickert/siphon/engine"
+	"github.com/jlrickert/siphon/internal/sshtest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -249,4 +251,70 @@ func TestDirect_PasswordCommandRunsOnce(t *testing.T) {
 	link, err := failing.Connect(context.Background(), target, engine.Need{})
 	require.NoError(t, err)
 	require.Equal(t, "hunter2", link.Login().Password)
+}
+
+// Behind an SSH host the driver and the tools go through one hop, and what
+// fails there is ErrSSH.
+func TestDirect_ThroughAnSSHHost(t *testing.T) {
+	t.Parallel()
+	program, err := exec.LookPath("ssh")
+	if err != nil {
+		t.Skip("no ssh program here")
+	}
+	rt := sandbox.NewSandbox(t, nil).Runtime()
+	l := echoServer(t, "tcp", "127.0.0.1:0")
+	signer, key := sshtest.NewKey(t, "")
+	server := sshtest.Start(t, signer.PublicKey(), l.Addr().String())
+	host, port := server.HostPort(t)
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "id"), key, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "known_hosts"), []byte(server.KnownHostsLine()), 0o600))
+	require.NoError(t, rt.Mkdir("/ssh", 0o700, true))
+	require.NoError(t, rt.WriteFile("/ssh/config", fmt.Appendf(nil,
+		"Host hop\n HostName %s\n Port %d\n User tunnel\n IdentityFile %s/id\n IdentitiesOnly yes\n UserKnownHostsFile %s/known_hosts\n StrictHostKeyChecking yes\n",
+		host, port, dir, dir), 0o600))
+	target := engine.Target{
+		Name: "remote", User: "app", Via: engine.SSHRoute{Host: "hop", ConfigFile: "/ssh/config"},
+		Address: engine.Address{Host: "127.0.0.1", Port: l.Addr().(*net.TCPAddr).Port},
+	}
+	ctx, c := context.Background(), connect.Direct(rt)
+
+	require.NoError(t, rt.Set("PATH", t.TempDir()))
+	_, err = c.Connect(ctx, target, engine.Need{})
+	require.ErrorIs(t, err, connect.ErrSSH)
+	require.EqualError(t, err, "remote: ssh hop: no ssh program is installed: ssh was not found on the PATH")
+	require.NoError(t, rt.Set("PATH", filepath.Dir(program)))
+
+	link, err := c.Connect(ctx, target, engine.Need{Database: "shop", Tools: true, ToolSocket: ".s.PGSQL.5432"})
+	require.NoError(t, err)
+	roundTrip(t, link)
+	tools := link.Tools()
+	require.Empty(t, tools.Host)
+	require.Equal(t, ".s.PGSQL.5432", filepath.Base(tools.Socket))
+	conn, err := net.Dial("unix", tools.Socket)
+	require.NoError(t, err)
+	_, err = conn.Write([]byte("tool"))
+	require.NoError(t, err)
+	answer := make([]byte, 4)
+	_, err = io.ReadFull(conn, answer)
+	require.NoError(t, err)
+	require.Equal(t, "tool", string(answer))
+	require.Empty(t, link.Diagnostic())
+	require.NoError(t, link.Close())
+	require.NoError(t, link.Close(), "closing twice is no failure")
+	require.NoFileExists(t, tools.Socket)
+	_, err = link.Dial(ctx)
+	require.ErrorIs(t, err, connect.ErrSSH)
+
+	target.Address.Port = 9
+	link, err = c.Connect(ctx, target, engine.Need{})
+	require.NoError(t, err)
+	_, err = link.Dial(ctx)
+	require.ErrorIs(t, err, connect.ErrSSH)
+	require.Contains(t, link.Diagnostic(), "administratively prohibited")
+	require.NoError(t, link.Close())
+
+	target.Address = engine.Address{Path: "/shop.db"}
+	_, err = c.Connect(ctx, target, engine.Need{})
+	require.ErrorIs(t, err, engine.ErrUnsupported)
 }

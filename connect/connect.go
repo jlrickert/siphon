@@ -1,7 +1,7 @@
-// Package connect has the connector that goes to a target itself: over TCP or
-// a unix socket, with the password its engine.Target says. The server is
-// dialed with net: the exception to the rule that I/O goes through the
-// runtime.
+// Package connect has the connector that goes to a target itself: over TCP, a
+// unix socket, or an SSH host with the installed ssh program, with the
+// password its engine.Target says. The server is dialed with net: the
+// exception to the rule that I/O goes through the runtime.
 package connect
 
 import (
@@ -17,11 +17,15 @@ import (
 	"github.com/jlrickert/cli-toolkit/toolkit"
 	"github.com/jlrickert/siphon/engine"
 	"github.com/jlrickert/siphon/internal/proc"
+	"github.com/jlrickert/siphon/internal/ssh"
 )
 
 var (
 	// ErrNoAddress is returned for a target that says nowhere to connect.
 	ErrNoAddress = errors.New("no address to connect to")
+	// ErrSSH is returned when the SSH host a target is behind cannot be
+	// reached, or did not let the target be reached.
+	ErrSSH = errors.New("ssh")
 	// ErrPasswordCommand is returned when a password command fails or
 	// prints nothing.
 	ErrPasswordCommand = errors.New("password command failed")
@@ -31,18 +35,30 @@ var (
 // answers long before; one behind a firewall that drops packets never does.
 const dialTimeout = 20 * time.Second
 
+// An Option changes how a connector works.
+type Option func(*direct)
+
+// Interactive lets ssh ask the person at the terminal, for a passphrase or
+// about a host's key. Without it a login that needs an answer fails.
+func Interactive(d *direct) { d.ssh.Interactive = true }
+
 // Direct returns the connector.
 //
 // A password command is run once for the life of the connector: the first
 // link that needs it runs it, and the links after it use what it printed.
 // Make one connector for each command a person runs, so a program that
 // asks for a password, or is charged for, is run once for it.
-func Direct(rt *toolkit.Runtime) engine.Connector {
-	return &direct{rt: rt, passwords: map[string]string{}}
+func Direct(rt *toolkit.Runtime, options ...Option) engine.Connector {
+	d := &direct{rt: rt, passwords: map[string]string{}}
+	for _, option := range options {
+		option(d)
+	}
+	return d
 }
 
 type direct struct {
-	rt *toolkit.Runtime
+	rt  *toolkit.Runtime
+	ssh ssh.Options
 
 	// mu is held while a password command runs, so two links at once do
 	// not run it twice. passwords are what the commands printed, by argv.
@@ -54,11 +70,11 @@ type direct struct {
 // that needs it is made, and never otherwise.
 func (d *direct) Connect(ctx context.Context, t engine.Target, need engine.Need) (engine.Link, error) {
 	addr := t.Address
-	if !t.Via.IsZero() {
-		return nil, fmt.Errorf("%s: through an SSH host: %w", t.Label(), engine.ErrUnsupported)
-	}
 	if addr.Path != "" {
 		// A file: there is nothing to log in to, and nothing to dial.
+		if !t.Via.IsZero() {
+			return nil, fmt.Errorf("%s: a file behind an SSH host: %w", t.Label(), engine.ErrUnsupported)
+		}
 		host, err := d.rt.HostPath(addr.Path)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", t.Label(), err)
@@ -85,6 +101,24 @@ func (d *direct) Connect(ctx context.Context, t engine.Target, need engine.Need)
 	tools := engine.ToolAccess{Database: need.Database, Login: login}
 
 	switch {
+	case !t.Via.IsZero():
+		hop, err := ssh.Open(ctx, d.rt, t.Via, addr, d.ssh)
+		if err == nil && need.Tools {
+			if tools.Socket, err = hop.ToolSocket(need.ToolSocket); err != nil {
+				_ = hop.Close()
+			}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", t.Label(), sshError{err})
+		}
+		l.hop = hop
+		l.dial = func(ctx context.Context) (net.Conn, error) {
+			conn, err := hop.Dial(ctx)
+			if err != nil {
+				return nil, sshError{err}
+			}
+			return conn, nil
+		}
 	case addr.Socket != "":
 		l.dial = dialer("unix", addr.Socket)
 		tools.Socket = addr.Socket
@@ -153,15 +187,35 @@ func (d *direct) runPasswordCommand(ctx context.Context, c engine.Command) (stri
 	return line, nil
 }
 
-// link is a direct link: a dialer, and how the tools reach the same place.
+// sshError is an error of the ssh hop's, which says so itself, and is ErrSSH.
+type sshError struct{ error }
+
+func (e sshError) Is(target error) bool { return target == ErrSSH }
+func (e sshError) Unwrap() error        { return e.error }
+
+// link is a direct link: a dialer, how the tools reach the same place, and
+// the hop both go through, if any.
 type link struct {
 	login engine.Login
 	tools engine.ToolAccess
 	dial  func(context.Context) (net.Conn, error)
+	hop   *ssh.Hop
 }
 
 func (l *link) Dial(ctx context.Context) (net.Conn, error) { return l.dial(ctx) }
 func (l *link) Login() engine.Login                        { return l.login }
 func (l *link) Tools() engine.ToolAccess                   { return l.tools }
-func (l *link) Diagnostic() string                         { return "" }
-func (l *link) Close() error                               { return nil }
+
+func (l *link) Diagnostic() string {
+	if l.hop == nil {
+		return ""
+	}
+	return l.hop.Diagnostic()
+}
+
+func (l *link) Close() error {
+	if l.hop == nil {
+		return nil
+	}
+	return l.hop.Close()
+}

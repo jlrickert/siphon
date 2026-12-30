@@ -63,6 +63,24 @@ func Target(kind engine.Kind, host, database string) engine.Target {
 	}
 }
 
+// State is where the stack keeps what is not a database's: the hop's keys
+// and its ssh configuration among it.
+func State(t *testing.T) string {
+	t.Helper()
+	state := os.Getenv("SIPHON_STACK_STATE")
+	if state == "" {
+		t.Skip("SIPHON_STACK_STATE is not set: run in the stack's tools container")
+	}
+	return state
+}
+
+// Remote is the route to the stack's SSH host, which forwards to a MariaDB
+// and a PostgreSQL on its own localhost, reached no other way.
+func Remote(t *testing.T) engine.SSHRoute {
+	t.Helper()
+	return engine.SSHRoute{Host: "siphon-remote", ConfigFile: filepath.Join(State(t), "ssh", "config")}
+}
+
 // Runtime is a runtime on the machine's files, with the PATH and an empty
 // home, so nothing but what a test names is used to log in.
 func Runtime(t *testing.T) *toolkit.Runtime {
