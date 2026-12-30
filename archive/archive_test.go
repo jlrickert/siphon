@@ -252,7 +252,8 @@ func TestWholeOnly(t *testing.T) {
 	m := &Manifest{Units: []Unit{{Covers: engine.Coverage{Kind: engine.CoverTable, Table: engine.Object{Name: "a"}}}}}
 	require.False(t, m.WholeOnly())
 	m.Units = append(m.Units, Unit{Covers: engine.Coverage{Kind: engine.CoverAll}})
-	require.True(t, m.WholeOnly())
+	require.False(t, m.WholeOnly(), "definitions of everything beside the rows of each table")
+	require.True(t, (&Manifest{Snapshot: true, Units: m.Units[1:]}).WholeOnly())
 }
 
 func TestFilterOf(t *testing.T) {

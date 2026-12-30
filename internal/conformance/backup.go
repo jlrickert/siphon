@@ -144,18 +144,12 @@ func (s *suite) backupRoundTrip(t *testing.T) {
 
 func (s *suite) partialRestore(t *testing.T) {
 	src := s.h.Seeded(t)
-	dir, result := s.backup(t, siphon.BackupRequest{From: src})
+	dir, _ := s.backup(t, siphon.BackupRequest{From: src})
 	some := siphon.Objects{Tables: []string{"orders", "order_items"}}
 
 	step(t, "some tables of a whole backup", func(t *testing.T) {
 		dst := s.h.Empty(t)
 		err := s.restoreErr(t, siphon.RestoreRequest{Dir: dir, To: dst, Selection: siphon.Objects{Tables: []string{"no_such_table"}}})
-		if result.Manifest.WholeOnly() {
-			require.ErrorIs(t, err, siphon.ErrRestoreWhole)
-			require.ErrorIs(t, s.restoreErr(t, siphon.RestoreRequest{Dir: dir, To: dst, Selection: some}), siphon.ErrRestoreWhole)
-			require.Empty(t, tableNames(s.inventory(t, dst)))
-			return
-		}
 		require.ErrorIs(t, err, siphon.ErrNoSuchObject)
 		s.restore(t, siphon.RestoreRequest{Dir: dir, To: dst, Selection: some})
 		inv := s.inventory(t, dst)
@@ -163,6 +157,28 @@ func (s *suite) partialRestore(t *testing.T) {
 		require.Empty(t, inv.Views, "naming tables leaves out views")
 		require.Empty(t, inv.Routines, "naming tables leaves out routines")
 		s.same(t, src, dst, "orders", "order_items")
+
+		// Again, over what is there.
+		s.restore(t, siphon.RestoreRequest{Dir: dir, To: dst, Selection: some, Force: true})
+		s.same(t, src, dst, "orders", "order_items")
+	})
+
+	without := siphon.Objects{Exclude: []string{"customers"}}
+	step(t, "a whole backup without a table", func(t *testing.T) {
+		dst := s.h.Empty(t)
+		s.restore(t, siphon.RestoreRequest{Dir: dir, To: dst, Selection: without})
+		require.ElementsMatch(t, []string{"order_items", "orders", "products"}, tableNames(s.inventory(t, dst)))
+		s.same(t, src, dst, "orders", "order_items", "products")
+	})
+
+	step(t, "a whole backup without a table, where that is", func(t *testing.T) {
+		dst := s.h.Seeded(t)
+		s.query(t, dst, "UPDATE customers SET name = 'here'")
+		s.query(t, dst, "DELETE FROM order_items WHERE id > 10")
+		s.restore(t, siphon.RestoreRequest{Dir: dir, To: dst, Selection: without, Force: true})
+		require.ElementsMatch(t, ShopTables, tableNames(s.inventory(t, dst)))
+		require.EqualValues(t, 50, s.count(t, dst, "customers WHERE name = 'here'"))
+		s.same(t, src, dst, "orders", "order_items", "products")
 	})
 
 	// A backup of some rows of some tables is partial, and says so when it

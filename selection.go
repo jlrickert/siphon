@@ -245,6 +245,25 @@ func matchAny(matchers []*matcher, object engine.Object) bool {
 	return matched
 }
 
+// chooser says whether a selection of these patterns takes an object. A
+// table's rows are also those of its partitions and children (parents is
+// empty for what has none), so they come with it and stay out with it. One
+// that is itself included comes even when what it is part of is excluded.
+func chooser(include, exclude []*matcher) func(object engine.Object, parents ...engine.Object) bool {
+	return func(object engine.Object, parents ...engine.Object) bool {
+		// Evaluate everything, so every pattern that matches is marked used.
+		in, out := matchAny(include, object), matchAny(exclude, object)
+		for _, parent := range parents {
+			out = matchAny(exclude, parent) && !matchAny(include, object) || out
+		}
+		in = in || len(include) == 0
+		for _, parent := range parents {
+			in = matchAny(include, parent) || in
+		}
+		return in && !out
+	}
+}
+
 // excludesNothing gives a notice for each pattern of a selection's Exclude
 // that matches none of objects. The patterns compile.
 func excludesNothing(patterns []string, objects []engine.Object) []engine.Notice {

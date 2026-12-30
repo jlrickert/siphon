@@ -92,3 +92,44 @@ type Planner interface {
 	// MariaDB client quotes the statement that failed, rows included.
 	ReduceError(stderr string) string
 }
+
+// Divider is a Planner of an engine whose dumps have the definitions of
+// everything together, in steps that cover all of a move (CoverAll), and
+// that can take those apart, so that part of a backup can be restored. The
+// backup of an engine without it that has such a step is restored whole.
+type Divider interface {
+	Planner
+	// Divide returns what is loaded of each of a backup's definitions, given
+	// in the order they load, to restore part of it. A backup it cannot take
+	// apart with certainty is an error, and nothing is loaded.
+	Divide(part Part, definitions []Definitions) (*Division, error)
+}
+
+// Part is the part of a backup that is restored.
+type Part struct {
+	// Tables are the tables that are restored, and LeftOut the others that
+	// the backup holds.
+	Tables, LeftOut []Object
+	// Scoped is set when the tables were named: of the rest of the database
+	// only what they need comes with them, where the destination does not
+	// have it. Otherwise all of it does.
+	Scoped bool
+	// View says whether a view is restored.
+	View func(Object) bool
+	// Routines and Triggers say whether those are. Routines that something
+	// restored needs come where the destination does not have them.
+	Routines, Triggers bool
+}
+
+// Definitions are the content of a step of a backup that covers everything.
+type Definitions struct {
+	Phase Phase
+	SQL   []byte
+}
+
+// Division is what of a backup's definitions is loaded.
+type Division struct {
+	// SQL is what is loaded of each of the definitions, in their order.
+	SQL     [][]byte
+	Notices []Notice
+}

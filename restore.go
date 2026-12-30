@@ -1,6 +1,7 @@
 package siphon
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"slices"
@@ -38,9 +39,14 @@ type RestoreRequest struct {
 	// Only keeps the units of those kinds, and no tables. Its Exclude
 	// leaves out the triggers of the tables it names.
 	//
-	// A backup with a unit that belongs to the whole selection
-	// (engine.CoverAll, as a snapshot's) can only be restored whole:
-	// ErrRestoreWhole.
+	// Where an engine keeps the definitions of everything together
+	// (PostgreSQL), they are taken apart (engine.Divider). Views are then
+	// chosen by name, as in a transfer; what uses a table that is left out
+	// is made only where the destination has that, which a notice says; and
+	// what the tables named need, such as their types, comes with them where
+	// the destination does not have it. Only is ErrRestoreWhole for those.
+	//
+	// A snapshot can only be restored whole: ErrRestoreWhole.
 	Selection Selection
 	// Force restores into a database that is not empty. What the backup
 	// holds replaces what is there of the same name. Without it such a
@@ -92,8 +98,12 @@ type RestoreJob struct {
 	jobs     int
 	manifest *archive.Manifest
 	units    []archive.Unit
-	steps    []engine.Step
-	dst      *destination
+	// divided are the tables restored of a backup whose definitions are taken
+	// apart, and definitions what is loaded of those, by the unit's index.
+	divided     map[engine.Object]bool
+	definitions map[int][]byte
+	steps       []engine.Step
+	dst         *destination
 }
 
 // RestoreResult is what a restore did.
@@ -145,11 +155,23 @@ func (c *Client) prepareRestore(ctx context.Context, req RestoreRequest) (_ *Res
 	if err != nil {
 		return nil, err
 	}
-	if err := req.Guard.checkUnits(manifest, units); err != nil {
+	divided, err := dividedTables(manifest, units, req.Selection)
+	if err != nil {
+		return nil, err
+	}
+	if err := req.Guard.checkUnits(manifest, units, divided); err != nil {
 		return nil, err
 	}
 	if err := archive.Verify(ctx, c.rt, req.Dir, manifest); err != nil {
 		return nil, err
+	}
+	var definitions map[int][]byte
+	if divided != nil {
+		var said []engine.Notice
+		if definitions, said, err = c.divide(req.Dir, manifest, units, divided, req.Selection.(Objects), e); err != nil {
+			return nil, err
+		}
+		notices = append(notices, said...)
 	}
 
 	shown := *manifest
@@ -158,7 +180,7 @@ func (c *Client) prepareRestore(ctx context.Context, req RestoreRequest) (_ *Res
 	j := &RestoreJob{
 		From: req.Dir, To: to.Label(), Manifest: &shown, Jobs: jobs, Notices: notices,
 		prepared: prepared{sc: &scope.Scope{}}, c: c, req: req, jobs: jobs, manifest: manifest, units: units,
-		steps: unitSteps(units, e.Caps()),
+		divided: divided, definitions: definitions, steps: unitSteps(units, e.Caps()),
 	}
 	j.Steps = slices.Clone(j.steps)
 	defer func() {
@@ -203,7 +225,14 @@ func (j *RestoreJob) requireRoom() error {
 	for _, unit := range j.units {
 		switch unit.Covers.Kind {
 		case engine.CoverAll:
-			return j.dst.requireHeld(j.manifest.Tables)
+			if j.divided == nil {
+				return j.dst.requireHeld(j.manifest.Tables)
+			}
+			for table, in := range j.divided {
+				if in {
+					tables = append(tables, table)
+				}
+			}
 		case engine.CoverTable:
 			tables = append(tables, unit.Covers.Table)
 		}
@@ -298,7 +327,7 @@ func (j *RestoreJob) run(ctx context.Context, onEvent func(engine.Event)) (*Rest
 	}
 	ran, err := j.c.runSteps(ctx, job.Options{
 		Steps: j.steps, Files: j.dst.loader.Files,
-		Source: &unitSource{rt: rt, dir: j.req.Dir, manifest: j.manifest, units: j.units}, Sink: j.dst.sink(),
+		Source: &unitSource{rt: rt, dir: j.req.Dir, manifest: j.manifest, units: j.units, definitions: j.definitions}, Sink: j.dst.sink(),
 		Jobs: j.jobs, ContinueOnError: j.req.ContinueOnError, ReduceError: j.dst.engine.Planner().ReduceError, OnEvent: onEvent,
 	}, ErrRestoreFailed)
 	return &RestoreResult{
@@ -314,10 +343,15 @@ type unitSource struct {
 	dir      string
 	manifest *archive.Manifest
 	units    []archive.Unit
+	// definitions are in place of the content of some units.
+	definitions map[int][]byte
 }
 
 // Input opens the step's unit.
 func (s *unitSource) Input(_ context.Context, u job.Unit) (job.Input, error) {
+	if sql, ok := s.definitions[u.Index]; ok {
+		return job.Input{Reader: bytes.NewReader(sql)}, nil
+	}
 	reader, err := archive.OpenUnit(s.rt, s.dir, s.manifest, s.units[u.Index])
 	if err != nil {
 		return job.Input{}, err

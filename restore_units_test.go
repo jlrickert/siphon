@@ -164,23 +164,36 @@ func TestRestoreUnits_Errors(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidRequest)
 }
 
-// A unit that belongs to all the backup holds (a snapshot, PostgreSQL's
-// definitions) cannot be taken apart.
+// A snapshot cannot be taken apart, and definitions that are together only by
+// their engine.
 func TestRestoreUnits_WholeOnly(t *testing.T) {
 	t.Parallel()
 	m := testManifest()
 	m.Units[0] = archive.Unit{Phase: "definitions", Covers: engine.Coverage{Kind: engine.CoverAll}}
+	c := checkingClient(t)
+	fake, err := c.Engine(fakeengine.Kind)
+	require.NoError(t, err)
 
 	units, _, err := restoreUnits(m, nil)
 	require.NoError(t, err)
 	require.Equal(t, m.Units, units)
-	for _, sel := range []Selection{
-		Objects{Tables: []string{"orders"}}, Objects{Exclude: []string{"events"}}, Objects{Views: IncludeNo},
-		Only{Kinds: []ObjectKind{KindViews}},
-	} {
-		_, _, err = restoreUnits(m, sel)
+	divided, err := dividedTables(m, units, nil)
+	require.NoError(t, err)
+	require.Nil(t, divided)
+	for _, sel := range []Objects{{Tables: []string{"orders"}}, {Exclude: []string{"events"}}, {Views: IncludeNo}} {
+		units, _, err := restoreUnits(m, sel)
+		require.NoError(t, err)
+		require.Equal(t, "definitions", unitNames(units)[0])
+		divided, err := dividedTables(m, units, sel)
+		require.NoError(t, err)
+		require.Equal(t, slices.Contains(sel.Exclude, "events") || len(sel.Tables) > 0, !divided[object("events")])
+		_, _, err = c.divide("/nowhere", m, units, divided, sel, fake)
 		require.ErrorIs(t, err, ErrRestoreWhole, "%#v", sel)
 	}
+	_, _, err = restoreUnits(m, Only{Kinds: []ObjectKind{KindViews}})
+	require.ErrorIs(t, err, ErrRestoreWhole)
+	_, _, err = restoreUnits(m, Objects{Tables: []string{"orders"}, Exclude: []string{"orders"}})
+	require.ErrorIs(t, err, ErrNoSuchObject)
 
 	snapshot := &archive.Manifest{
 		Engine: fakeengine.Kind, Snapshot: true, Tables: []engine.Object{{Name: "orders"}},
@@ -189,6 +202,19 @@ func TestRestoreUnits_WholeOnly(t *testing.T) {
 	_, _, err = restoreUnits(snapshot, Objects{Tables: []string{"orders"}})
 	require.ErrorIs(t, err, ErrRestoreWhole)
 	require.ErrorContains(t, err, "is one snapshot")
+}
+
+// A partition goes with its table.
+func TestRestoreUnits_Partitions(t *testing.T) {
+	t.Parallel()
+	m := testManifest()
+	m.Parents = map[string][]engine.Object{"events": {{Name: "orders"}}}
+	units, _, err := restoreUnits(m, Objects{Tables: []string{"orders"}, Triggers: IncludeNo})
+	require.NoError(t, err)
+	require.Equal(t, []string{"schema events", "schema orders", "data events#1", "data events#2", "data orders"}, unitNames(units))
+	units, _, err = restoreUnits(m, Objects{Exclude: []string{"orders"}, Views: IncludeNo, Routines: IncludeNo, Events: IncludeNo})
+	require.NoError(t, err)
+	require.Equal(t, []string{"schema customers", "schema audit.log", "data customers", "data audit.log"}, unitNames(units))
 }
 
 func TestPartialText(t *testing.T) {
@@ -285,7 +311,7 @@ func TestGuard_Units(t *testing.T) {
 		return archive.Unit{Covers: engine.Coverage{Kind: kind, Table: object(table)}}
 	}
 	ask := func(units ...archive.Unit) (tables []GuardedTable) {
-		require.NoError(t, Guard(func(got []GuardedTable) error { tables = got; return nil }).checkUnits(m, units))
+		require.NoError(t, Guard(func(got []GuardedTable) error { tables = got; return nil }).checkUnits(m, units, nil))
 		return tables
 	}
 	users := GuardedTable{Object: engine.Object{Name: "users_2026"}, Parents: []engine.Object{{Name: "users"}}}
@@ -293,6 +319,10 @@ func TestGuard_Units(t *testing.T) {
 	require.Equal(t, []GuardedTable{users}, ask(unit(engine.CoverTable, "users_2026")))
 	require.Equal(t, []GuardedTable{users, orders}, ask(unit(engine.CoverAll, "")))
 	require.Equal(t, []GuardedTable{users, orders}, ask(unit(engine.CoverTriggers, "")))
+	require.NoError(t, Guard(func(got []GuardedTable) error {
+		require.Equal(t, []GuardedTable{orders}, got, "definitions that are divided")
+		return nil
+	}).checkUnits(m, []archive.Unit{unit(engine.CoverAll, "")}, map[engine.Object]bool{{Name: "orders"}: true, {Name: "users_2026"}: false}))
 	require.Empty(t, ask(unit(engine.CoverViews, "")))
 	require.Equal(t, []GuardedTable{{Object: engine.Object{Schema: "crm", Name: "notes"}, Parents: []engine.Object{{Name: "all_notes"}}}},
 		ask(unit(engine.CoverTriggers, "crm.notes")), "a table the manifest does not list")

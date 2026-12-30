@@ -27,22 +27,7 @@ func resolveSpec(inv *engine.Inventory, sel Selection, rows Rows, content engine
 	include, _ := compilePatterns(objects.Tables)
 	exclude, _ := compilePatterns(objects.Exclude)
 	scoped := len(include) > 0
-	// A table's rows are also those of its partitions and children (parents
-	// is empty for what has none), so they come with it and stay out with it.
-	// One that is itself included comes even when what it is part of is
-	// excluded.
-	chosen := func(object engine.Object, parents ...engine.Object) bool {
-		// Evaluate everything, so every pattern that matches is marked used.
-		in, out := matchAny(include, object), matchAny(exclude, object)
-		for _, parent := range parents {
-			out = matchAny(exclude, parent) && !matchAny(include, object) || out
-		}
-		in = in || !scoped
-		for _, parent := range parents {
-			in = matchAny(include, parent) || in
-		}
-		return in && !out
-	}
+	chosen := chooser(include, exclude)
 
 	selected := map[engine.Object]bool{}
 	for _, table := range inv.Tables {

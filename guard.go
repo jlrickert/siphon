@@ -48,8 +48,10 @@ func (g Guard) checkSource(src *source) error {
 	return g(tables)
 }
 
-// checkUnits asks g about the tables of the units of m a restore loads.
-func (g Guard) checkUnits(m *archive.Manifest, units []archive.Unit) error {
+// checkUnits asks g about the tables of the units of m a restore loads. When
+// it loads only part of the definitions that are together, chosen are the
+// tables that part is of.
+func (g Guard) checkUnits(m *archive.Manifest, units []archive.Unit, chosen map[engine.Object]bool) error {
 	if g == nil {
 		return nil
 	}
@@ -59,6 +61,12 @@ func (g Guard) checkUnits(m *archive.Manifest, units []archive.Unit) error {
 		switch {
 		case !unit.Covers.Table.IsZero():
 			named[unit.Covers.Table] = true
+		case unit.Covers.Kind == engine.CoverAll && chosen != nil:
+			for table, in := range chosen {
+				if in {
+					named[table] = true
+				}
+			}
 		case unit.Covers.Kind == engine.CoverAll, unit.Covers.Kind == engine.CoverTriggers:
 			// It names no table, so it may hold something of any of them.
 			all = true

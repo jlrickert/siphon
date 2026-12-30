@@ -89,8 +89,8 @@ const (
 	CoverEvents   CoverKind = "events"
 	// CoverAll is a step whose output belongs to the whole selection, such
 	// as PostgreSQL's definitions, dumped together because only pg_dump
-	// knows an order they load in. A backup with one can only be restored
-	// whole.
+	// knows an order they load in. A backup with one can be restored in part
+	// only when the engine can take it apart (Divider).
 	CoverAll CoverKind = "all"
 )
 

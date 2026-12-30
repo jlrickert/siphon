@@ -223,12 +223,12 @@ func (m *Manifest) Bytes() int64 {
 	return total
 }
 
-// WholeOnly reports whether the backup can only be restored whole: one of
-// its units belongs to the whole selection (engine.CoverAll), as a
-// snapshot's does and PostgreSQL's definitions do.
+// WholeOnly reports whether the backup can only be restored whole: the rows
+// of its tables are together in one unit, as a snapshot's are. Definitions
+// that are together (engine.CoverAll) are for the engine to take apart.
 func (m *Manifest) WholeOnly() bool {
 	for _, unit := range m.Units {
-		if unit.Covers.Kind == engine.CoverAll {
+		if unit.Covers.Kind == engine.CoverAll && m.Snapshot {
 			return true
 		}
 	}

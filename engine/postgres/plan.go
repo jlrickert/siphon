@@ -611,9 +611,16 @@ func setSequence(sequence engine.Object) string {
 // advanceSequence is setSequence for a sequence that may be ahead of the
 // source's, and then stays where it is, or missing.
 func advanceSequence(sequence engine.Object) string {
+	statement := quoteLiteral("DO " + quoteLiteral(advanceBody(sequence)) + ";")
+	return "SELECT replace(replace(" + statement + ", '@value@', last_value::text), '@called@', is_called::text) FROM " + qualified(sequence)
+}
+
+// advanceBody is the block that gives a sequence the value @value@, and
+// whether that was given out (@called@), unless it is past it or missing.
+func advanceBody(sequence engine.Object) string {
 	name := qualified(sequence)
 	literal := quoteLiteral(name)
-	body := `
+	return `
 DECLARE
   behind boolean;
 BEGIN
@@ -628,8 +635,6 @@ BEGIN
   END IF;
 END
 `
-	statement := quoteLiteral("DO " + quoteLiteral(body) + ";")
-	return "SELECT replace(replace(" + statement + ", '@value@', last_value::text), '@called@', is_called::text) FROM " + name
 }
 
 // selectTail writes a row filter, and a chunk's bounds, as what follows the
