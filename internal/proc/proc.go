@@ -291,13 +291,22 @@ func command(ctx context.Context, rt *toolkit.Runtime, c Command) *exec.Cmd {
 
 // kill stops a command that was started, and everything it started: a
 // wrapper's client would otherwise see its input end, and commit what it was
-// given of a dump.
+// given of a dump. It is done more than once, as a program that is being
+// started at that moment can be missed.
 func kill(cmd *exec.Cmd) error {
-	err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	if errors.Is(err, syscall.ESRCH) {
-		return os.ErrProcessDone
+	for try := range 5 {
+		if try > 0 {
+			time.Sleep(10 * time.Millisecond)
+		}
+		switch err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); {
+		case errors.Is(err, syscall.ESRCH), errors.Is(err, syscall.EPERM):
+			// Nothing is left of it, or only what has ended.
+			return os.ErrProcessDone
+		case err != nil:
+			return err
+		}
 	}
-	return err
+	return nil
 }
 
 // ToolError is the failure of a client program.
