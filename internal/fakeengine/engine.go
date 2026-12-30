@@ -134,7 +134,10 @@ type Session struct {
 	files    bool
 }
 
-var _ engine.Session = (*Session)(nil)
+var (
+	_ engine.Session  = (*Session)(nil)
+	_ engine.Executor = (*Session)(nil)
+)
 
 func (s *Session) Version(ctx context.Context) (string, error) {
 	resp, err := s.b.do(ctx, request{Op: "version"})
@@ -158,6 +161,19 @@ func (s *Session) Query(ctx context.Context, statement string, opts engine.Query
 		return nil, err
 	}
 	return resp.Result, nil
+}
+
+// Execute runs the statements on a copy of the database, and puts that in its
+// place when all of them ran.
+func (s *Session) Execute(ctx context.Context, statements []string, opts engine.ExecuteOptions) ([]engine.QueryResult, error) {
+	resp, err := s.b.do(ctx, request{Op: "execute", Execute: statements, Options: opts.Query()})
+	if err != nil {
+		return nil, err
+	}
+	if resp.Failed > 0 {
+		return nil, &engine.StatementError{Statement: resp.Failed, Err: errors.New(resp.Why)}
+	}
+	return resp.Results, nil
 }
 
 // Facts are the key ranges of the tables a spec chunks.

@@ -32,6 +32,8 @@ type request struct {
 	// query
 	Statement string              `json:"statement,omitempty"`
 	Options   engine.QueryOptions `json:"options,omitzero"`
+	// execute
+	Execute []string `json:"execute,omitempty"`
 
 	// dump, apply, facts, create-database
 	Dump       *DumpRequest     `json:"dump,omitempty"`
@@ -50,6 +52,11 @@ type response struct {
 	Statements []Statement                   `json:"statements,omitempty"`
 	Ranges     map[string]enginekit.KeyRange `json:"ranges,omitempty"`
 	Identity   string                        `json:"identity,omitempty"`
+	Results    []engine.QueryResult          `json:"results,omitempty"`
+	// Failed is the statement of execute that failed, from 1, and Why the
+	// reason.
+	Failed int    `json:"failed,omitempty"`
+	Why    string `json:"why,omitempty"`
 }
 
 // backend carries out requests: over a connection to a server, or on a
@@ -70,6 +77,17 @@ func handle(db *DB, req request) (*response, bool, error) {
 			return nil, false, err
 		}
 		return &response{Result: result}, changed, nil
+	case "execute":
+		next, out := db.Clone(), &response{Results: []engine.QueryResult{}}
+		for i, statement := range req.Execute {
+			result, _, err := next.run(statement, req.Options)
+			if err != nil {
+				return &response{Failed: i + 1, Why: err.Error()}, false, nil
+			}
+			out.Results = append(out.Results, *result)
+		}
+		*db = *next
+		return out, true, nil
 	case "dump":
 		if req.Dump == nil {
 			return nil, false, errors.New("dump: nothing asked for")

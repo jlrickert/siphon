@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,7 +26,10 @@ type session struct {
 	conn *pgx.Conn
 }
 
-var _ engine.Session = (*session)(nil)
+var (
+	_ engine.Session  = (*session)(nil)
+	_ engine.Executor = (*session)(nil)
+)
 
 // errInTransaction refuses a read-only statement on a session that is in a
 // transaction already.
@@ -115,6 +119,11 @@ func (s *session) Query(ctx context.Context, statement string, opts engine.Query
 	defer s.mu.Unlock()
 	pg := s.conn.PgConn()
 	if !opts.ReadOnly {
+		restore, err := limitTime(ctx, pg, "SET", opts.Timeout)
+		if err != nil {
+			return nil, err
+		}
+		defer restore()
 		return runStatement(ctx, pg, statement, opts)
 	}
 	if !reading[sqlclass.Keyword(statement)] {
@@ -126,7 +135,12 @@ func (s *session) Query(ctx context.Context, statement string, opts engine.Query
 	if err := pg.Exec(ctx, "BEGIN READ ONLY").Close(); err != nil {
 		return nil, fmt.Errorf("postgresql: %w", err)
 	}
-	result, err := runStatement(ctx, pg, statement, opts)
+	// The time limit is the transaction's, and goes with it.
+	_, err := limitTime(ctx, pg, "SET LOCAL", opts.Timeout)
+	var result *engine.QueryResult
+	if err == nil {
+		result, err = runStatement(ctx, pg, statement, opts)
+	}
 	// Whatever the statement did to the transaction, nothing of it stays.
 	// Cancelling a statement can reach the server late and hit this one.
 	rollbackErr := pg.Exec(context.WithoutCancel(ctx), "ROLLBACK").Close()
@@ -142,11 +156,78 @@ func (s *session) Query(ctx context.Context, statement string, opts engine.Query
 	return result, nil
 }
 
+// limitTime has the server stop a statement that takes longer than timeout,
+// with set (SET or SET LOCAL), and returns what puts its own limit back.
+func limitTime(ctx context.Context, pg *pgconn.PgConn, set string, timeout time.Duration) (restore func(), err error) {
+	if timeout <= 0 {
+		return func() {}, nil
+	}
+	if err := pg.Exec(ctx, fmt.Sprintf("%s statement_timeout = %d", set, max(1, timeout.Milliseconds()))).Close(); err != nil {
+		return nil, fmt.Errorf("postgresql: limiting the time of a statement: %w", err)
+	}
+	return func() { _ = pg.Exec(context.WithoutCancel(ctx), "RESET statement_timeout").Close() }, nil
+}
+
+// errTransactionEnded is what a statement did that has no business to.
+var errTransactionEnded = errors.New("it ended the transaction that the statements run in")
+
+// Execute implements engine.Executor. Everything a statement does in a
+// transaction is undone with it here, changes of tables too, but for what
+// leaves the database, such as COPY to a file on the server or dblink, and
+// the values sequences gave out.
+func (s *session) Execute(ctx context.Context, statements []string, opts engine.ExecuteOptions) (results []engine.QueryResult, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pg := s.conn.PgConn()
+	if pg.TxStatus() != 'I' {
+		return nil, fmt.Errorf("postgresql: %w", errInTransaction)
+	}
+	restore, err := limitTime(ctx, pg, "SET", opts.Timeout)
+	if err != nil {
+		return nil, err
+	}
+	defer restore()
+	together := len(statements) > 1
+	if together {
+		if err := pg.Exec(ctx, "BEGIN").Close(); err != nil {
+			return nil, fmt.Errorf("postgresql: %w", err)
+		}
+	}
+	defer func() {
+		if pg.TxStatus() != 'I' {
+			// When this fails the connection is gone, and the transaction too.
+			_ = pg.Exec(context.WithoutCancel(ctx), "ROLLBACK").Close()
+		}
+	}()
+	for i, statement := range statements {
+		if sqlclass.Keyword(statement) == "COPY" {
+			return nil, &engine.StatementError{Statement: i + 1, Err: fmt.Errorf("postgresql: COPY: %w", engine.ErrUnsupported)}
+		}
+		result, err := runStatement(ctx, pg, statement, opts.Query())
+		ended := together && pg.TxStatus() == 'I'
+		if err == nil && ended {
+			err = fmt.Errorf("postgresql: %w", errTransactionEnded)
+		}
+		if err != nil {
+			return nil, &engine.StatementError{Statement: i + 1, Kept: ended, Err: err}
+		}
+		results = append(results, *result)
+	}
+	if together {
+		// What was put off to the end, such as a deferred foreign key, fails
+		// here.
+		if err := pg.Exec(ctx, "COMMIT").Close(); err != nil {
+			return nil, &engine.StatementError{Statement: len(statements) + 1, Err: fmt.Errorf("postgresql: committing: %w", err)}
+		}
+	}
+	return results, nil
+}
+
 // cancelTimeout bounds asking the server to stop a statement.
 const cancelTimeout = 5 * time.Second
 
 // runStatement runs one statement and reads its rows, as text, up to
-// opts.MaxRows. A read-only statement with more is stopped at the server; one
+// opts.MaxRows and opts.MaxBytes. A read-only statement with more is stopped at the server; one
 // that may write is read to its end.
 func runStatement(ctx context.Context, pg *pgconn.PgConn, statement string, opts engine.QueryOptions) (*engine.QueryResult, error) {
 	reader := pg.ExecParams(ctx, statement, nil, nil, nil, nil)
@@ -154,12 +235,16 @@ func runStatement(ctx context.Context, pg *pgconn.PgConn, statement string, opts
 	for _, field := range reader.FieldDescriptions() {
 		result.Columns = append(result.Columns, field.Name)
 	}
-	stopped := false
+	stopped, bytes := false, 0
 	for reader.NextRow() {
 		if result.Truncated {
 			continue
 		}
-		if opts.MaxRows > 0 && len(result.Rows) >= opts.MaxRows {
+		values := reader.Values()
+		for _, value := range values {
+			bytes += len(value)
+		}
+		if opts.MaxRows > 0 && len(result.Rows) >= opts.MaxRows || opts.MaxBytes > 0 && bytes > opts.MaxBytes {
 			result.Truncated = true
 			if opts.ReadOnly {
 				// What is on its way is read, and thrown away. A request to
@@ -170,7 +255,6 @@ func runStatement(ctx context.Context, pg *pgconn.PgConn, statement string, opts
 			}
 			continue
 		}
-		values := reader.Values()
 		row := make([]string, len(values))
 		for i, value := range values {
 			if value == nil {
@@ -189,7 +273,7 @@ func runStatement(ctx context.Context, pg *pgconn.PgConn, statement string, opts
 	if err != nil {
 		return nil, fmt.Errorf("postgresql: %w", err)
 	}
-	if opts.Write {
+	if opts.Write || tag.Insert() || tag.Update() || tag.Delete() || strings.HasPrefix(tag.String(), "MERGE") {
 		result.Affected = tag.RowsAffected()
 	}
 	return result, nil

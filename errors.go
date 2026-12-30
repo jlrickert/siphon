@@ -77,7 +77,7 @@ var (
 
 // OpError is the error of an operation: which, on what, and why.
 type OpError struct {
-	// Op is the operation: ping, inspect, query, create, drop, transfer,
+	// Op is the operation: ping, inspect, query, execute, create, drop, transfer,
 	// backup, restore, verify, list, extract.
 	Op string
 	// Target names what it failed on, as Target.Label does, or the backup

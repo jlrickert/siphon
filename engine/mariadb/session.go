@@ -28,6 +28,7 @@ type session struct {
 var (
 	_ engine.Session     = (*session)(nil)
 	_ engine.BrokenViews = (*session)(nil)
+	_ engine.Executor    = (*session)(nil)
 )
 
 // Close closes the driver's connections. The link is its owner's to close.
@@ -94,6 +95,11 @@ func (s *session) Query(ctx context.Context, statement string, opts engine.Query
 		return nil, fmt.Errorf("mariadb: %w", err)
 	}
 	defer func() { _ = conn.Close() }()
+	restore, err := limitTime(ctx, conn, opts.Timeout)
+	if err != nil {
+		return nil, err
+	}
+	defer restore()
 	if !opts.ReadOnly {
 		result, err := enginekit.RunStatement(ctx, conn, statement, opts, text, nil)
 		if err != nil {
@@ -126,6 +132,114 @@ func (s *session) Query(ctx context.Context, statement string, opts engine.Query
 		return nil, fmt.Errorf("mariadb: %w", err)
 	}
 	return result, nil
+}
+
+// The server's code for a system variable it does not have.
+const unknownVariable = 1193
+
+// limitTime has the server stop a statement on conn that takes longer than
+// timeout, and returns what puts its own limit back. MySQL limits only what
+// reads.
+func limitTime(ctx context.Context, conn *sql.Conn, timeout time.Duration) (restore func(), err error) {
+	if timeout <= 0 {
+		return func() {}, nil
+	}
+	name := "max_statement_time"
+	_, err = conn.ExecContext(ctx, fmt.Sprintf("SET SESSION %s = %.3f", name, max(0.001, timeout.Seconds())))
+	var refused *mysql.MySQLError
+	if errors.As(err, &refused) && refused.Number == unknownVariable {
+		name = "max_execution_time"
+		_, err = conn.ExecContext(ctx, fmt.Sprintf("SET SESSION %s = %d", name, max(1, timeout.Milliseconds())))
+	}
+	if err != nil {
+		return nil, fmt.Errorf("mariadb: limiting the time of a statement: %w", err)
+	}
+	return func() {
+		_, _ = conn.ExecContext(context.WithoutCancel(ctx), "SET SESSION "+name+" = DEFAULT")
+	}, nil
+}
+
+// keeping are the first words of statements that commit what came before them,
+// and what they do themselves. CREATE TEMPORARY TABLE does not, and is not told
+// apart.
+var keeping = map[string]bool{
+	"CREATE": true, "ALTER": true, "DROP": true, "RENAME": true, "TRUNCATE": true, "GRANT": true, "REVOKE": true, "SET": true,
+	"ANALYZE": true, "OPTIMIZE": true, "REPAIR": true, "CHECK": true, "FLUSH": true, "LOCK": true, "UNLOCK": true, "CALL": true, "": true,
+}
+
+// killTimeout bounds asking the server to stop a statement.
+const killTimeout = 5 * time.Second
+
+// Execute implements engine.Executor. The statements run on a connection
+// that commits nothing by itself, but the server does at each of keeping. A
+// table of an engine without transactions (MyISAM, Aria) keeps what was
+// written to it.
+func (s *session) Execute(ctx context.Context, statements []string, opts engine.ExecuteOptions) (results []engine.QueryResult, err error) {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("mariadb: %w", err)
+	}
+	// What the statements set stays on the connection: it is not used again.
+	// Closing it undoes what was not committed.
+	defer func() {
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		_ = conn.Close()
+	}()
+	var id int64
+	if err := conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&id); err != nil {
+		return nil, fmt.Errorf("mariadb: %w", err)
+	}
+	if _, err := limitTime(ctx, conn, opts.Timeout); err != nil {
+		return nil, err
+	}
+	together := len(statements) > 1
+	if together {
+		if _, err := conn.ExecContext(ctx, "SET autocommit = 0"); err != nil {
+			return nil, fmt.Errorf("mariadb: %w", err)
+		}
+	}
+	kept := false
+	for i, statement := range statements {
+		kept = kept || together && i > 0 && keeping[sqlclass.Keyword(statement)]
+		result, err := execute(ctx, conn, statement, opts.Query())
+		if err != nil {
+			if ctx.Err() != nil {
+				// The server does not see that nobody waits any more.
+				s.kill(ctx, id)
+			}
+			return nil, &engine.StatementError{Statement: i + 1, Kept: kept, Err: fmt.Errorf("mariadb: %w", err)}
+		}
+		results = append(results, *result)
+		kept = kept || together && keeping[sqlclass.Keyword(statement)]
+	}
+	if together {
+		if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+			return nil, &engine.StatementError{Statement: len(statements) + 1, Kept: kept, Err: fmt.Errorf("mariadb: committing: %w", err)}
+		}
+	}
+	return results, nil
+}
+
+// execute runs one statement, for its rows and for how many it changed: which
+// of the two it is for, only the server can tell.
+func execute(ctx context.Context, conn *sql.Conn, statement string, opts engine.QueryOptions) (*engine.QueryResult, error) {
+	result, err := enginekit.RunStatement(ctx, conn, statement, opts, text, nil)
+	if err != nil {
+		return nil, err
+	}
+	var changed int64
+	if err := conn.QueryRowContext(ctx, "SELECT ROW_COUNT()").Scan(&changed); err != nil {
+		return nil, err
+	}
+	result.Affected = max(0, changed)
+	return result, nil
+}
+
+// kill stops what connection id runs.
+func (s *session) kill(ctx context.Context, id int64) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), killTimeout)
+	defer cancel()
+	_, _ = s.db.ExecContext(ctx, fmt.Sprintf("KILL QUERY %d", id))
 }
 
 // reading are the first words of the statements a read-only query may be.

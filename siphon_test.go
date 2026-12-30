@@ -211,6 +211,47 @@ func TestQuery(t *testing.T) {
 	require.ErrorIs(t, err, siphon.ErrInvalidRequest)
 }
 
+func TestExecute(t *testing.T) {
+	t.Parallel()
+	s := newStack(t)
+	s.server.Put("shop", fakeengine.Shop())
+	ctx := context.Background()
+	shop := s.target("dev", "shop")
+	const count = "SELECT COUNT(*) FROM orders"
+	run := func(statements ...string) (*siphon.ExecuteResult, error) {
+		return s.client.Execute(ctx, siphon.ExecuteRequest{On: shop, Statements: statements})
+	}
+
+	// What a statement did before one that fails is undone.
+	_, err := run("DELETE FROM orders WHERE id > 100", "DELETE FROM nowhere", count)
+	var failed *siphon.StatementError
+	require.ErrorAs(t, err, &failed)
+	require.Equal(t, 2, failed.Statement)
+	require.False(t, failed.Kept)
+	require.ErrorContains(t, err, "execute dev: statement 2: ")
+
+	result, err := run(count, "DELETE FROM orders WHERE id > 100", count)
+	require.NoError(t, err)
+	require.Equal(t, "dev", result.On)
+	require.Len(t, result.Results, 3)
+	require.Equal(t, "400", result.Results[0].Rows[0][0])
+	require.EqualValues(t, 300, result.Results[1].Affected)
+	require.Equal(t, "100", result.Results[2].Rows[0][0])
+
+	readOnly := unreachable("shop")
+	readOnly.Policy.ReadOnly = true
+	_, err = s.client.Execute(ctx, siphon.ExecuteRequest{On: readOnly, Statements: []string{"SELECT 1"}})
+	require.ErrorIs(t, err, siphon.ErrReadOnly)
+	for _, statements := range [][]string{nil, {"SELECT 1", "  "}, {"SELECT 1", "commit"}, {"/* so */ BEGIN", "SELECT 1"}} {
+		_, err = s.client.Execute(ctx, siphon.ExecuteRequest{On: unreachable("shop"), Statements: statements})
+		require.ErrorIs(t, err, siphon.ErrInvalidRequest, statements)
+	}
+	for _, o := range []engine.ExecuteOptions{{MaxRows: -1}, {MaxBytes: -1}, {Timeout: -1}} {
+		_, err = s.client.Execute(ctx, siphon.ExecuteRequest{On: unreachable("shop"), Statements: []string{"SELECT 1"}, ExecuteOptions: o})
+		require.ErrorIs(t, err, siphon.ErrInvalidRequest)
+	}
+}
+
 func TestTransfer_PasswordStaysInPrivateFiles(t *testing.T) {
 	t.Parallel()
 	s := newStack(t)

@@ -19,7 +19,7 @@ type Statements interface {
 //
 // A driver for a server reads what is left of a result when it is closed, which
 // for a large table is all of it. So when a ReadOnly statement has more than
-// MaxRows rows, abandon is called first, to end the connection: db is not to be
+// MaxRows rows, or MaxBytes of them, abandon is called first, to end the connection: db is not to be
 // used again after a Truncated result. Cancelling the context would not do: the
 // driver may see that the result is closed before it sees that. A driver that
 // reads nothing more needs no abandon (nil).
@@ -51,8 +51,23 @@ func RunStatement(ctx context.Context, db Statements, statement string, opts eng
 	for i := range values {
 		targets[i] = &values[i]
 	}
+	bytes := 0
 	for rows.Next() {
-		if opts.MaxRows > 0 && len(result.Rows) == opts.MaxRows {
+		full := opts.MaxRows > 0 && len(result.Rows) == opts.MaxRows
+		if !full {
+			if err := rows.Scan(targets...); err != nil {
+				return nil, err
+			}
+			row := make([]string, len(values))
+			for i, value := range values {
+				row[i] = text(value)
+				bytes += len(row[i])
+			}
+			if full = opts.MaxBytes > 0 && bytes > opts.MaxBytes; !full {
+				result.Rows = append(result.Rows, row)
+			}
+		}
+		if full {
 			result.Truncated = true
 			if opts.ReadOnly && abandon != nil {
 				abandon()
@@ -60,14 +75,6 @@ func RunStatement(ctx context.Context, db Statements, statement string, opts eng
 			}
 			break
 		}
-		if err := rows.Scan(targets...); err != nil {
-			return nil, err
-		}
-		row := make([]string, len(values))
-		for i, value := range values {
-			row[i] = text(value)
-		}
-		result.Rows = append(result.Rows, row)
 	}
 	// Closing reads the rest, and an error in it is the statement's.
 	if err := rows.Close(); err != nil {

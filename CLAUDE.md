@@ -46,7 +46,7 @@ what is in the tree.
 
 | Path | Holds |
 | --- | --- |
-| `*.go` | The library, package `siphon`: `Client` with ping, inspect, query, transfer, backup and restore. |
+| `*.go` | The library, package `siphon`: `Client` with ping, inspect, query, execute, transfer, backup and restore. |
 | `engine/` | The contracts between the library and an engine: targets and links, sessions and planners, the move model. No behaviour. |
 | `archive/` | The backup format: a directory of compressed files, one per step, and a manifest; and all compression. |
 | `connect/` | The connector that goes to a target itself, straight or through an SSH host, and runs its password command. |

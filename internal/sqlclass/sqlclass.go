@@ -32,6 +32,16 @@ func IsWriteQuery(sql string) bool {
 	return writeKeywords[Keyword(sql)]
 }
 
+// Transaction reports whether a statement whose Keyword is word begins or ends a
+// transaction, or part of one.
+func Transaction(word string) bool {
+	switch word {
+	case "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE":
+		return true
+	}
+	return false
+}
+
 // Keyword is a statement's first word in upper case, past white space,
 // comments and opening parentheses. It is empty for a statement that starts
 // with anything else, and with a comment that one server ends elsewhere than
