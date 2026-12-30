@@ -22,8 +22,10 @@ func TestGroups(t *testing.T) {
 		{Phase: "data", Parallel: true},
 		{Phase: "index", Parallel: true}, {Phase: "index", Parallel: true},
 	}
-	require.Equal(t, [][]int{{0}, {1}, {2, 3, 4}, {5}, {6}, {7, 8}}, groups(steps))
-	require.Empty(t, groups(nil))
+	require.Equal(t, [][]int{{0}, {1}, {2, 3, 4}, {5}, {6}, {7, 8}}, groups(steps, false))
+	require.Equal(t, [][]int{{0, 1, 2, 3, 4, 5, 6, 7, 8}}, groups(steps, true))
+	require.Empty(t, groups(nil, false))
+	require.Empty(t, groups(nil, true))
 }
 
 func TestJobs(t *testing.T) {

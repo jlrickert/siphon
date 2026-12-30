@@ -110,9 +110,12 @@ type Options struct {
 	Source Source
 	Sink   Sink
 
-	// Jobs is how many steps of a parallel group run at once. Less than one
+	// Jobs is how many steps that may run beside each other do. Less than one
 	// is one.
 	Jobs int
+	// AnyOrder runs every step beside the others, for steps that only read
+	// their source and each have a sink of their own: a backup's.
+	AnyOrder bool
 	// ContinueOnError carries on with the steps that can still succeed
 	// after one fails: later steps covering the same table are skipped, and
 	// every later step when the one that failed covers the whole selection.
@@ -147,7 +150,7 @@ func Run(ctx context.Context, rt *toolkit.Runtime, opts Options) (*Result, error
 	r.files = files
 
 	stopped := false
-	for _, group := range groups(opts.Steps) {
+	for _, group := range groups(opts.Steps, opts.AnyOrder) {
 		if stopped || ctx.Err() != nil {
 			why := ErrEarlierFailed
 			if !stopped {
@@ -187,12 +190,14 @@ func Run(ctx context.Context, rt *toolkit.Runtime, opts Options) (*Result, error
 }
 
 // groups splits steps into what runs together: a run of consecutive steps
-// of one phase each marked Parallel, or a single step.
-func groups(steps []engine.Step) [][]int {
+// of one phase each marked Parallel, or a single step; or all of them.
+func groups(steps []engine.Step, anyOrder bool) [][]int {
 	var out [][]int
 	for i := 0; i < len(steps); {
 		j := i + 1
-		if steps[i].Parallel {
+		if anyOrder {
+			j = len(steps)
+		} else if steps[i].Parallel {
 			for j < len(steps) && steps[j].Parallel && steps[j].Phase == steps[i].Phase {
 				j++
 			}

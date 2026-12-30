@@ -10,6 +10,8 @@ import (
 //
 // Steps run in order. Consecutive steps of the same phase that are each
 // marked Parallel may run at the same time; every other step runs alone.
+// Only loading has an order: a backup, which loads nothing, reads the steps
+// of a plan in any order, several at once.
 type DumpPlan struct {
 	Steps []Step
 	// Files are small private files the commands name with FileRef, such as

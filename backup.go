@@ -181,7 +181,7 @@ func (j *BackupJob) run(ctx context.Context, onEvent func(engine.Event)) (*Backu
 	sink := &unitSink{rt: rt, dir: j.Dir, compression: j.compression, units: make([]archive.Unit, len(plan.Steps))}
 	ran, err := j.c.runSteps(ctx, job.Options{
 		Steps: plan.Steps, Files: plan.Files, Source: job.Dumps{Paths: j.src.tools.paths}, Sink: sink,
-		Jobs: j.jobs, ReduceError: j.src.engine.Planner().ReduceError, OnEvent: onEvent,
+		Jobs: j.jobs, AnyOrder: true, ReduceError: j.src.engine.Planner().ReduceError, OnEvent: onEvent,
 	}, ErrBackupFailed)
 	result := &BackupResult{
 		From: j.From, Dir: j.Dir, Jobs: j.jobs, Notices: slices.Clone(j.Notices), Steps: ran.Steps, Bytes: ran.Bytes,
