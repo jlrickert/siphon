@@ -147,10 +147,11 @@ func serverTLS() *tls.Config {
 // that connects and says nothing does not hold a connection for ever.
 const handshakeTime = 30 * time.Second
 
-// Serve accepts connections on ln until ctx ends or ln is closed. Each one
-// is logged in with handshake and then copied to its server connection.
-// onError, when set, is told about each connection that could not be
-// logged in; the client was told too.
+// Serve accepts connections on ln until ctx ends or ln is closed (Accept
+// returns net.ErrClosed). Each one is logged in with handshake and then copied
+// to its server connection. onError, when set, is told about each connection
+// that could not be logged in, whose client was told too, and each that could
+// not be accepted: Serve tries again after a pause.
 //
 // When ctx ends, ln is closed and so is every connection still open, and
 // Serve returns once they are gone.
@@ -189,11 +190,25 @@ func Serve(ctx context.Context, ln net.Listener, handshake Handshake, s Server, 
 	}()
 	defer wg.Wait()
 
+	pause := time.Duration(0)
 	for {
 		client, err := ln.Accept()
 		if err != nil {
-			return
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			// It passes, such as being out of file descriptors.
+			if onError != nil {
+				onError(fmt.Errorf("accepting a connection: %w", err))
+			}
+			pause = min(max(2*pause, 5*time.Millisecond), time.Second)
+			select {
+			case <-time.After(pause):
+			case <-ctx.Done():
+			}
+			continue
 		}
+		pause = 0
 		if !track(client) {
 			_ = client.Close()
 			return

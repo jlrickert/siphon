@@ -139,7 +139,8 @@ func parseAnswer(p []byte) (*answer, error) {
 	switch { // the client's proof, made from the proxy's scramble: not used
 	case a.caps&capPluginAuthLenenc != 0:
 		n, size, ok := lenenc(p[at:])
-		if !ok || len(p) < at+size+int(n) {
+		// Compared so, as a length the client made up can be past any int.
+		if !ok || n > uint64(len(p)-at-size) {
 			return nil, bad
 		}
 		at += size + int(n)

@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -439,6 +440,60 @@ func TestServe_EndsEveryConnection(t *testing.T) {
 	require.ErrorIs(t, err, io.EOF, "the client's connection was closed")
 	_, err = net.Dial("tcp", ln.Addr().String())
 	require.Error(t, err, "the listener was closed")
+}
+
+// flaky is a listener whose Accept fails a few times before it works.
+type flaky struct {
+	net.Listener
+	failures int
+}
+
+func (l *flaky) Accept() (net.Conn, error) {
+	if l.failures > 0 {
+		l.failures--
+		return nil, syscall.EMFILE
+	}
+	return l.Listener.Accept()
+}
+
+// A failure to accept that passes does not end the proxy.
+func TestServe_GoesOnAfterAFailedAccept(t *testing.T) {
+	t.Parallel()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	reached := make(chan struct{})
+	reach := func(context.Context, net.Conn, Server) (net.Conn, error) { close(reached); return nil, errHandled }
+	var told []error
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		Serve(context.Background(), &flaky{Listener: ln, failures: 3}, reach, Server{}, func(err error) { told = append(told, err) })
+	}()
+	c, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	defer func() { _ = c.Close() }()
+	<-reached
+	// Closing the listener ends it.
+	require.NoError(t, ln.Close())
+	<-served
+	require.Len(t, told, 3)
+	require.ErrorIs(t, told[0], syscall.EMFILE)
+}
+
+// A length the client made up is not believed.
+func TestParseAnswer_ALengthPastTheEnd(t *testing.T) {
+	t.Parallel()
+	caps := uint32(capProtocol41 | capPluginAuth | capPluginAuthLenenc)
+	head := append(binary.LittleEndian.AppendUint32(nil, caps), make([]byte, 28)...)
+	head = append(head, 'x', 0)
+	for _, length := range [][]byte{
+		{0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
+		{0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f},
+		{0xfe, 0, 0, 0, 0, 0, 0, 0, 0x80}, {0xfc, 0xff, 0xff}, {5}, {0xfe, 1},
+	} {
+		_, err := parseAnswer(append(append([]byte(nil), head...), length...))
+		require.ErrorContains(t, err, "not one siphon understands", "%x", length)
+	}
 }
 
 // Errors of connections that could not be logged in are reported; the
