@@ -50,6 +50,7 @@ what is in the tree.
 | `engine/` | The contracts between the library and an engine: targets and links, sessions and planners, the move model. No behaviour. |
 | `archive/` | The backup format: a directory of compressed files, one per step, and a manifest; and all compression. |
 | `connect/` | The connector that goes to a target itself, and runs its password command. |
+| `engine/sqlite/` | SQLite: the Go driver, and the `sqlite3` shell to dump and load. |
 | `internal/enginekit/` | What the engines share: row filters as SQL, key ranges, running a statement. |
 | `internal/{job,proc}/` | Running a plan's steps, and the client programs they name. |
 | `internal/{pool,scope}/` | A bounded worker pool; closing what an operation opened, in reverse. |
