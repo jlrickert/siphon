@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jlrickert/cli-toolkit/sandbox"
 	"github.com/stretchr/testify/require"
@@ -80,6 +81,26 @@ func TestRunReportsTheSourceFailureAndKillsTheSink(t *testing.T) {
 	require.Equal(t, "sh", toolErr.Program)
 	_, statErr := os.Stat(marker)
 	require.True(t, os.IsNotExist(statErr), "the sink ran to completion")
+}
+
+// A tool may be a wrapper that starts the client and waits for it. The
+// client must not see its input end either.
+func TestRunKillsWhatAWrapperStarted(t *testing.T) {
+	t.Parallel()
+	sb := sandbox.NewSandbox(t, nil)
+	marker := filepath.Join(t.TempDir(), "finished")
+	wrapper := sh("(cat > /dev/null; touch " + marker + "); true")
+
+	_, err := Run(context.Background(), sb.Runtime(), Pipe{Source: sh("echo partial; exit 3"), Sink: wrapper})
+	require.ErrorContains(t, err, "exit status 3")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(300*time.Millisecond, cancel)
+	_, err = Run(ctx, sb.Runtime(), Pipe{Source: sh("echo partial; sleep 30"), Sink: wrapper})
+	require.Error(t, err)
+
+	time.Sleep(500 * time.Millisecond)
+	require.NoFileExists(t, marker)
 }
 
 func TestRunReportsTheSinkFailure(t *testing.T) {

@@ -441,12 +441,13 @@ func TestLosses(t *testing.T) {
 	require.NoError(t, err)
 	whole, _, err := resolveSpec(inv, nil, Rows{}, engine.ContentAll, withOthers)
 	require.NoError(t, err)
+	lose := func(spec engine.Spec, inv *engine.Inventory) exactly { return losses(spec, inv, withOthers) }
 
-	require.True(t, losses(whole, &engine.Inventory{}).empty())
+	require.True(t, lose(whole, &engine.Inventory{}).empty())
 	other := &engine.Inventory{Tables: []engine.Table{{Object: engine.Object{Schema: "crm", Name: "orders"}}}}
-	require.True(t, losses(some, other).empty(), "a table of the same name in another schema is not replaced")
+	require.True(t, lose(some, other).empty(), "a table of the same name in another schema is not replaced")
 
-	lost := losses(some, inv)
+	lost := lose(some, inv)
 	require.Equal(t, map[engine.Object]bool{{Name: "orders"}: true}, lost.tables)
 	require.Len(t, lost.views, 2)
 	require.False(t, lost.routines)
@@ -454,6 +455,53 @@ func TestLosses(t *testing.T) {
 
 	// Types go with the tables that use them, and no inventory lists them.
 	tablesOnly := &engine.Inventory{Tables: inv.Tables[:1]}
-	require.True(t, losses(whole, tablesOnly).routines)
-	require.False(t, losses(some, tablesOnly).routines)
+	require.True(t, lose(whole, tablesOnly).routines)
+	require.False(t, lose(some, tablesOnly).routines)
+
+	// A view may take the place of a table, a table that of a view, and a
+	// name may differ in case.
+	swapped := &engine.Inventory{
+		Tables: []engine.Table{{Object: object("order_totals")}, {Object: object("kept")}},
+		Views:  []engine.Object{object("Orders"), object("other")},
+	}
+	lost = lose(some, swapped)
+	require.Equal(t, map[engine.Object]bool{object("order_totals"): true}, lost.tables)
+	require.Equal(t, map[engine.Object]bool{object("Orders"): true}, lost.views)
+
+	// A partition goes with its table, also one the source does not have.
+	partitioned := &engine.Inventory{Tables: []engine.Table{
+		{Object: object("orders")}, {Object: object("orders_2023"), Parents: []engine.Object{object("orders")}},
+		{Object: object("log_2023"), Parents: []engine.Object{object("log")}},
+	}}
+	require.Equal(t, map[engine.Object]bool{object("orders"): true, object("orders_2023"): true}, lose(some, partitioned).tables)
+
+	// A trigger replaces the one of its name, on whichever table that is,
+	// unless its name is its table's own.
+	triggers, _, err := resolveSpec(inv, Only{Kinds: []ObjectKind{KindTriggers}}, Rows{}, engine.ContentAll, engine.Caps{})
+	require.NoError(t, err)
+	there := &engine.Inventory{
+		Tables:   []engine.Table{{Object: object("a")}},
+		Triggers: []engine.Trigger{{Object: object("trg_log"), Table: object("a")}, {Object: object("mine"), Table: object("a")}},
+	}
+	lost = losses(triggers, there, engine.Caps{})
+	require.Equal(t, map[engine.Trigger]bool{there.Triggers[0]: true}, lost.triggers)
+	require.Empty(t, lost.tables)
+	var spec engine.Spec
+	resolveExactly(&spec, there, lost, engine.Caps{})
+	require.Equal(t, there.Triggers[:1], spec.Triggers)
+	require.True(t, losses(triggers, there, engine.Caps{TriggersOfTables: true}).empty())
+}
+
+func TestResolveSpec_ExcludesNothing(t *testing.T) {
+	t.Parallel()
+	for _, sel := range []Selection{
+		Objects{Views: IncludeNo, Exclude: []string{"log_*", "top_customers", "ordrs"}},
+		Only{Kinds: []ObjectKind{KindTriggers}, Exclude: []string{"log_access", "ordrs"}},
+	} {
+		_, notices, err := resolve(sel, Rows{}, engine.ContentAll)
+		require.NoError(t, err)
+		require.Len(t, notices, 1)
+		require.Equal(t, NoticeExcludesNothing, notices[0].Code)
+		require.Equal(t, "ordrs", notices[0].Subject)
+	}
 }

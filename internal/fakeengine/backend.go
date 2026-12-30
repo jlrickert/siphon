@@ -49,6 +49,7 @@ type response struct {
 	Result     *engine.QueryResult           `json:"result,omitempty"`
 	Statements []Statement                   `json:"statements,omitempty"`
 	Ranges     map[string]enginekit.KeyRange `json:"ranges,omitempty"`
+	Identity   string                        `json:"identity,omitempty"`
 }
 
 // backend carries out requests: over a connection to a server, or on a
@@ -267,6 +268,8 @@ func (s *Server) handle(database string, req request) (*response, error) {
 	switch req.Op {
 	case "version":
 		return &response{Version: s.version}, nil
+	case "identity":
+		return &response{Identity: s.listener.Addr().String() + "/" + database}, nil
 	case "databases":
 		out := []engine.Database{}
 		for _, name := range sortedKeys(s.databases) {
@@ -394,6 +397,8 @@ func (b *fileBackend) do(_ context.Context, req request) (*response, error) {
 	switch req.Op {
 	case "version":
 		return &response{Version: b.version}, nil
+	case "identity":
+		return &response{Identity: b.path}, nil
 	case "databases", "create-database", "drop-database":
 		return nil, fmt.Errorf("%s: %w", req.Op, engine.ErrUnsupported)
 	}

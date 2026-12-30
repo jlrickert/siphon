@@ -515,6 +515,94 @@ func TestTransfer_FileEngine(t *testing.T) {
 	require.Len(t, db.Tables["orders"].Rows, 400)
 }
 
+// A file that appeared after preparing is not written into.
+func TestTransfer_AFileThatAppeared(t *testing.T) {
+	t.Parallel()
+	sb := sandbox.NewSandbox(t, nil)
+	rt := sb.Runtime()
+	client, err := siphon.New(siphon.Options{
+		Runtime: rt, Engines: []engine.Engine{fakeengine.New(fakeengine.Options{Files: true})},
+		Connector: connect.Direct(rt), LookPath: fakeengine.LookPath,
+	})
+	require.NoError(t, err)
+	file := func(path string) (engine.Target, string) {
+		host, err := rt.HostPath(path)
+		require.NoError(t, err)
+		return engine.Target{Kind: fakeengine.FileKind, Address: engine.Address{Path: path}}, host
+	}
+	src, srcHost := file("/src.fake")
+	dst, dstHost := file("/dst.fake")
+	require.NoError(t, fakeengine.WriteFile(srcHost, fakeengine.Shop()))
+	ctx := context.Background()
+	job, err := client.PrepareTransfer(ctx, siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst}})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, job.Close()) }()
+	require.NoError(t, fakeengine.WriteFile(dstHost, fakeengine.NewDB()))
+	_, err = job.Run(ctx, nil)
+	require.ErrorIs(t, err, siphon.ErrDestinationChanged)
+	db, err := fakeengine.ReadFile(dstHost)
+	require.NoError(t, err)
+	require.Empty(t, db.Tables)
+}
+
+// A dump file is replaced only by a whole one.
+func TestTransfer_IntoAFileThatIsThere(t *testing.T) {
+	t.Parallel()
+	s := newStack(t)
+	s.server.Put("src", fakeengine.Shop())
+	ctx := context.Background()
+	rt := s.client.Runtime()
+	require.NoError(t, rt.WriteFile("/dumps/d.sql", []byte("last night's"), 0o644))
+	run := func(req siphon.TransferRequest) error {
+		req.From, req.To = s.target("src", "src"), siphon.ToFile{Path: "/dumps/d.sql"}
+		job, err := s.client.PrepareTransfer(ctx, req)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, job.Close()) }()
+		_, err = job.Run(ctx, nil)
+		return err
+	}
+	bad := siphon.Rows{Where: map[string]string{"orders": "nope > 1"}}
+
+	require.ErrorIs(t, run(siphon.TransferRequest{Rows: bad}), siphon.ErrTransferFailed)
+	data, err := rt.ReadFile("/dumps/d.sql")
+	require.NoError(t, err)
+	require.Equal(t, "last night's", string(data))
+
+	require.NoError(t, run(siphon.TransferRequest{}))
+	whole, err := rt.ReadFile("/dumps/d.sql")
+	require.NoError(t, err)
+	require.Contains(t, string(whole), "create-table")
+	info, err := rt.Stat("/dumps/d.sql", false)
+	require.NoError(t, err)
+	require.Equal(t, fs.FileMode(0o600), info.Mode().Perm(), "a dump is the user's alone")
+
+	require.ErrorIs(t, run(siphon.TransferRequest{Rows: bad, ContinueOnError: true}), siphon.ErrTransferFailed)
+	part, err := rt.ReadFile("/dumps/d.sql")
+	require.NoError(t, err)
+	require.Less(t, len(part), len(whole))
+	entries, err := rt.ReadDir("/dumps")
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "nothing half written is left")
+}
+
+// What a caller does to a job's fields does not change what runs.
+func TestTransfer_AJobIsItsOwn(t *testing.T) {
+	t.Parallel()
+	s := newStack(t)
+	s.server.Put("src", fakeengine.Shop())
+	ctx := context.Background()
+	job, err := s.client.PrepareTransfer(ctx, siphon.TransferRequest{From: s.target("src", "src"), To: siphon.ToFile{Path: "/d.sql"}})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, job.Close()) }()
+	job.Jobs = 8
+	for i := range job.Steps {
+		clear(job.Steps[i].Dump.Args)
+	}
+	result, err := job.Run(ctx, nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, result.Jobs)
+}
+
 // A file that is read must be there: opening it would make an empty
 // database, and a dump into it would empty it before it is read.
 func TestFileEngine_SourceFiles(t *testing.T) {

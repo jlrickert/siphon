@@ -35,6 +35,10 @@ var (
 	// ErrSameDatabase: the source and the destination of a move are one
 	// database.
 	ErrSameDatabase = errors.New("the source and the destination are the same database")
+	// ErrDestinationChanged: what the destination holds changed after the
+	// move was prepared, so what was found then, and shown, no longer holds.
+	// Nothing was written.
+	ErrDestinationChanged = errors.New("the destination changed after the move was prepared")
 	// ErrNoSuchObject: a selection names a table or view the source does
 	// not have, or a move of rows a table the destination does not have.
 	ErrNoSuchObject = errors.New("no such object")

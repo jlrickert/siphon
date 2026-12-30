@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/jlrickert/cli-toolkit/toolkit"
@@ -188,7 +189,7 @@ func Run(ctx context.Context, rt *toolkit.Runtime, p Pipe) (int64, error) {
 		// Kill the sink before it sees the end of its input: a program told
 		// to stop by the context is stopped only some time later, and could
 		// act on a stream that stops in the middle first.
-		_ = sink.Process.Kill()
+		_ = kill(sink)
 		cancel()
 	}
 	_ = sinkIn.Close()
@@ -249,7 +250,7 @@ func feed(ctx context.Context, rt *toolkit.Runtime, p Pipe, w io.Writer) error {
 	copyErr := copyStream(stdout)
 	if copyErr != nil {
 		// Nothing reads the source any more; stop it so Wait returns.
-		_ = source.Process.Kill()
+		_ = kill(source)
 		_ = stdout.Close()
 	}
 	waitErr := source.Wait()
@@ -282,7 +283,21 @@ func command(ctx context.Context, rt *toolkit.Runtime, c Command) *exec.Cmd {
 	// A tool may be a wrapper script; what it started can outlive it and
 	// keep its output open. Do not wait on that for long.
 	cmd.WaitDelay = waitDelay
+	// So it is put in a process group of its own, and stopped as one.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return kill(cmd) }
 	return cmd
+}
+
+// kill stops a command that was started, and everything it started: a
+// wrapper's client would otherwise see its input end, and commit what it was
+// given of a dump.
+func kill(cmd *exec.Cmd) error {
+	err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	if errors.Is(err, syscall.ESRCH) {
+		return os.ErrProcessDone
+	}
+	return err
 }
 
 // ToolError is the failure of a client program.

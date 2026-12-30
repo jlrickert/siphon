@@ -469,20 +469,15 @@ func openFile(rt *toolkit.Runtime, dir, file string) (*os.File, error) {
 	if rel, err := filepath.Rel(realDir, real); err != nil || !filepath.IsLocal(rel) {
 		return nil, fmt.Errorf("%w: unit file %s leads out of the backup", ErrCorrupt, file)
 	}
-	f, err := os.Open(real)
+	// Looked at before it is opened: opening a pipe waits for a writer.
+	info, err := os.Stat(real)
 	if err != nil {
-		return nil, err
-	}
-	info, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
 		return nil, err
 	}
 	if !info.Mode().IsRegular() {
-		_ = f.Close()
 		return nil, fmt.Errorf("%w: unit file %s is not a regular file", ErrCorrupt, file)
 	}
-	return f, nil
+	return os.Open(real)
 }
 
 // OpenUnit opens a unit's content, decompressed.

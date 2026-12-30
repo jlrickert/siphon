@@ -63,6 +63,7 @@ type BackupJob struct {
 
 	prepared
 	c           *Client
+	jobs        int
 	src         *source
 	compression archive.Compression
 }
@@ -143,11 +144,11 @@ func (c *Client) newBackupJob(ctx context.Context, sc *scope.Scope, src *source,
 	if err := c.planSource(ctx, src); err != nil {
 		return nil, err
 	}
+	jobs := jobCount(req.Jobs, src.engine.Caps(), src.spec.Read)
 	return &BackupJob{
 		From: src.target.Label(), Dir: req.Dir,
-		Steps: slices.Clone(src.plan.Steps), Notices: slices.Clone(src.notices),
-		Jobs:     jobCount(req.Jobs, src.engine.Caps(), src.spec.Read),
-		prepared: prepared{sc: sc}, c: c, src: src, compression: req.Compression,
+		Steps: cloneSteps(src.plan.Steps), Notices: slices.Clone(src.notices), Jobs: jobs,
+		prepared: prepared{sc: sc}, c: c, jobs: jobs, src: src, compression: req.Compression,
 	}, nil
 }
 
@@ -180,10 +181,10 @@ func (j *BackupJob) run(ctx context.Context, onEvent func(engine.Event)) (*Backu
 	sink := &unitSink{rt: rt, dir: j.Dir, compression: j.compression, units: make([]archive.Unit, len(plan.Steps))}
 	ran, err := j.c.runSteps(ctx, job.Options{
 		Steps: plan.Steps, Files: plan.Files, Source: job.Dumps{Paths: j.src.tools.paths}, Sink: sink,
-		Jobs: j.Jobs, ReduceError: j.src.engine.Planner().ReduceError, OnEvent: onEvent,
+		Jobs: j.jobs, ReduceError: j.src.engine.Planner().ReduceError, OnEvent: onEvent,
 	}, ErrBackupFailed)
 	result := &BackupResult{
-		From: j.From, Dir: j.Dir, Jobs: j.Jobs, Notices: slices.Clone(j.Notices), Steps: ran.Steps, Bytes: ran.Bytes,
+		From: j.From, Dir: j.Dir, Jobs: j.jobs, Notices: slices.Clone(j.Notices), Steps: ran.Steps, Bytes: ran.Bytes,
 	}
 	if err == nil {
 		manifest := j.manifest(sink.units, start)
@@ -215,7 +216,8 @@ func (j *BackupJob) manifest(units []archive.Unit, start time.Time) *archive.Man
 		len(spec.Views) < len(inventory.Views) ||
 		len(spec.Routines) < len(inventory.Routines) ||
 		len(spec.Events) < len(inventory.Events) ||
-		len(spec.Triggers) < len(inventory.Triggers)
+		len(spec.Triggers) < len(inventory.Triggers) ||
+		(src.engine.Caps().Others && !spec.Others)
 	parents := func(table engine.Table) {
 		if len(table.Parents) == 0 {
 			return

@@ -36,6 +36,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"strings"
 
 	"github.com/jlrickert/siphon/engine"
@@ -141,6 +142,23 @@ func (s *session) Version(ctx context.Context) (string, error) {
 }
 
 func (s *session) Close() error { return s.db.Close() }
+
+// SameDatabase reports whether both sessions are on one file.
+func (s *session) SameDatabase(_ context.Context, other engine.Session) (bool, error) {
+	o, ok := other.(*session)
+	if !ok {
+		return false, nil
+	}
+	here, err := os.Stat(s.path)
+	if err != nil {
+		return false, fmt.Errorf("sqlite: %w", err)
+	}
+	there, err := os.Stat(o.path)
+	if err != nil {
+		return false, fmt.Errorf("sqlite: %w", err)
+	}
+	return os.SameFile(here, there), nil
+}
 
 // Databases is unsupported: a file holds one database.
 func (s *session) Databases(context.Context) ([]engine.Database, error) {

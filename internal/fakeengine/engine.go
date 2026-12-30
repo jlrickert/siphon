@@ -182,6 +182,23 @@ func (s *Session) Facts(ctx context.Context, spec engine.Spec) (engine.Facts, er
 	return Facts{Ranges: resp.Ranges}, nil
 }
 
+// SameDatabase compares what each session's server calls the database.
+func (s *Session) SameDatabase(ctx context.Context, other engine.Session) (bool, error) {
+	o, ok := other.(*Session)
+	if !ok {
+		return false, nil
+	}
+	here, err := s.b.do(ctx, request{Op: "identity"})
+	if err != nil {
+		return false, err
+	}
+	there, err := o.b.do(ctx, request{Op: "identity"})
+	if err != nil {
+		return false, err
+	}
+	return here.Identity == there.Identity, nil
+}
+
 func (s *Session) Databases(ctx context.Context) ([]engine.Database, error) {
 	if s.files {
 		return nil, engine.ErrUnsupported

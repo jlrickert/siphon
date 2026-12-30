@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -152,6 +153,18 @@ func TestVerifyRefusesLinksOut(t *testing.T) {
 	require.ErrorContains(t, err, "leads out of the backup")
 	_, err = OpenUnit(rt, "b", m, m.Units[0])
 	require.ErrorIs(t, err, ErrCorrupt)
+}
+
+// Opening a pipe would wait for someone to write into it.
+func TestVerifyRefusesAPipe(t *testing.T) {
+	t.Parallel()
+	rt := sandbox.NewSandbox(t, nil).Runtime()
+	m := writeBackup(t, rt, "b", None, time.Now())
+	host, err := rt.HostPath(filepath.Join("b", m.Units[0].File))
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(host))
+	require.NoError(t, syscall.Mkfifo(host, 0o600))
+	require.ErrorIs(t, Verify(context.Background(), rt, "b", m), ErrCorrupt)
 }
 
 func TestReadManifestRefusals(t *testing.T) {

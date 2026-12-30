@@ -15,6 +15,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -530,6 +531,12 @@ func (s *suite) refusals(t *testing.T) {
 	require.ErrorContains(t, err, "no_such_table")
 
 	require.ErrorIs(t, s.prepareErr(t, whole(src, src)), siphon.ErrSameDatabase)
+	if src.Address.Host != "" {
+		// The server says so when the address does not.
+		again := src
+		again.Address.Host = otherName(t, src.Address.Host)
+		require.ErrorIs(t, s.prepareErr(t, whole(src, again)), siphon.ErrSameDatabase)
+	}
 	if src.Address.Path != "" {
 		// A dump into the source's own file would empty it first.
 		into := siphon.TransferRequest{From: src, To: siphon.ToFile{Path: src.Address.Path}}
@@ -648,4 +655,16 @@ func testPackage() string {
 	base := filepath.Base(os.Args[0])
 	base = strings.TrimSuffix(base, ".exe")
 	return strings.TrimSuffix(base, ".test")
+}
+
+// otherName is another name of a host: its address, or for an address the
+// same one written as IPv6 writes it.
+func otherName(t *testing.T, host string) string {
+	t.Helper()
+	addresses, err := net.DefaultResolver.LookupHost(context.Background(), host)
+	require.NoError(t, err)
+	if addresses[0] == host {
+		return "::ffff:" + host
+	}
+	return addresses[0]
 }

@@ -68,7 +68,9 @@ type TransferRequest struct {
 	// RecoveryDir, when set, is a directory to make and back up into,
 	// before anything is written, what the destination holds that the
 	// transfer replaces: the tables and views of the same names, with their
-	// triggers, and its routines or events when those are replaced. The
+	// triggers and partitions, triggers of the same names, and its routines
+	// or events when those are replaced. Run refuses with
+	// ErrDestinationChanged when it would replace something else by then. The
 	// directory must not exist. No backup is taken, and the directory is not
 	// looked at, when there is nothing to lose: the destination holds none
 	// of them, it is missing, it is a dump file, or rows are only appended.
@@ -127,11 +129,14 @@ type Job struct {
 	Recovery *RecoveryPlan
 
 	prepared
-	c        *Client
-	req      TransferRequest
-	src      *source
-	files    map[string]string
+	c     *Client
+	req   TransferRequest
+	src   *source
+	files map[string]string
+	jobs  int
+	// recovery is run first, and lost what it was planned for.
 	recovery *BackupJob
+	lost     exactly
 	// dst is the database written to, like what it is made like when it is
 	// missing, and file the file written to instead.
 	dst  *destination
@@ -200,10 +205,12 @@ func (c *Client) prepareTransfer(ctx context.Context, req TransferRequest) (_ *J
 	if err := c.planSource(ctx, j.src); err != nil {
 		return nil, err
 	}
-	j.Steps, j.Notices, j.files = slices.Clone(j.src.plan.Steps), j.src.notices, j.src.plan.Files
-	if j.Jobs = jobCount(req.Jobs, e.Caps(), req.Read); j.dst == nil {
+	j.Steps, j.Notices, j.files = cloneSteps(j.src.plan.Steps), j.src.notices, j.src.plan.Files
+	if j.jobs = jobCount(req.Jobs, e.Caps(), req.Read); j.dst == nil {
 		// One file is written in order.
-		j.Jobs = 1
+		j.jobs = 1
+	}
+	if j.Jobs = j.jobs; j.dst == nil {
 		return j, nil
 	}
 
@@ -224,6 +231,14 @@ func (j *Job) prepareDatabase(ctx context.Context, to ToDatabase) (err error) {
 	src := j.src
 	if j.dst, err = j.c.openDestination(ctx, j.sc, src.engine, to.Target, to.CreateDatabase); err != nil {
 		return err
+	}
+	if j.dst.session != nil {
+		// Two addresses can lead to one server.
+		if same, err := src.session.SameDatabase(ctx, j.dst.session); err != nil {
+			return err
+		} else if same {
+			return fmt.Errorf("%w: %s and %s lead to it", ErrSameDatabase, j.From, j.To)
+		}
 	}
 	j.Pending = j.dst.pending()
 	if j.dst.missing && src.engine.Caps().Servers {
@@ -284,8 +299,7 @@ func (c *Client) checkFile(from engine.Target, to ToFile, content engine.Content
 		return fmt.Errorf("%w: no file to write", ErrInvalidRequest)
 	case content == engine.ContentDataAppend:
 		return fmt.Errorf("%w: rows are appended to tables, and a file has none", ErrInvalidRequest)
-	case from.Address.Path != "" && c.samePath(from.Address.Path, to.Path):
-		// The file is emptied before the dump reads it.
+	case from.Address.Path != "" && (c.samePath(from.Address.Path, to.Path) || c.samePath(from.Address.Path, to.Path+partialSuffix)):
 		return fmt.Errorf("%w: %s is the source's own file", ErrSameDatabase, to.Path)
 	}
 	return nil
@@ -294,8 +308,8 @@ func (c *Client) checkFile(from engine.Target, to ToFile, content engine.Content
 // Run carries out the transfer: what is pending first, then the plan.
 // When steps fail it returns the result and an error wrapping
 // ErrTransferFailed and a *Failure. The result is nil when it failed before
-// anything was backed up or moved. A file the transfer was writing is
-// removed when it does not finish, unless ContinueOnError was set.
+// anything was backed up or moved. A file the transfer writes into is
+// replaced only when it finishes, or when ContinueOnError was set.
 func (j *Job) Run(ctx context.Context, onEvent func(engine.Event)) (*TransferResult, error) {
 	if err := j.start("transfer", j.From); err != nil {
 		return nil, err
@@ -313,7 +327,7 @@ func (j *Job) run(ctx context.Context, onEvent func(engine.Event)) (*TransferRes
 	}
 	clock := j.c.rt.Clock()
 	start := clock.Now()
-	result := &TransferResult{From: j.From, To: j.To, Jobs: j.Jobs, Notices: slices.Clone(j.Notices)}
+	result := &TransferResult{From: j.From, To: j.To, Jobs: j.jobs, Notices: slices.Clone(j.Notices)}
 	err := j.move(ctx, result, onEvent)
 	if err != nil && result.Recovery == nil && result.Steps == nil {
 		return nil, err
@@ -324,6 +338,9 @@ func (j *Job) run(ctx context.Context, onEvent func(engine.Event)) (*TransferRes
 
 // move does what the job has to do, and puts what it did into result.
 func (j *Job) move(ctx context.Context, result *TransferResult, onEvent func(engine.Event)) error {
+	if err := j.checkRecovery(ctx); err != nil {
+		return err
+	}
 	if j.recovery != nil {
 		recovery, err := j.recovery.Run(ctx, recoveryEvents(onEvent))
 		if err != nil {
@@ -334,7 +351,7 @@ func (j *Job) move(ctx context.Context, result *TransferResult, onEvent func(eng
 	planner := j.src.engine.Planner()
 	opts := job.Options{
 		Steps: j.src.plan.Steps, Files: j.files, Source: job.Dumps{Paths: j.src.tools.paths},
-		Jobs: j.Jobs, ContinueOnError: j.req.ContinueOnError, ReduceError: planner.ReduceError, OnEvent: onEvent,
+		Jobs: j.jobs, ContinueOnError: j.req.ContinueOnError, ReduceError: planner.ReduceError, OnEvent: onEvent,
 	}
 	if j.dst == nil {
 		return j.moveIntoFile(ctx, opts, result)
@@ -350,11 +367,24 @@ func (j *Job) move(ctx context.Context, result *TransferResult, onEvent func(eng
 	return err
 }
 
-// moveIntoFile runs the plan into the job's file. A dump that stops part way
-// looks like a whole one, so it is not left there, unless the caller asked
-// to carry on.
+// partialSuffix ends the name of a dump file that is being written.
+const partialSuffix = ".partial"
+
+// moveIntoFile runs the plan into the job's file. It is written under
+// another name and takes its own once it is whole: a dump that stops part
+// way looks like a whole one, and what the file held before is worth more.
+// A caller who asked to carry on gets what there is.
 func (j *Job) moveIntoFile(ctx context.Context, opts job.Options, result *TransferResult) error {
-	w, err := j.createFile()
+	rt := j.c.rt
+	if err := rt.Mkdir(filepath.Dir(j.file), 0o755, true); err != nil {
+		return fmt.Errorf("creating %s: %w", filepath.Dir(j.file), err)
+	}
+	path := j.file + partialSuffix
+	if info, err := rt.Stat(j.file, true); err == nil && !info.Mode().IsRegular() {
+		// A device or a pipe is written to, not replaced.
+		path = j.file
+	}
+	w, err := j.createFile(path)
 	if err != nil {
 		return err
 	}
@@ -362,28 +392,30 @@ func (j *Job) moveIntoFile(ctx context.Context, opts job.Options, result *Transf
 	ran, err := j.c.runSteps(ctx, opts, ErrTransferFailed)
 	result.Steps, result.Bytes = ran.Steps, ran.Bytes
 	closeErr := w.Close()
-	if err != nil && !j.req.ContinueOnError {
-		_ = j.c.rt.Remove(j.file, false)
-		return err
+	if closeErr != nil {
+		closeErr = fmt.Errorf("writing %s: %w", j.file, closeErr)
+	}
+	switch {
+	case path == j.file:
+	case closeErr != nil || (err != nil && !j.req.ContinueOnError):
+		_ = rt.Remove(path, false)
+	default:
+		closeErr = rt.Rename(path, j.file)
 	}
 	return errors.Join(err, closeErr)
 }
 
-// createFile makes the job's file, compressed as its name says. Closing it
-// closes both.
-func (j *Job) createFile() (io.WriteCloser, error) {
+// createFile makes the file at path, compressed as the name of the job's
+// file says. Closing it closes both.
+func (j *Job) createFile(path string) (io.WriteCloser, error) {
 	rt := j.c.rt
-	if err := rt.Mkdir(filepath.Dir(j.file), 0o755, true); err != nil {
-		return nil, fmt.Errorf("creating %s: %w", filepath.Dir(j.file), err)
-	}
-	file, err := rt.OpenFile(j.file, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	file, err := rt.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
-		return nil, fmt.Errorf("creating %s: %w", j.file, err)
+		return nil, fmt.Errorf("creating %s: %w", path, err)
 	}
 	compressed, err := archive.ForFile(j.file).Writer(file)
 	if err != nil {
 		_ = file.Close()
-		_ = rt.Remove(j.file, false)
 		return nil, err
 	}
 	return compressedFile{compressed, file}, nil

@@ -87,8 +87,8 @@ type RestoreJob struct {
 	prepared
 	c   *Client
 	req RestoreRequest
-	// manifest, units and steps are what Run goes by, whatever a caller does
-	// to the fields above.
+	// What Run goes by, whatever a caller does to the fields above.
+	jobs     int
 	manifest *archive.Manifest
 	units    []archive.Unit
 	steps    []engine.Step
@@ -140,7 +140,7 @@ func (c *Client) prepareRestore(ctx context.Context, req RestoreRequest) (_ *Res
 	if err != nil {
 		return nil, err
 	}
-	units, err := restoreUnits(manifest, req.Selection)
+	units, notices, err := restoreUnits(manifest, req.Selection)
 	if err != nil {
 		return nil, err
 	}
@@ -153,9 +153,10 @@ func (c *Client) prepareRestore(ctx context.Context, req RestoreRequest) (_ *Res
 
 	shown := *manifest
 	shown.Tables, shown.Units = slices.Clone(manifest.Tables), slices.Clone(manifest.Units)
+	jobs := jobCount(req.Jobs, e.Caps(), nil)
 	j := &RestoreJob{
-		From: req.Dir, To: to.Label(), Manifest: &shown, Jobs: jobCount(req.Jobs, e.Caps(), nil),
-		prepared: prepared{sc: &scope.Scope{}}, c: c, req: req, manifest: manifest, units: units,
+		From: req.Dir, To: to.Label(), Manifest: &shown, Jobs: jobs, Notices: notices,
+		prepared: prepared{sc: &scope.Scope{}}, c: c, req: req, jobs: jobs, manifest: manifest, units: units,
 		steps: unitSteps(units, e.Caps()),
 	}
 	j.Steps = slices.Clone(j.steps)
@@ -243,8 +244,9 @@ func partialText(m *archive.Manifest) string {
 }
 
 // Run carries out the restore: it checks every file of the backup against
-// the manifest again (ErrCorrupt), since one may have changed after
-// preparing, then does what is pending, then loads each unit with the
+// the manifest again (ErrCorrupt), and unless Force that the destination is
+// still empty (ErrNotEmpty), since either may have changed after preparing,
+// then does what is pending, then loads each unit with the
 // engine's load. When steps fail it returns the result and an error
 // wrapping ErrRestoreFailed and a *Failure.
 func (j *RestoreJob) Run(ctx context.Context, onEvent func(engine.Event)) (*RestoreResult, error) {
@@ -264,6 +266,15 @@ func (j *RestoreJob) run(ctx context.Context, onEvent func(engine.Event)) (*Rest
 	if err := archive.Verify(ctx, rt, j.req.Dir, j.manifest); err != nil {
 		return nil, err
 	}
+	if !j.req.Force && !j.dst.missing {
+		// Something may have been put there after preparing, too.
+		if err := j.dst.look(ctx); err != nil {
+			return nil, err
+		}
+		if err := j.dst.requireEmpty(); err != nil {
+			return nil, err
+		}
+	}
 	created, err := j.dst.create(ctx, j.c, j.sc, engine.Database{})
 	if err != nil {
 		return nil, err
@@ -271,10 +282,10 @@ func (j *RestoreJob) run(ctx context.Context, onEvent func(engine.Event)) (*Rest
 	ran, err := j.c.runSteps(ctx, job.Options{
 		Steps: j.steps, Files: j.dst.loader.Files,
 		Source: &unitSource{rt: rt, dir: j.req.Dir, manifest: j.manifest, units: j.units}, Sink: j.dst.sink(),
-		Jobs: j.Jobs, ContinueOnError: j.req.ContinueOnError, ReduceError: j.dst.engine.Planner().ReduceError, OnEvent: onEvent,
+		Jobs: j.jobs, ContinueOnError: j.req.ContinueOnError, ReduceError: j.dst.engine.Planner().ReduceError, OnEvent: onEvent,
 	}, ErrRestoreFailed)
 	return &RestoreResult{
-		From: j.From, To: j.To, Jobs: j.Jobs, Steps: ran.Steps, Bytes: ran.Bytes,
+		From: j.From, To: j.To, Jobs: j.jobs, Steps: ran.Steps, Bytes: ran.Bytes,
 		Notices: append(slices.Clone(j.Notices), created...), Elapsed: rt.Clock().Now().Sub(start),
 	}, err
 }

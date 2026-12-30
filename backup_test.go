@@ -385,6 +385,40 @@ func TestRestore_VerifiesAgainBeforeRunning(t *testing.T) {
 	require.False(t, ok, "nothing was made")
 }
 
+// What the destination holds is looked at again too.
+func TestRun_ADestinationThatChanged(t *testing.T) {
+	t.Parallel()
+	s := newStack(t)
+	s.server.Put("shop", fakeengine.Shop())
+	s.server.Put("dst", fakeengine.NewDB())
+	ctx := context.Background()
+	s.backup(t, siphon.BackupRequest{From: s.target("dev", "shop"), Dir: "/b"})
+	mine := fakeengine.Shop()
+	mine.Tables["orders"].Rows = mine.Tables["orders"].Rows[:2]
+	untouched := func() {
+		dst, _ := s.server.Get("dst")
+		require.Len(t, dst.Tables["orders"].Rows, 2)
+	}
+
+	restore, err := s.client.PrepareRestore(ctx, siphon.RestoreRequest{Dir: "/b", To: s.target("dst", "dst")})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, restore.Close()) }()
+	transfer, err := s.client.PrepareTransfer(ctx, siphon.TransferRequest{
+		From: s.target("dev", "shop"), To: siphon.ToDatabase{Target: s.target("dst", "dst")}, RecoveryDir: "/r",
+	})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, transfer.Close()) }()
+	require.Nil(t, transfer.Recovery)
+
+	s.server.Put("dst", mine)
+	_, err = restore.Run(ctx, nil)
+	require.ErrorIs(t, err, siphon.ErrNotEmpty)
+	untouched()
+	_, err = transfer.Run(ctx, nil)
+	require.ErrorIs(t, err, siphon.ErrDestinationChanged)
+	untouched()
+}
+
 func TestRestore_Destinations(t *testing.T) {
 	t.Parallel()
 	s := newStack(t)
@@ -713,4 +747,25 @@ func TestTransfer_FailingAfterItsRecoveryBackup(t *testing.T) {
 	require.Equal(t, "/backups/r", result.Recovery.Dir)
 	_, err = s.client.VerifyBackup(ctx, result.Recovery.Dir)
 	require.NoError(t, err)
+}
+
+// A view that takes the place of a table replaces it, rows and all.
+func TestTransfer_RecoveryBackupOfATableAViewReplaces(t *testing.T) {
+	t.Parallel()
+	s := newStack(t)
+	s.server.Put("src", fakeengine.Shop())
+	old := fakeengine.NewDB()
+	old.Tables["order_totals"] = &fakeengine.Table{
+		Def: fakeengine.TableDef{Name: "order_totals", Columns: []engine.Column{{Name: "id", Type: "int"}}}, Rows: [][]string{{"1"}},
+	}
+	s.server.Put("dst", old)
+	ctx := context.Background()
+	job, err := s.client.PrepareTransfer(ctx, siphon.TransferRequest{
+		From: s.target("src", "src"), To: siphon.ToDatabase{Target: s.target("dst", "dst")}, RecoveryDir: "/r",
+	})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, job.Close()) }()
+	result, err := job.Run(ctx, nil)
+	require.NoError(t, err)
+	require.Equal(t, []engine.Object{{Name: "order_totals"}}, result.Recovery.Manifest.Tables)
 }

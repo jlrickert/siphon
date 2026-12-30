@@ -52,4 +52,9 @@ type Caps struct {
 	// routines and events (types, sequences, extensions) that move with
 	// routines.
 	Others bool
+	// TriggersOfTables: a trigger is part of its table. Its name is the
+	// table's own, so other tables may have one of the same name, and it
+	// moves only with its table. Without it a trigger is an object of the
+	// database, and can move alone.
+	TriggersOfTables bool
 }

@@ -2,6 +2,7 @@ package siphon
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -52,7 +53,7 @@ func TestRestoreUnits_Whole(t *testing.T) {
 	t.Parallel()
 	m := testManifest()
 	for _, sel := range []Selection{nil, Objects{}, Objects{Views: IncludeYes, Routines: IncludeYes}} {
-		units, err := restoreUnits(m, sel)
+		units, _, err := restoreUnits(m, sel)
 		require.NoError(t, err)
 		require.Equal(t, m.Units, units)
 	}
@@ -62,32 +63,32 @@ func TestRestoreUnits_Tables(t *testing.T) {
 	t.Parallel()
 	// Naming tables leaves out what belongs to no one table. The table
 	// called "events" is not the events.
-	units, err := restoreUnits(testManifest(), Objects{Tables: []string{"events", "ord*"}})
+	units, _, err := restoreUnits(testManifest(), Objects{Tables: []string{"events", "ord*"}})
 	require.NoError(t, err)
 	require.Equal(t, []string{
 		"schema events", "schema orders", "data events#1", "data events#2", "data orders", "triggers orders",
 	}, unitNames(units))
 
 	// A bare name matches in every schema, and a qualified one in its own.
-	units, err = restoreUnits(testManifest(), Objects{Tables: []string{"log"}})
+	units, _, err = restoreUnits(testManifest(), Objects{Tables: []string{"log"}})
 	require.NoError(t, err)
 	require.Equal(t, []string{"schema audit.log", "data audit.log"}, unitNames(units))
-	units, err = restoreUnits(testManifest(), Objects{Tables: []string{"audit.log"}})
+	units, _, err = restoreUnits(testManifest(), Objects{Tables: []string{"audit.log"}})
 	require.NoError(t, err)
 	require.Equal(t, []string{"schema audit.log", "data audit.log"}, unitNames(units))
 
 	// Excluding alone keeps the rest, kinds of object included.
-	units, err = restoreUnits(testManifest(), Objects{Exclude: []string{"events", "log"}})
+	units, _, err = restoreUnits(testManifest(), Objects{Exclude: []string{"events", "log"}})
 	require.NoError(t, err)
 	require.Equal(t, []string{
 		"schema customers", "schema orders", "data customers", "data orders", "triggers orders", "routines", "events", "views",
 	}, unitNames(units))
 
 	// Kinds asked for come with the tables; kinds refused go.
-	units, err = restoreUnits(testManifest(), Objects{Tables: []string{"orders"}, Views: IncludeYes, Triggers: IncludeNo})
+	units, _, err = restoreUnits(testManifest(), Objects{Tables: []string{"orders"}, Views: IncludeYes, Triggers: IncludeNo})
 	require.NoError(t, err)
 	require.Equal(t, []string{"schema orders", "data orders", "views"}, unitNames(units))
-	units, err = restoreUnits(testManifest(), Objects{Routines: IncludeNo, Events: IncludeNo, Views: IncludeNo})
+	units, _, err = restoreUnits(testManifest(), Objects{Routines: IncludeNo, Events: IncludeNo, Views: IncludeNo})
 	require.NoError(t, err)
 	require.Len(t, units, 10)
 }
@@ -95,38 +96,71 @@ func TestRestoreUnits_Tables(t *testing.T) {
 func TestRestoreUnits_Only(t *testing.T) {
 	t.Parallel()
 	// The table called "events" is not the events.
-	units, err := restoreUnits(testManifest(), Only{Kinds: []ObjectKind{KindViews, KindEvents}})
+	units, _, err := restoreUnits(testManifest(), Only{Kinds: []ObjectKind{KindViews, KindEvents}})
 	require.NoError(t, err)
 	require.Equal(t, []string{"events", "views"}, unitNames(units))
 
-	units, err = restoreUnits(testManifest(), Only{Kinds: []ObjectKind{KindTriggers}})
+	units, _, err = restoreUnits(testManifest(), Only{Kinds: []ObjectKind{KindTriggers}})
 	require.NoError(t, err)
 	require.Equal(t, []string{"triggers orders"}, unitNames(units))
 
-	_, err = restoreUnits(testManifest(), Only{Kinds: []ObjectKind{KindTriggers}, Exclude: []string{"orders"}})
+	_, _, err = restoreUnits(testManifest(), Only{Kinds: []ObjectKind{KindTriggers}, Exclude: []string{"orders"}})
 	require.ErrorIs(t, err, ErrNoSuchObject)
-	_, err = restoreUnits(testManifest(), Only{Kinds: []ObjectKind{KindViews}, Exclude: []string{"v"}})
+	_, _, err = restoreUnits(testManifest(), Only{Kinds: []ObjectKind{KindViews}, Exclude: []string{"v"}})
 	require.ErrorIs(t, err, ErrInvalidRequest)
-	_, err = restoreUnits(testManifest(), Only{Kinds: []ObjectKind{"planets"}})
+	_, _, err = restoreUnits(testManifest(), Only{Kinds: []ObjectKind{"planets"}})
 	require.ErrorIs(t, err, ErrInvalidRequest)
 
 	m := testManifest()
 	m.Units = m.Units[:len(m.Units)-1]
-	_, err = restoreUnits(m, Only{Kinds: []ObjectKind{KindViews}})
+	_, _, err = restoreUnits(m, Only{Kinds: []ObjectKind{KindViews}})
 	require.ErrorIs(t, err, ErrNoSuchObject)
 	require.ErrorContains(t, err, "nothing in the backup matches")
 }
 
+// Triggers on a view follow the views, and those on a table the backup does
+// not hold are kept unless they are excluded.
+func TestRestoreUnits_TriggersOfViews(t *testing.T) {
+	t.Parallel()
+	m := testManifest()
+	m.Units = append(m.Units, archive.Unit{Phase: "triggers", Covers: engine.Coverage{Kind: engine.CoverTriggers, Table: object("totals")}})
+	for _, tt := range []struct {
+		sel  Selection
+		want bool
+	}{
+		{Objects{Exclude: []string{"events"}}, true},
+		{Objects{Events: IncludeNo}, true},
+		{Objects{Tables: []string{"orders"}, Views: IncludeYes}, true},
+		{Objects{Tables: []string{"orders"}}, false},
+		{Objects{Views: IncludeNo}, false},
+		{Objects{Exclude: []string{"totals"}}, false},
+		{Objects{Triggers: IncludeNo}, false},
+	} {
+		units, _, err := restoreUnits(m, tt.sel)
+		require.NoError(t, err)
+		require.Equal(t, tt.want, slices.Contains(unitNames(units), "triggers totals"), "%+v", tt.sel)
+	}
+}
+
+func TestRestoreUnits_ExcludesNothing(t *testing.T) {
+	t.Parallel()
+	_, notices, err := restoreUnits(testManifest(), Objects{Exclude: []string{"events", "ordrs"}})
+	require.NoError(t, err)
+	require.Len(t, notices, 1)
+	require.Equal(t, NoticeExcludesNothing, notices[0].Code)
+	require.Equal(t, "ordrs", notices[0].Subject)
+}
+
 func TestRestoreUnits_Errors(t *testing.T) {
 	t.Parallel()
-	_, err := restoreUnits(testManifest(), Objects{Tables: []string{"nope"}})
+	_, _, err := restoreUnits(testManifest(), Objects{Tables: []string{"nope"}})
 	require.ErrorIs(t, err, ErrNoSuchObject)
 	require.ErrorContains(t, err, "the backup has no table matching nope")
-	_, err = restoreUnits(testManifest(), Objects{Tables: []string{"/(/"}})
+	_, _, err = restoreUnits(testManifest(), Objects{Tables: []string{"/(/"}})
 	require.ErrorIs(t, err, ErrInvalidRequest)
-	_, err = restoreUnits(testManifest(), Objects{Tables: []string{"orders"}, Exclude: []string{"orders"}})
+	_, _, err = restoreUnits(testManifest(), Objects{Tables: []string{"orders"}, Exclude: []string{"orders"}})
 	require.ErrorContains(t, err, "nothing in the backup matches")
-	_, err = restoreUnits(testManifest(), exactly{})
+	_, _, err = restoreUnits(testManifest(), exactly{})
 	require.ErrorIs(t, err, ErrInvalidRequest)
 }
 
@@ -137,14 +171,14 @@ func TestRestoreUnits_WholeOnly(t *testing.T) {
 	m := testManifest()
 	m.Units[0] = archive.Unit{Phase: "definitions", Covers: engine.Coverage{Kind: engine.CoverAll}}
 
-	units, err := restoreUnits(m, nil)
+	units, _, err := restoreUnits(m, nil)
 	require.NoError(t, err)
 	require.Equal(t, m.Units, units)
 	for _, sel := range []Selection{
 		Objects{Tables: []string{"orders"}}, Objects{Exclude: []string{"events"}}, Objects{Views: IncludeNo},
 		Only{Kinds: []ObjectKind{KindViews}},
 	} {
-		_, err = restoreUnits(m, sel)
+		_, _, err = restoreUnits(m, sel)
 		require.ErrorIs(t, err, ErrRestoreWhole, "%#v", sel)
 	}
 
@@ -152,7 +186,7 @@ func TestRestoreUnits_WholeOnly(t *testing.T) {
 		Engine: fakeengine.Kind, Snapshot: true, Tables: []engine.Object{{Name: "orders"}},
 		Units: []archive.Unit{{Phase: "snapshot", Covers: engine.Coverage{Kind: engine.CoverAll}}},
 	}
-	_, err = restoreUnits(snapshot, Objects{Tables: []string{"orders"}})
+	_, _, err = restoreUnits(snapshot, Objects{Tables: []string{"orders"}})
 	require.ErrorIs(t, err, ErrRestoreWhole)
 	require.ErrorContains(t, err, "is one snapshot")
 }

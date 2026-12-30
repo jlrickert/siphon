@@ -153,6 +153,9 @@ const (
 	NoticeRowsFiltered   = "rows-filtered"
 	NoticeNoTimeColumn   = "no-time-column"
 	NoticeLimitUnordered = "limit-unordered"
+	// NoticeExcludesNothing: a pattern to exclude matches nothing, so what
+	// it was meant to leave out may be taken.
+	NoticeExcludesNothing = "excludes-nothing"
 )
 
 // matcher is one compiled pattern.
@@ -231,6 +234,29 @@ func matchAny(matchers []*matcher, object engine.Object) bool {
 		}
 	}
 	return matched
+}
+
+// excludesNothing gives a notice for each pattern of a selection's Exclude
+// that matches none of objects. The patterns compile.
+func excludesNothing(patterns []string, objects []engine.Object) []engine.Notice {
+	var notices []engine.Notice
+	matchers, _ := compilePatterns(patterns)
+	for _, m := range matchers {
+		if !slices.ContainsFunc(objects, m.matches) {
+			notices = append(notices, engine.Notice{Code: NoticeExcludesNothing, Subject: m.pattern,
+				Text: fmt.Sprintf("%s is to be left out, and matches no table or view", m.pattern)})
+		}
+	}
+	return notices
+}
+
+// tablesAndViews names the tables and views of an inventory.
+func tablesAndViews(inv *engine.Inventory) []engine.Object {
+	objects := slices.Clone(inv.Views)
+	for _, table := range inv.Tables {
+		objects = append(objects, table.Object)
+	}
+	return objects
 }
 
 // checkSelection refuses a selection that says something impossible for

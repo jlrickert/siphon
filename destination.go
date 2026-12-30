@@ -64,7 +64,7 @@ func (c *Client) openDestination(ctx context.Context, sc *scope.Scope, e engine.
 	}
 	switch {
 	case !d.missing:
-		if d.inventory, err = d.session.Inventory(ctx, engine.InventoryOptions{}); err != nil {
+		if err := d.look(ctx); err != nil {
 			return nil, err
 		}
 	case !caps.CreateDatabase:
@@ -81,6 +81,16 @@ func (c *Client) openDestination(ctx context.Context, sc *scope.Scope, e engine.
 	}
 	d.tools.find(d.loader.Call)
 	return d, nil
+}
+
+// look reads what the database holds.
+func (d *destination) look(ctx context.Context) error {
+	inventory, err := d.session.Inventory(ctx, engine.InventoryOptions{})
+	if err != nil {
+		return err
+	}
+	d.inventory = inventory
+	return nil
 }
 
 // notices are what planning the load had to say.
@@ -113,6 +123,15 @@ func (d *destination) create(ctx context.Context, c *Client, sc *scope.Scope, li
 		return nil, nil
 	}
 	name := databaseName(d.target)
+	if d.server == nil {
+		// It was not there when it was looked for. A server refuses to make
+		// a database twice; opening a file would not.
+		if _, err := c.rt.Stat(d.target.Address.Path, true); err == nil {
+			return nil, fmt.Errorf("%w: %s did not exist, and does now", ErrDestinationChanged, name)
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+	}
 	notices := []engine.Notice{{
 		Code: NoticeCreatedDatabase, Subject: name, Text: fmt.Sprintf("created database %s on %s", name, d.target.Label()),
 	}}

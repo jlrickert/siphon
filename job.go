@@ -63,6 +63,17 @@ func (c *Client) runSteps(ctx context.Context, opts job.Options, failed error) (
 	return result, err
 }
 
+// cloneSteps copies steps for a caller to look at, or change, without
+// changing what runs.
+func cloneSteps(steps []engine.Step) []engine.Step {
+	steps = slices.Clone(steps)
+	for i := range steps {
+		dump := &steps[i].Dump
+		dump.Args, dump.Env, dump.Aliases = slices.Clone(dump.Args), slices.Clone(dump.Env), slices.Clone(dump.Aliases)
+	}
+	return steps
+}
+
 // addNotices appends the notices not given yet: both ends of a move may
 // miss the same program.
 func addNotices(notices []engine.Notice, more ...engine.Notice) []engine.Notice {

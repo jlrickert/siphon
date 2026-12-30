@@ -52,6 +52,10 @@ type Session interface {
 	// sequences, which views call which functions. Planning itself then
 	// touches no database.
 	Facts(ctx context.Context, spec Spec) (Facts, error)
+	// SameDatabase reports whether other, a session of the same engine, is on
+	// the very database this one is on, however each was reached: by another
+	// name of the host, a socket, or a tunnel.
+	SameDatabase(ctx context.Context, other Session) (bool, error)
 	// Databases lists the databases on the server the user can see,
 	// leaving out the server's own. ErrUnsupported without Caps.Servers.
 	Databases(ctx context.Context) ([]Database, error)

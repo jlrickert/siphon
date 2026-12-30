@@ -9,39 +9,49 @@ import (
 )
 
 // restoreUnits returns the units of m that sel keeps, in the order they
-// are restored.
-func restoreUnits(m *archive.Manifest, sel Selection) ([]archive.Unit, error) {
+// are restored, and what choosing them had to say.
+func restoreUnits(m *archive.Manifest, sel Selection) ([]archive.Unit, []engine.Notice, error) {
 	if err := checkSelection(sel, engine.ContentAll, Rows{}); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if wholeSelection(sel) {
-		return m.Units, nil
+		return m.Units, nil, nil
 	}
 	if m.WholeOnly() {
 		what := "keeps what it holds in a unit that belongs to all of it"
 		if m.Snapshot {
 			what = "is one snapshot"
 		}
-		return nil, fmt.Errorf("%w: the backup %s, as %s dumps it", ErrRestoreWhole, what, m.Engine)
+		return nil, nil, fmt.Errorf("%w: the backup %s, as %s dumps it", ErrRestoreWhole, what, m.Engine)
 	}
 	var keep func(engine.Coverage) bool
+	var exclude []string
 	var err error
 	switch s := sel.(type) {
 	case Objects:
+		exclude = s.Exclude
 		keep, err = keepObjects(s, m.Tables)
 	case Only:
+		exclude = s.Exclude
 		keep, err = keepOnly(s)
 	default:
 		err = fmt.Errorf("%w: a restore cannot take a selection %T", ErrInvalidRequest, sel)
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	units := slices.DeleteFunc(slices.Clone(m.Units), func(u archive.Unit) bool { return !keep(u.Covers) })
 	if len(units) == 0 {
-		return nil, fmt.Errorf("%w: nothing in the backup matches the selection", ErrNoSuchObject)
+		return nil, nil, fmt.Errorf("%w: nothing in the backup matches the selection", ErrNoSuchObject)
 	}
-	return units, nil
+	// The names a unit is known by: a view's only when it has triggers.
+	named := slices.Clone(m.Tables)
+	for _, unit := range m.Units {
+		if !unit.Covers.Table.IsZero() {
+			named = append(named, unit.Covers.Table)
+		}
+	}
+	return units, excludesNothing(exclude, named), nil
 }
 
 // keepObjects says which units s keeps of a backup that holds tables.
@@ -72,7 +82,12 @@ func keepObjects(s Objects, tables []engine.Object) (func(engine.Coverage) bool,
 			if s.Triggers == IncludeNo || covers.Table.IsZero() {
 				return whole(s.Triggers)
 			}
-			return chosen[covers.Table]
+			if in, isTable := chosen[covers.Table]; isTable {
+				return in
+			}
+			// On a view, whose triggers follow it, or on a table the backup
+			// does not hold.
+			return whole(s.Views) && !matchAny(exclude, covers.Table)
 		case engine.CoverViews:
 			return whole(s.Views)
 		case engine.CoverRoutines:

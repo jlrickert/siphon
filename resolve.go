@@ -18,7 +18,7 @@ func resolveSpec(inv *engine.Inventory, sel Selection, rows Rows, content engine
 	}
 	switch s := sel.(type) {
 	case Only:
-		return spec, nil, resolveOnly(&spec, inv, s, caps)
+		return spec, excludesNothing(s.Exclude, tablesAndViews(inv)), resolveOnly(&spec, inv, s, caps)
 	case exactly:
 		resolveExactly(&spec, inv, s, caps)
 		return spec, nil, nil
@@ -81,7 +81,7 @@ func resolveSpec(inv *engine.Inventory, sel Selection, rows Rows, content engine
 		}
 	}
 	notices, err := resolveRows(&spec, rows)
-	return spec, notices, err
+	return spec, append(excludesNothing(objects.Exclude, tablesAndViews(inv)), notices...), err
 }
 
 // resolveOnly fills spec for a selection that takes kinds of object and no
@@ -207,14 +207,21 @@ func resolveRows(spec *engine.Spec, rows Rows) ([]engine.Notice, error) {
 // exactly is a selection of particular objects, made inside the library for a
 // recovery backup. No caller can give one.
 type exactly struct {
-	tables, views    map[engine.Object]bool
+	tables, views map[engine.Object]bool
+	// triggers are taken besides those of the tables and views.
+	triggers         map[engine.Trigger]bool
 	routines, events bool
 }
 
 func (exactly) selection() {}
 
 func (e exactly) empty() bool {
-	return len(e.tables) == 0 && len(e.views) == 0 && !e.routines && !e.events
+	return len(e.tables)+len(e.views)+len(e.triggers) == 0 && !e.routines && !e.events
+}
+
+func (e exactly) equal(o exactly) bool {
+	return maps.Equal(e.tables, o.tables) && maps.Equal(e.views, o.views) && maps.Equal(e.triggers, o.triggers) &&
+		e.routines == o.routines && e.events == o.events
 }
 
 // resolveExactly fills spec with what e names of inv.
@@ -230,7 +237,7 @@ func resolveExactly(spec *engine.Spec, inv *engine.Inventory, e exactly, caps en
 		}
 	}
 	for _, trigger := range inv.Triggers {
-		if e.tables[trigger.Table] || e.views[trigger.Table] {
+		if e.tables[trigger.Table] || e.views[trigger.Table] || e.triggers[trigger] {
 			spec.Triggers = append(spec.Triggers, trigger)
 		}
 	}
