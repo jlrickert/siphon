@@ -43,6 +43,7 @@ func TestTarget_Label(t *testing.T) {
 	t.Parallel()
 	require.Equal(t, "prod", engine.Target{Name: "prod"}.Label())
 	require.Equal(t, "db:3306", engine.Target{Address: engine.Address{Host: "db", Port: 3306}}.Label())
+	require.Equal(t, "[::1]:3306", engine.Target{Address: engine.Address{Host: "::1", Port: 3306}}.Label())
 	require.Equal(t, "/data/app.db", engine.Target{Address: engine.Address{Path: "/data/app.db"}}.Label())
 }
 

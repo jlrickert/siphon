@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"net"
 	"path"
 	"strconv"
 )
@@ -66,7 +67,7 @@ func (a Address) String() string {
 	case a.Socket != "":
 		return a.Socket
 	case a.Port != 0:
-		return a.Host + ":" + strconv.Itoa(a.Port)
+		return net.JoinHostPort(a.Host, strconv.Itoa(a.Port))
 	}
 	return a.Host
 }

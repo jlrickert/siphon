@@ -47,7 +47,11 @@ what is in the tree.
 | Path | Holds |
 | --- | --- |
 | `engine/` | The contracts between the library and an engine: targets and links, sessions and planners, the move model. No behaviour. |
+| `connect/` | The connector that goes to a target itself, and runs its password command. |
 | `internal/enginekit/` | What the engines share: row filters as SQL, key ranges, running a statement. |
+| `internal/{job,proc}/` | Running a plan's steps, and the client programs they name. |
+| `internal/{pool,scope}/` | A bounded worker pool; closing what an operation opened, in reverse. |
+| `internal/fakeengine/` | A whole engine for unit tests, server and file kinds, whose dump and load tools are real processes. |
 | `cmd/siphon/` | The binary: builds the runtime and calls `cli.Run`. |
 | `internal/cli/` | The commands. |
 | `internal/outdated/` | The program behind `mise run outdated`. |
