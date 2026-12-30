@@ -46,6 +46,8 @@ what is in the tree.
 
 | Path | Holds |
 | --- | --- |
+| `engine/` | The contracts between the library and an engine: targets and links, sessions and planners, the move model. No behaviour. |
+| `internal/enginekit/` | What the engines share: row filters as SQL, key ranges, running a statement. |
 | `cmd/siphon/` | The binary: builds the runtime and calls `cli.Run`. |
 | `internal/cli/` | The commands. |
 | `internal/outdated/` | The program behind `mise run outdated`. |
