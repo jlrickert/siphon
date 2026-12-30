@@ -50,6 +50,7 @@ what is in the tree.
 | `engine/` | The contracts between the library and an engine: targets and links, sessions and planners, the move model. No behaviour. |
 | `archive/` | The backup format: a directory of compressed files, one per step, and a manifest; and all compression. |
 | `connect/` | The connector that goes to a target itself, and runs its password command. |
+| `login/` | Logs in to a MariaDB or PostgreSQL server for a client that holds no password: `Serve` on a listener. |
 | `engine/sqlite/` | SQLite: the Go driver, and the `sqlite3` shell to dump and load. |
 | `engine/mariadb/` | MariaDB: the Go driver, and `mariadb-dump` into `mariadb`. |
 | `engine/postgres/` | PostgreSQL: the pgx driver, and `pg_dump` and `psql` into `psql`. |
