@@ -3,6 +3,7 @@
 package mariadb_test
 
 import (
+	"context"
 	"net"
 	"os/exec"
 	"testing"
@@ -86,15 +87,15 @@ func TestSession_QueryReadOnly(t *testing.T) {
 func TestSession_ReadsNoMoreThanAsked(t *testing.T) {
 	t.Parallel()
 	s := session(t, src.Target(src.Database(t, "db")))
-	ctx := stacktest.Context(t)
-	start := time.Now()
-	for range 3 {
+	ctx, cancel := context.WithTimeout(stacktest.Context(t), 20*time.Second)
+	defer cancel()
+	// More than a few times: what would read the rest is a race.
+	for range 50 {
 		result, err := s.Query(ctx, "SELECT seq FROM seq_1_to_2000000000", engine.QueryOptions{ReadOnly: true, MaxRows: 2})
 		require.NoError(t, err)
 		require.True(t, result.Truncated)
 		require.Len(t, result.Rows, 2)
 	}
-	require.Less(t, time.Since(start), 20*time.Second)
 	result, err := s.Query(ctx, "SELECT @@session.transaction_read_only", engine.QueryOptions{})
 	require.NoError(t, err)
 	require.Equal(t, "0", result.Rows[0][0])

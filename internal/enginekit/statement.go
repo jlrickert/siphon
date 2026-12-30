@@ -17,11 +17,13 @@ type Statements interface {
 // RunStatement runs one statement on db as opts says, and writes each value
 // it returns with text.
 //
-// A driver reads what is left of a result when it is closed, which for a
-// large table is all of it. So when a ReadOnly statement has more than
-// MaxRows rows its context is cancelled first, and the driver drops the
-// connection: db is not to be used again after a Truncated result.
-func RunStatement(ctx context.Context, db Statements, statement string, opts engine.QueryOptions, text func(any) string) (*engine.QueryResult, error) {
+// A driver for a server reads what is left of a result when it is closed, which
+// for a large table is all of it. So when a ReadOnly statement has more than
+// MaxRows rows, abandon is called first, to end the connection: db is not to be
+// used again after a Truncated result. Cancelling the context would not do: the
+// driver may see that the result is closed before it sees that. A driver that
+// reads nothing more needs no abandon (nil).
+func RunStatement(ctx context.Context, db Statements, statement string, opts engine.QueryOptions, text func(any) string, abandon func()) (*engine.QueryResult, error) {
 	if opts.Write {
 		done, err := db.ExecContext(ctx, statement)
 		if err != nil {
@@ -34,8 +36,6 @@ func RunStatement(ctx context.Context, db Statements, statement string, opts eng
 		return result, nil
 	}
 
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	rows, err := db.QueryContext(ctx, statement)
 	if err != nil {
 		return nil, err
@@ -54,8 +54,8 @@ func RunStatement(ctx context.Context, db Statements, statement string, opts eng
 	for rows.Next() {
 		if opts.MaxRows > 0 && len(result.Rows) == opts.MaxRows {
 			result.Truncated = true
-			if opts.ReadOnly {
-				cancel()
+			if opts.ReadOnly && abandon != nil {
+				abandon()
 				return result, nil
 			}
 			break

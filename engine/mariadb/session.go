@@ -92,7 +92,7 @@ func (s *session) Query(ctx context.Context, statement string, opts engine.Query
 	}
 	defer func() { _ = conn.Close() }()
 	if !opts.ReadOnly {
-		result, err := enginekit.RunStatement(ctx, conn, statement, opts, text)
+		result, err := enginekit.RunStatement(ctx, conn, statement, opts, text, nil)
 		if err != nil {
 			return nil, fmt.Errorf("mariadb: %w", err)
 		}
@@ -116,7 +116,9 @@ func (s *session) Query(ctx context.Context, statement string, opts engine.Query
 		return nil, fmt.Errorf("mariadb: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	result, err := enginekit.RunStatement(ctx, tx, statement, opts, text)
+	result, err := enginekit.RunStatement(ctx, tx, statement, opts, text, func() {
+		_ = conn.Raw(func(c any) error { return c.(driver.Conn).Close() })
+	})
 	if err != nil {
 		return nil, fmt.Errorf("mariadb: %w", err)
 	}

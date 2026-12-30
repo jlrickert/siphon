@@ -187,7 +187,7 @@ func (s *session) Query(ctx context.Context, statement string, opts engine.Query
 		return nil, errors.New("sqlite: one statement at a time: this holds several")
 	}
 	if !opts.ReadOnly {
-		result, err := enginekit.RunStatement(ctx, s.db, statement, opts, text)
+		result, err := enginekit.RunStatement(ctx, s.db, statement, opts, text, nil)
 		if err != nil {
 			return nil, fmt.Errorf("sqlite: %w", err)
 		}
@@ -207,7 +207,7 @@ func (s *session) Query(ctx context.Context, statement string, opts engine.Query
 	if err := conn.Raw(denyAttach); err != nil {
 		return nil, fmt.Errorf("sqlite: making the connection read-only: %w", err)
 	}
-	result, err := enginekit.RunStatement(ctx, conn, statement, opts, text)
+	result, err := enginekit.RunStatement(ctx, conn, statement, opts, text, nil)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: %w", err)
 	}
