@@ -64,6 +64,7 @@ what is in the tree.
 | `internal/stacktest/` | What tests on the stack share: its servers, and databases of a test's own on them. |
 | `cmd/siphon/` | The binary: builds the runtime and calls `cli.Run`. |
 | `internal/cli/` | The commands. |
+| `internal/config/` | The configuration file: its tiers, checks, edits, and what a reference to a database resolves to. |
 | `internal/outdated/` | The program behind `mise run outdated`. |
 | `stack/`, `fixtures/<engine>/` | The development stack ([stack/README.md](stack/README.md)) and its data. |
 
