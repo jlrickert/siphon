@@ -354,8 +354,8 @@ func TestPostgres_TLSWhenTheServerHasIt(t *testing.T) {
 			out, err := tool(t, nil, "psql", "-X", "-At", "-c",
 				"SELECT current_setting('ssl') = 'on', ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()", pgTarget(socket, "shop"))
 			require.NoError(t, err)
-			has, used, _ := strings.Cut(strings.TrimSpace(out), "|")
-			require.Equal(t, has, used, "the server has TLS (%s) and the proxy used it (%s)", has, used)
+			want := map[string]string{"pg-src": "t|t\n", "pg-dst": "f|f\n"}
+			require.Equal(t, want[server.name], out, "whether the server has TLS, and whether the proxy used it")
 			require.Empty(t, failures())
 		})
 	}

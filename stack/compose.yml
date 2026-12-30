@@ -43,8 +43,14 @@ services:
     environment: *maria-env
     healthcheck: *maria-health
 
+  # With TLS, by the image's own self-signed certificate; pg-dst has none, so
+  # both ways to a server are tested.
   pg-src:
     image: postgres:19
+    command: >-
+      postgres -c ssl=on
+      -c ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem
+      -c ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key
     environment: *pg-env
     healthcheck: *pg-health
 
