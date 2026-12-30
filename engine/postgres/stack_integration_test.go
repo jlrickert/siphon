@@ -206,6 +206,134 @@ func TestTransfer_FilteredRowsLeaveForeignKeysUnchecked(t *testing.T) {
 	require.EqualValues(t, 1, number(t, dst, "SELECT is_called::int FROM orders_id_seq"))
 }
 
+// foreignKeys is the foreign keys of a database, and whether each has been
+// checked.
+func foreignKeys(t *testing.T, on engine.Target) map[string]bool {
+	t.Helper()
+	keys := map[string]bool{}
+	for _, row := range rows(t, adminConn(t, on.Address.Host, on.Database), "(SELECT conname::text, convalidated::text FROM pg_constraint WHERE contype = 'f') k") {
+		keys[row[0]] = row[1] == "true"
+	}
+	return keys
+}
+
+// A key to a table that is left out must not cost the tables that move
+// their primary keys, their indexes and the keys between them.
+func TestTransfer_KeysToTablesLeftOut(t *testing.T) {
+	t.Parallel()
+	src := newDatabase(t, srcHost, conformance.Name(t, "src"), "shop")
+	ctx := testContext(t, 5*time.Minute)
+	_, err := adminConn(t, srcHost, src.Database).Exec(ctx, `
+		COMMENT ON CONSTRAINT orders_customer_id_fkey ON orders IS 'who;
+it''s for';
+		CREATE SCHEMA audit;
+		CREATE TABLE audit."Log. Entries" (id int PRIMARY KEY, day int, customer int CONSTRAINT "odd ""key""" REFERENCES customers);
+		INSERT INTO audit."Log. Entries" VALUES (1, 1, 1);
+		CREATE TABLE visits (day int, customer int CONSTRAINT visits_customer REFERENCES customers) PARTITION BY RANGE (day);
+		CREATE TABLE visits_1 PARTITION OF visits FOR VALUES FROM (0) TO (10);
+		INSERT INTO visits VALUES (1, 1)`)
+	require.NoError(t, err)
+	client := newClient(t)
+	inside := map[string]bool{"order_items_order_id_fkey": true, "order_items_product_id_fkey": true}
+	with := func(validated bool, outside ...string) map[string]bool {
+		keys := map[string]bool{}
+		for name := range inside {
+			keys[name] = true
+		}
+		for _, name := range outside {
+			keys[name] = validated
+		}
+		return keys
+	}
+	moved := []string{"products", "orders", "order_items", `audit."Log. Entries"`, "visits"}
+	check := func(t *testing.T, dst engine.Target, want map[string]bool) {
+		t.Helper()
+		requireSame(t, src, dst, moved...)
+		got := foreignKeys(t, dst)
+		for name := range got {
+			// A partitioned table's key has one of its own for a partition,
+			// by a name that depends on the server's version.
+			if strings.HasPrefix(name, "visits_") && name != "visits_customer" {
+				delete(got, name)
+			}
+		}
+		require.Equal(t, want, got)
+		require.EqualValues(t, 4, number(t, dst, `SELECT count(*) FROM pg_constraint WHERE contype = 'p'
+			AND conrelid IN ('products'::regclass, 'orders'::regclass, 'order_items'::regclass, 'audit."Log. Entries"'::regclass)`))
+		require.EqualValues(t, 1, number(t, dst, "SELECT count(*) FROM pg_class WHERE relname = 'ix_orders_created_at'"))
+	}
+	left := siphon.Objects{Exclude: []string{"customers"}}
+	all := []string{"orders_customer_id_fkey", `odd "key"`, "visits_customer"}
+	comments := "SELECT count(*) FROM pg_description WHERE classoid = 'pg_constraint'::regclass AND description LIKE 'who;%'"
+
+	for name, read := range map[string]engine.Read{"tables": nil, "snapshot": engine.Snapshot{}} {
+		t.Run("missing/"+name, func(t *testing.T) {
+			dst := newDatabase(t, dstHost, conformance.Name(t, "dst"))
+			req := siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst}, Selection: left, Read: read}
+			result := transfer(t, client, req)
+			require.Contains(t, codes(result.Notices), postgres.NoticeKeysOutside)
+			check(t, dst, inside)
+			require.Zero(t, number(t, dst, comments))
+			// Again, over itself.
+			transfer(t, client, req)
+			check(t, dst, inside)
+		})
+	}
+
+	// The destination has the table, with the rows, with others, or in a
+	// shape the key cannot point at.
+	for name, c := range map[string]struct {
+		change string
+		want   map[string]bool
+	}{
+		"same rows":  {want: with(true, all...)},
+		"other rows": {change: "DELETE FROM customers WHERE id = 1", want: with(false, "orders_customer_id_fkey", `odd "key"`)},
+		"no key":     {change: "ALTER TABLE customers DROP CONSTRAINT customers_pkey CASCADE", want: inside},
+		"no column":  {change: "ALTER TABLE customers DROP COLUMN id CASCADE", want: inside},
+		"a view":     {change: "ALTER TABLE customers RENAME TO people; CREATE VIEW customers AS SELECT * FROM people", want: inside},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dst := newDatabase(t, dstHost, conformance.Name(t, "dst"))
+			transfer(t, client, siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst}, Selection: siphon.Objects{Tables: []string{"customers"}}})
+			_, err := adminConn(t, dstHost, dst.Database).Exec(ctx, c.change)
+			require.NoError(t, err)
+			transfer(t, client, siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst}, Selection: left})
+			if name == "other rows" && number(t, dst, "SELECT current_setting('server_version_num')::int / 10000") >= 18 {
+				c.want = with(false, all...)
+			}
+			check(t, dst, c.want)
+			require.EqualValues(t, len(c.want) > len(inside), number(t, dst, comments) == 1)
+		})
+	}
+
+	t.Run("filtered rows", func(t *testing.T) {
+		dst := newDatabase(t, dstHost, conformance.Name(t, "dst"))
+		transfer(t, client, siphon.TransferRequest{
+			From: src, To: siphon.ToDatabase{Target: dst},
+			Selection: siphon.Objects{Exclude: []string{"customers", "visits*"}},
+			Rows:      siphon.Rows{Where: map[string]string{"orders": "id > 200"}},
+		})
+		require.Equal(t, map[string]bool{"order_items_order_id_fkey": false, "order_items_product_id_fkey": false}, foreignKeys(t, dst))
+	})
+
+	t.Run("backup", func(t *testing.T) {
+		dst := newDatabase(t, dstHost, conformance.Name(t, "dst"))
+		dir := "/backups/keys"
+		backup, err := client.PrepareBackup(ctx, siphon.BackupRequest{From: src, Dir: dir, Selection: left})
+		require.NoError(t, err)
+		_, err = backup.Run(ctx, nil)
+		require.NoError(t, err)
+		require.NoError(t, backup.Close())
+		require.Contains(t, codes(backup.Notices), postgres.NoticeKeysOutside)
+		restore, err := client.PrepareRestore(ctx, siphon.RestoreRequest{Dir: dir, To: dst})
+		require.NoError(t, err)
+		defer func() { require.NoError(t, restore.Close()) }()
+		_, err = restore.Run(ctx, nil)
+		require.NoError(t, err)
+		check(t, dst, inside)
+	})
+}
+
 func TestTransfer_ARowFilterCannotWriteTheSource(t *testing.T) {
 	t.Parallel()
 	src := newDatabase(t, srcHost, conformance.Name(t, "src"), "shop")

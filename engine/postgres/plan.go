@@ -61,6 +61,7 @@ const (
 // The codes of the notices a plan gives.
 const (
 	NoticeKeysNotValid   = "keys-not-valid"
+	NoticeKeysOutside    = "keys-outside"
 	NoticeTriggersFire   = "triggers-fire"
 	NoticeTriggersKept   = "triggers-kept"
 	NoticeForeignKeyLoop = "foreign-key-cycle"
@@ -116,7 +117,14 @@ func (Planner) Loader(dst engine.ToolAccess) (*engine.Loader, error) {
 }
 
 // Rewrite returns the stream rewrite id names.
-func (Planner) Rewrite(id engine.RewriteID) (engine.Rewrite, error) {
+func (pl Planner) Rewrite(id engine.RewriteID) (engine.Rewrite, error) {
+	if name, keys, ok := strings.Cut(string(id), outsideMark); ok {
+		rewrite, err := pl.Rewrite(engine.RewriteID(name))
+		if err != nil {
+			return nil, err
+		}
+		return guarded(rewrite, keys)
+	}
 	switch id {
 	case RewriteFixHeader:
 		return fixHeader, nil
@@ -347,6 +355,27 @@ func (p *plan) warnTriggers() {
 	}
 }
 
+// warnOutside says so when tables of the move have foreign keys to tables
+// that it does not take.
+func (p *plan) warnOutside() {
+	if len(p.facts.Outside) == 0 {
+		return
+	}
+	var tables, keys []string
+	for _, key := range p.facts.Outside {
+		if to := key.To.String(); !slices.Contains(tables, to) {
+			tables = append(tables, to)
+		}
+		if pair := key.Table.String() + " to " + key.To.String(); !slices.Contains(keys, pair) {
+			keys = append(keys, pair)
+		}
+	}
+	slices.Sort(tables)
+	p.notice(NoticeKeysOutside, strings.Join(tables, ", "),
+		"foreign keys point at tables that are not moved; they are left out where the destination has no table that fits, and created NOT VALID where its rows do not fit: %s",
+		strings.Join(keys, ", "))
+}
+
 func (p *plan) filtersRows() bool {
 	for _, work := range p.spec.Tables {
 		if !work.Filter.IsZero() {
@@ -423,6 +452,11 @@ func (p *plan) phases() error {
 			p.notice(NoticeKeysNotValid, "",
 				"rows are filtered, so foreign keys are created NOT VALID: they hold for rows written from now on, and the rows loaded were not checked")
 		}
+		rewrite, err := guarding(rewrite, p.facts.Outside)
+		if err != nil {
+			return err
+		}
+		p.warnOutside()
 		p.add(engine.Step{
 			Phase: PhasePostData, Covers: all, Rewrite: rewrite,
 			Dump: p.dump(append([]string{"--section=post-data"}, selectors...)...),
@@ -599,8 +633,16 @@ func (p *plan) snapshot() error {
 	default:
 		options = []string{"--data-only"}
 	}
+	rewrite := p.rowsRewrite()
+	if spec.Content.Structure() {
+		var err error
+		if rewrite, err = guarding(rewrite, p.facts.Outside); err != nil {
+			return err
+		}
+		p.warnOutside()
+	}
 	step := engine.Step{
-		Phase: PhaseSnapshot, Covers: all, Rewrite: p.rowsRewrite(), Estimate: bytes,
+		Phase: PhaseSnapshot, Covers: all, Rewrite: rewrite, Estimate: bytes,
 		Dump: p.dump(append(options, selectors...)...),
 	}
 	if spec.Content == engine.ContentDataReplace && len(spec.Tables) > 0 {

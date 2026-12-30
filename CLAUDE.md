@@ -92,7 +92,7 @@ and a password agent for all three engines. It is there to read.
 | `archive/` | The backup format: `Manifest` (format 2) and its `Unit`s with their `engine.Coverage`, `Create`, `CreateUnit`, `WriteManifest`, `ReadManifest`, `OpenUnit`, `Verify`, `List`, `Extract`, and `Compression`, the one place siphon compresses (a dump into a `.gz` or `.zst` file too). |
 | `engine/sqlite/` | The SQLite engine (`New()`): a session on the file through `modernc.org/sqlite` (`sqlite.go`), one statement at a time by SQLite's own rule (`countStatements`, `query.go`), and the pure planner over the `sqlite3` shell (`planner.go`), with `Facts` gathered first. |
 | `engine/filter.go`, `chunk.go`, `excerpt.go` | Helpers engines share: `RowFilter.Render` and `SelectTail` (a `Rows` filter as SQL in an engine's `FilterSyntax`), `SplitRange` (key ranges for chunks, at most `MaxChunks`), `Excerpt` (a tool's error cut down). |
-| `engine/postgres/` | The PostgreSQL engine (`New()`): `Session` on pgx over a link (`postgres.go`, `session.go`), `Facts` (`facts.go`), the pure `Planner` (`plan.go`: pg_dump and psql calls, `Loader`, `ReduceError`) and its stream rewrites (`dump.go`: `fixHeader`, `keepDrops`, `uncheckKeys`, `keepSearchPath`). |
+| `engine/postgres/` | The PostgreSQL engine (`New()`): `Session` on pgx over a link (`postgres.go`, `session.go`), `Facts` (`facts.go`), the pure `Planner` (`plan.go`: pg_dump and psql calls, `Loader`, `ReduceError`) and its stream rewrites (`dump.go`: `fixHeader`, `keepDrops`, `uncheckKeys`, `keepSearchPath`; `outside.go`: `keyGuard`). |
 | `proc/` | Running client programs: `Find` (a target's override, else the injected `LookFunc`; by the tool's name, then its aliases), `Prepare` (a `ToolCall` with `{file:...}` refs made paths), `Pipe.Run` (source into sink, through an optional rewrite, counting bytes), `Output`, `ToolError` (program, exit, stderr tail). |
 | `connect/` | `Direct(rt, hopper)`: the connector that dials a target itself, over TCP, a unix socket, or an SSH hop, and runs a `password_command` (once per connector, by its argv). It refuses an agent `Secret` (`ErrNeedsAgent`). |
 | `internal/job/` | Runs a plan's steps (`Run`): parallel groups on a pool, largest first, a failed table's later steps skipped, cleanups always run, progress events on the runtime's clock, plan files written private. |
@@ -376,7 +376,8 @@ filters when it is partial. Things to keep true:
   blocking writers, so a lock would change nothing and is refused.
 - The planner is pure; `Session.Facts` gathers what it needs: what a move
   with `Others` leaves out, key ranges, generated columns, owned
-  sequences, foreign keys between the chosen tables, and their triggers.
+  sequences, foreign keys between the chosen tables and from them to
+  others, and their triggers.
 - Phases: `drop`, `pre-data`, `data`, `post-data` (and `clear`,
   `snapshot`). The definitions are one `pg_dump` per section for the whole
   selection (`Covers` `CoverAll`): only pg_dump knows an order they load
@@ -409,6 +410,14 @@ filters when it is partial. Things to keep true:
   switch the session back and write.
 - When rows are filtered, `post-data` adds foreign keys `NOT VALID`
   (`uncheckKeys`), with a notice (`keys-not-valid`).
+- A foreign key from a table that moves to one that does not
+  (`Facts.Outside`) must not fail `post-data`, whose one transaction holds
+  the primary keys and indexes too. The step's rewrite, or a snapshot's,
+  puts its statement in a `DO` block (`keyGuard`), so the destination
+  decides: the key is left out where it has no table that fits, and added
+  `NOT VALID` where the rows do not. The notice is `keys-outside`. The
+  rewrite's name carries the keys (`guarding`). Keys between tables that
+  move are not guarded: one that fails is an error.
 - Rows alone (no structure) load into the destination's tables with its
   keys and triggers in force: serial, in foreign-key order
   (`internal/topo`, a circle keeps the given order with a notice), never

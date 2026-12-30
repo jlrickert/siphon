@@ -30,6 +30,9 @@ type Facts struct {
 	// spec its foreign keys point at: the order rows load in when the
 	// destination's keys are in force.
 	References map[string][]string
+	// Outside are the foreign keys of the spec's tables to tables that are
+	// not in it.
+	Outside []OutsideKey
 	// Triggers are the source's triggers on the spec's tables, which are
 	// moved with their tables whether asked for or not, and which fire for
 	// every row loaded when the destination has them too.
@@ -122,6 +125,13 @@ func (s *Session) Facts(ctx context.Context, spec engine.Spec) (engine.Facts, er
 			if chosen[trigger.Table] {
 				facts.Triggers = append(facts.Triggers, trigger)
 			}
+		}
+	}
+
+	if spec.Content.Structure() && len(spec.Tables) > 0 {
+		var err error
+		if facts.Outside, err = s.outsideKeys(ctx, chosen); err != nil {
+			return nil, err
 		}
 	}
 
@@ -241,4 +251,34 @@ func (s *Session) references(ctx context.Context, chosen map[string]bool) (map[s
 		return nil, fmt.Errorf("postgresql: listing foreign keys: %w", err)
 	}
 	return refers, nil
+}
+
+// outsideKeys lists the foreign keys of the tables chosen to tables that
+// are not. Those that a partitioned table's keys make for its partitions
+// (conparentid) are not in a dump.
+func (s *Session) outsideKeys(ctx context.Context, chosen map[string]bool) ([]OutsideKey, error) {
+	var keys []OutsideKey
+	err := s.each(ctx, `
+		SELECT k.conname, cn.nspname, c.relname, pn.nspname, p.relname
+		FROM pg_constraint k
+		JOIN pg_class c ON c.oid = k.conrelid
+		JOIN pg_namespace cn ON cn.oid = c.relnamespace
+		JOIN pg_class p ON p.oid = k.confrelid
+		JOIN pg_namespace pn ON pn.oid = p.relnamespace
+		WHERE k.contype = 'f' AND k.conparentid = 0
+		ORDER BY cn.nspname, c.relname, k.conname`, func(rows pgx.Rows) error {
+		var name, childSchema, child, parentSchema, parent string
+		if err := rows.Scan(&name, &childSchema, &child, &parentSchema, &parent); err != nil {
+			return err
+		}
+		from, to := object(childSchema, child), object(parentSchema, parent)
+		if chosen[from.String()] && !chosen[to.String()] {
+			keys = append(keys, OutsideKey{Name: name, Table: from, To: to})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("postgresql: listing foreign keys: %w", err)
+	}
+	return keys, nil
 }
