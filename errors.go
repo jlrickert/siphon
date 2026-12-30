@@ -39,6 +39,10 @@ var (
 	// move was prepared, so what was found then, and shown, no longer holds.
 	// Nothing was written.
 	ErrDestinationChanged = errors.New("the destination changed after the move was prepared")
+	// ErrPartLeftOut: a table would be replaced at the destination while a
+	// partition or child it has there is not in the move, and would be lost
+	// with it. The message names both, which the caller may not have.
+	ErrPartLeftOut = errors.New("part of a table that is replaced is left out")
 	// ErrNoSuchObject: a selection names a table or view the source does
 	// not have, or a move of rows a table the destination does not have.
 	ErrNoSuchObject = errors.New("no such object")

@@ -30,7 +30,7 @@ type Selection interface{ selection() }
 //
 // A table comes with its partitions and the tables that inherit from it,
 // unless Exclude names them. One of those left out of a table that is
-// replaced is ErrInvalidRequest where the destination has it: it would go
+// replaced is ErrPartLeftOut where the destination has it: it would go
 // with the table.
 type Objects struct {
 	Tables  []string

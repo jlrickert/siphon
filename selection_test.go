@@ -521,12 +521,12 @@ func TestRequireWhole(t *testing.T) {
 	// Nothing at the source says that it is part of the table there.
 	for _, content := range []engine.Content{engine.ContentAll, engine.ContentDataReplace} {
 		err := move(content, part)
-		require.ErrorIs(t, err, ErrInvalidRequest)
+		require.ErrorIs(t, err, ErrPartLeftOut)
 		require.NotContains(t, err.Error(), "only rows")
 	}
 	require.NoError(t, move(engine.ContentAll), "one that only the destination has is replaced with it")
 
-	require.ErrorIs(t, d.requireHeld([]engine.Object{ev.Object}), ErrInvalidRequest)
+	require.ErrorIs(t, d.requireHeld([]engine.Object{ev.Object}), ErrPartLeftOut)
 	require.NoError(t, d.requireHeld([]engine.Object{ev.Object, part.Object}))
 	require.NoError(t, d.requireHeld([]engine.Object{part.Object}))
 }

@@ -33,6 +33,7 @@ const (
 	CodeReadOnly           Code = "read-only"
 	CodeSameDatabase       Code = "same-database"
 	CodeDestinationChanged Code = "destination-changed"
+	CodePartLeftOut        Code = "part-left-out"
 	CodeNoSuchObject       Code = "no-such-object"
 	CodeNotEmpty           Code = "not-empty"
 	CodeRestoreWhole       Code = "restore-whole"
@@ -74,6 +75,7 @@ var codes = []struct {
 	{siphon.ErrReadOnly, CodeReadOnly},
 	{siphon.ErrSameDatabase, CodeSameDatabase},
 	{siphon.ErrDestinationChanged, CodeDestinationChanged},
+	{siphon.ErrPartLeftOut, CodePartLeftOut},
 	{siphon.ErrNoSuchObject, CodeNoSuchObject},
 	{siphon.ErrBackupExists, CodeBackupExists},
 	{siphon.ErrNotEmpty, CodeNotEmpty},

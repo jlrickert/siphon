@@ -195,10 +195,10 @@ func (d *destination) requireWhole(spec engine.Spec, held *engine.Inventory) err
 			case !moved[parent], known && !spec.Content.Structure():
 			case known:
 				return fmt.Errorf("%w: %s is left out, but it is part of %s, which is replaced; leave that out too, or move only rows",
-					ErrInvalidRequest, table.Object, parent)
+					ErrPartLeftOut, table.Object, parent)
 			default:
 				return fmt.Errorf("%w: %s is left out, but at %s it is part of %s, which is replaced; leave that out too",
-					ErrInvalidRequest, table.Object, d.target.Label(), parent)
+					ErrPartLeftOut, table.Object, d.target.Label(), parent)
 			}
 		}
 	}
@@ -216,7 +216,7 @@ func (d *destination) requireHeld(restored []engine.Object) error {
 		for _, parent := range table.Parents {
 			if slices.Contains(restored, parent) {
 				return fmt.Errorf("%w: %s at %s is part of %s, which is replaced, and the restore does not bring it back; detach or drop it first",
-					ErrInvalidRequest, table.Object, d.target.Label(), parent)
+					ErrPartLeftOut, table.Object, d.target.Label(), parent)
 			}
 		}
 	}

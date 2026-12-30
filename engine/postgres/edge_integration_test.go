@@ -77,7 +77,7 @@ func TestTransfer_PartitionsOfAChosenTable(t *testing.T) {
 		src, dst := pair(t, partitioned, older)
 		req := siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst}, Selection: siphon.Objects{Exclude: []string{"ev_2"}}}
 		_, err := client.PrepareTransfer(stacktest.Context(t), req)
-		require.ErrorIs(t, err, siphon.ErrInvalidRequest)
+		require.ErrorIs(t, err, siphon.ErrPartLeftOut)
 		require.ErrorContains(t, err, "ev_2 is left out")
 		// Where there is no such partition nothing is lost.
 		req.To = siphon.ToDatabase{Target: newDatabase(t, pgDst, "empty")}
@@ -94,7 +94,7 @@ func TestTransfer_PartitionsOfAChosenTable(t *testing.T) {
 		src, dst := pair(t, partitioned+"ALTER TABLE ev DETACH PARTITION ev_2;", older)
 		_, err := client.PrepareTransfer(stacktest.Context(t), siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst},
 			Content: engine.ContentDataReplace, Selection: siphon.Objects{Tables: []string{"ev"}}})
-		require.ErrorIs(t, err, siphon.ErrInvalidRequest)
+		require.ErrorIs(t, err, siphon.ErrPartLeftOut)
 		require.ErrorContains(t, err, "ev_2 is left out")
 	})
 	t.Run("a forced restore without a partition", func(t *testing.T) {
@@ -108,7 +108,7 @@ func TestTransfer_PartitionsOfAChosenTable(t *testing.T) {
 		require.NoError(t, err)
 		req := siphon.RestoreRequest{Dir: dir, To: dst, Force: true}
 		_, err = client.PrepareRestore(stacktest.Context(t), req)
-		require.ErrorIs(t, err, siphon.ErrInvalidRequest)
+		require.ErrorIs(t, err, siphon.ErrPartLeftOut)
 		require.ErrorContains(t, err, "ev_2")
 
 		execute(t, dst, "ALTER TABLE ev DETACH PARTITION ev_2")
