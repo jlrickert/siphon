@@ -1,0 +1,119 @@
+//go:build integration
+
+// Package stacktest is what the tests on the development stack share: how
+// its servers are reached, and databases of a test's own on them. The tests
+// run in the stack's tools container (stack/stack.sh run).
+//
+// A test makes the databases it writes to, named after it
+// (conformance.Name), and they are dropped when it ends. The shop that
+// `mise run seed` loads is only read.
+package stacktest
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"testing"
+	"time"
+
+	"github.com/jlrickert/cli-toolkit/toolkit"
+	"github.com/jlrickert/siphon"
+	"github.com/jlrickert/siphon/connect"
+	"github.com/jlrickert/siphon/engine"
+	"github.com/stretchr/testify/require"
+)
+
+// User and Password are the login every server of the stack has. They are
+// the stack's own, and open nothing else.
+const (
+	User     = "siphon"
+	Password = "siphonpass"
+)
+
+// Context is bounded, so that a program that hangs fails its test.
+func Context(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+// cleanupContext is for what a test does when it ends, when its own context
+// is over.
+func cleanupContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), time.Minute)
+}
+
+// Fixture is the path of a file of fixtures/ENGINE.
+func Fixture(t *testing.T, engine, name string) string {
+	t.Helper()
+	_, file, _, ok := runtime.Caller(0)
+	require.True(t, ok)
+	return filepath.Join(filepath.Dir(file), "..", "..", "fixtures", engine, name+".sql")
+}
+
+// Target is a database of a server of the stack, or the server itself when
+// database is empty, with the password as configuration gives it.
+func Target(kind engine.Kind, host, database string) engine.Target {
+	return engine.Target{
+		Name: host, Kind: kind, Address: engine.Address{Host: host},
+		User: User, Database: database, Credential: engine.Password{Value: Password},
+	}
+}
+
+// Runtime is a runtime on the machine's files, with the PATH and an empty
+// home, so nothing but what a test names is used to log in.
+func Runtime(t *testing.T) *toolkit.Runtime {
+	t.Helper()
+	rt, err := toolkit.NewTestRuntime("", t.TempDir(), "root")
+	require.NoError(t, err)
+	require.NoError(t, rt.Set("PATH", os.Getenv("PATH")))
+	return rt
+}
+
+// Client is a client with one engine, on connect.Direct.
+func Client(t *testing.T, e engine.Engine) *siphon.Client {
+	t.Helper()
+	rt := Runtime(t)
+	return ClientOn(t, rt, e, connect.Direct(rt))
+}
+
+// ClientOn is a client with one engine, on a connector of the test's.
+func ClientOn(t *testing.T, rt *toolkit.Runtime, e engine.Engine, connector engine.Connector) *siphon.Client {
+	t.Helper()
+	client, err := siphon.New(siphon.Options{
+		Runtime: rt, Engines: []engine.Engine{e}, Connector: connector, LookPath: exec.LookPath,
+	})
+	require.NoError(t, err)
+	return client
+}
+
+// Transfer prepares and runs req.
+func Transfer(t *testing.T, client *siphon.Client, req siphon.TransferRequest) (*siphon.TransferResult, error) {
+	t.Helper()
+	job, err := client.PrepareTransfer(Context(t), req)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, job.Close()) }()
+	return job.Run(Context(t), nil)
+}
+
+// RequireDone requires a transfer to have done every one of its steps.
+func RequireDone(t *testing.T, result *siphon.TransferResult, err error) {
+	t.Helper()
+	require.NoError(t, err)
+	require.NotEmpty(t, result.Steps)
+	for _, step := range result.Steps {
+		require.Equal(t, engine.StatusDone, step.Status, "%s: %v", engine.StepName(step.Phase, step.Covers, step.Chunk), step.Err)
+	}
+}
+
+// Codes are the codes of notices.
+func Codes(notices []engine.Notice) []string {
+	codes := []string{}
+	for _, n := range notices {
+		codes = append(codes, n.Code)
+	}
+	return codes
+}

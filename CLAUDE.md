@@ -51,12 +51,14 @@ what is in the tree.
 | `archive/` | The backup format: a directory of compressed files, one per step, and a manifest; and all compression. |
 | `connect/` | The connector that goes to a target itself, and runs its password command. |
 | `engine/sqlite/` | SQLite: the Go driver, and the `sqlite3` shell to dump and load. |
+| `engine/mariadb/` | MariaDB: the Go driver, and `mariadb-dump` into `mariadb`. |
 | `internal/enginekit/` | What the engines share: row filters as SQL, key ranges, running a statement. |
 | `internal/{job,proc}/` | Running a plan's steps, and the client programs they name. |
 | `internal/{pool,scope}/` | A bounded worker pool; closing what an operation opened, in reverse. |
 | `internal/{topo,sqlclass}/` | A deterministic topological sort; whether SQL plainly writes. |
 | `internal/fakeengine/` | A whole engine for unit tests, server and file kinds, whose dump and load tools are real processes. |
 | `internal/conformance/` | What every engine must do, run against each: on the fake engine as unit tests, on the real ones in the stack. |
+| `internal/stacktest/` | What tests on the stack share: its servers, and databases of a test's own on them. |
 | `cmd/siphon/` | The binary: builds the runtime and calls `cli.Run`. |
 | `internal/cli/` | The commands. |
 | `internal/outdated/` | The program behind `mise run outdated`. |
