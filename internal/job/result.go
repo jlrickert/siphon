@@ -80,7 +80,7 @@ type StepError struct {
 }
 
 func (e *StepError) Error() string {
-	return StepName(e.Phase, e.Covers, e.Chunk) + ": " + e.Err.Error()
+	return engine.StepName(e.Phase, e.Covers, e.Chunk) + ": " + e.Err.Error()
 }
 
 func (e *StepError) Unwrap() error { return e.Err }
@@ -104,17 +104,4 @@ func (f *Failure) Unwrap() []error {
 		errs[i] = step
 	}
 	return errs
-}
-
-// StepName names a step in messages: its phase, what it covers when that
-// is one table, and its chunk when it is one of several.
-func StepName(phase engine.Phase, covers engine.Coverage, chunk int) string {
-	name := string(phase)
-	if !covers.Table.IsZero() {
-		name += " " + covers.Table.String()
-	}
-	if chunk > 0 {
-		name += fmt.Sprintf("#%d", chunk)
-	}
-	return name
 }

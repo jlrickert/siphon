@@ -33,12 +33,6 @@ func TestJobs(t *testing.T) {
 	require.LessOrEqual(t, Jobs(0), AutoJobs)
 }
 
-func TestStepName(t *testing.T) {
-	t.Parallel()
-	require.Equal(t, "data orders#2", StepName("data", engine.Coverage{Kind: engine.CoverTable, Table: engine.Object{Name: "orders"}}, 2))
-	require.Equal(t, "views", StepName("views", engine.Coverage{Kind: engine.CoverViews}, 0))
-}
-
 type sourceFunc func(ctx context.Context, u Unit) (Input, error)
 
 func (f sourceFunc) Input(ctx context.Context, u Unit) (Input, error) { return f(ctx, u) }

@@ -30,6 +30,11 @@ type Engine interface {
 	// serverVersion (Session.Version) with a dump tool that printed
 	// toolVersion for --version. Versions it cannot read are no notice.
 	CheckTool(toolVersion, serverVersion string) []Notice
+	// Series reads the release series out of a server's version: the numbers
+	// that differ between servers that understand different things (11, 8
+	// for MariaDB 11.8.10; 17 for PostgreSQL 17.6). It is nil when they
+	// cannot be read.
+	Series(serverVersion string) []int
 	// Planner returns the engine's planner.
 	Planner() Planner
 }

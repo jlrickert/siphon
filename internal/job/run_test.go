@@ -69,7 +69,7 @@ func discard(engine.Step) string { return "cat >/dev/null" }
 func statuses(result *Result) map[string]engine.Status {
 	out := map[string]engine.Status{}
 	for _, o := range result.Steps {
-		out[StepName(o.Phase, o.Covers, o.Chunk)] = o.Status
+		out[engine.StepName(o.Phase, o.Covers, o.Chunk)] = o.Status
 	}
 	return out
 }

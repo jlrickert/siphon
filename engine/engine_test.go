@@ -63,3 +63,10 @@ func TestKind(t *testing.T) {
 	}
 	require.False(t, engine.Kind("oracle").Valid())
 }
+
+func TestStepName(t *testing.T) {
+	t.Parallel()
+	orders := engine.Coverage{Kind: engine.CoverTable, Table: engine.Object{Schema: "sales", Name: "orders"}}
+	require.Equal(t, "data sales.orders#2", engine.StepName("data", orders, 2))
+	require.Equal(t, "views", engine.StepName("views", engine.Coverage{Kind: engine.CoverViews}, 0))
+}

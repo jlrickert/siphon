@@ -111,6 +111,11 @@ func (e *Engine) Planner() engine.Planner {
 	return &Planner{files: e.opts.Files, caps: e.Caps(), aliases: e.opts.ToolAliases}
 }
 
+// Series is the two numbers of a fake version.
+func (e *Engine) Series(serverVersion string) []int {
+	return enginekit.VersionNumbers(serverVersion, 2)
+}
+
 // CheckTool warns of a server that is not of the tools' version.
 func (e *Engine) CheckTool(toolVersion, serverVersion string) []engine.Notice {
 	if e.opts.Files || toolVersion != toolVersionText || serverVersion == DefaultVersion {

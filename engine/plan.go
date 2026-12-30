@@ -1,6 +1,9 @@
 package engine
 
-import "io"
+import (
+	"io"
+	"strconv"
+)
 
 // DumpPlan is how a source is read: steps in the order they load, and the
 // private files their commands need.
@@ -54,6 +57,19 @@ type Coverage struct {
 	// triggers. Zero for a step that covers a kind as a whole (every view)
 	// or everything.
 	Table Object
+}
+
+// StepName names a step in messages: its phase, what it covers when that is
+// one table, and its chunk when it is one of several.
+func StepName(phase Phase, covers Coverage, chunk int) string {
+	name := string(phase)
+	if !covers.Table.IsZero() {
+		name += " " + covers.Table.String()
+	}
+	if chunk > 0 {
+		name += "#" + strconv.Itoa(chunk)
+	}
+	return name
 }
 
 // CoverKind is the kind of object a step covers.
