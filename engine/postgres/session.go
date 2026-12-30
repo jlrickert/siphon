@@ -2,6 +2,8 @@ package postgres
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"sync"
@@ -15,31 +17,21 @@ import (
 // closeTimeout bounds telling the server a session ends.
 const closeTimeout = 5 * time.Second
 
-// Session is a connection of the pgx driver over a link. One statement runs
+// session is a connection of the pgx driver over a link. One statement runs
 // at a time.
-type Session struct {
+type session struct {
 	mu   sync.Mutex
 	conn *pgx.Conn
 }
 
-var _ engine.Session = (*Session)(nil)
+var _ engine.Session = (*session)(nil)
 
 // errInTransaction refuses a read-only statement on a session that is in a
 // transaction already.
 var errInTransaction = errors.New("a read-only statement needs a session outside a transaction; this one is in one")
 
-// Ping checks the server answers.
-func (s *Session) Ping(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.conn.Ping(ctx); err != nil {
-		return fmt.Errorf("postgresql: %w", err)
-	}
-	return nil
-}
-
 // Close ends the session.
-func (s *Session) Close() error {
+func (s *session) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
@@ -48,7 +40,7 @@ func (s *Session) Close() error {
 }
 
 // Version is the server's version as it reports it (17.6 (Debian ...)).
-func (s *Session) Version(ctx context.Context) (string, error) {
+func (s *session) Version(ctx context.Context) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var version string
@@ -56,6 +48,45 @@ func (s *Session) Version(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("postgresql: reading version: %w", err)
 	}
 	return version, nil
+}
+
+// SameDatabase takes an advisory lock in one session and tries for it in
+// the other. Such a lock is a database's own, so only two sessions on one
+// database contend for it.
+func (s *session) SameDatabase(ctx context.Context, other engine.Session) (bool, error) {
+	o, ok := other.(*session)
+	if !ok || o == s {
+		return ok, nil
+	}
+	same, err := s.sameDatabase(ctx, o)
+	if err != nil {
+		return false, fmt.Errorf("postgresql: comparing the databases of two connections: %w", err)
+	}
+	return same, nil
+}
+
+func (s *session) sameDatabase(ctx context.Context, o *session) (same bool, err error) {
+	var key int64
+	if err := binary.Read(rand.Reader, binary.LittleEndian, &key); err != nil {
+		return false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	tx, err := s.conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return false, err
+	}
+	defer func() { err = errors.Join(err, tx.Rollback(context.WithoutCancel(ctx))) }()
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", key); err != nil {
+		return false, err
+	}
+	var free bool
+	if err := o.conn.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock($1)", key).Scan(&free); err != nil {
+		return false, err
+	}
+	return !free, nil
 }
 
 // Query runs one statement and returns what it gave as the server writes
@@ -66,16 +97,13 @@ func (s *Session) Version(ctx context.Context) (string, error) {
 // it cannot first switch the transaction back. A session in a transaction
 // already (an earlier statement began one) is refused it: BEGIN would only
 // warn, and the statement run in that transaction.
-func (s *Session) Query(ctx context.Context, statement string, opts engine.QueryOptions) (*engine.QueryResult, error) {
+func (s *session) Query(ctx context.Context, statement string, opts engine.QueryOptions) (*engine.QueryResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	pg := s.conn.PgConn()
 	if !opts.ReadOnly {
 		return runStatement(ctx, pg, statement, opts)
 	}
-	// In a transaction already (an earlier statement began one), BEGIN
-	// only warns and the statement would run in that transaction, which
-	// may write. Ending it is not this statement's to decide.
 	if pg.TxStatus() != 'I' {
 		return nil, fmt.Errorf("postgresql: %w", errInTransaction)
 	}
@@ -84,7 +112,11 @@ func (s *Session) Query(ctx context.Context, statement string, opts engine.Query
 	}
 	result, err := runStatement(ctx, pg, statement, opts)
 	// Whatever the statement did to the transaction, nothing of it stays.
+	// Cancelling a statement can reach the server late and hit this one.
 	rollbackErr := pg.Exec(context.WithoutCancel(ctx), "ROLLBACK").Close()
+	if rollbackErr != nil && pg.TxStatus() != 'I' {
+		rollbackErr = pg.Exec(context.WithoutCancel(ctx), "ROLLBACK").Close()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -94,19 +126,32 @@ func (s *Session) Query(ctx context.Context, statement string, opts engine.Query
 	return result, nil
 }
 
+// cancelTimeout bounds asking the server to stop a statement.
+const cancelTimeout = 5 * time.Second
+
 // runStatement runs one statement and reads its rows, as text, up to
-// opts.MaxRows.
+// opts.MaxRows. A read-only statement with more is stopped at the server; one
+// that may write is read to its end.
 func runStatement(ctx context.Context, pg *pgconn.PgConn, statement string, opts engine.QueryOptions) (*engine.QueryResult, error) {
 	reader := pg.ExecParams(ctx, statement, nil, nil, nil, nil)
 	result := &engine.QueryResult{Columns: []string{}, Rows: [][]string{}}
 	for _, field := range reader.FieldDescriptions() {
 		result.Columns = append(result.Columns, field.Name)
 	}
+	stopped := false
 	for reader.NextRow() {
+		if result.Truncated {
+			continue
+		}
 		if opts.MaxRows > 0 && len(result.Rows) >= opts.MaxRows {
-			// Reading on is the only way to the statement's end; the rows are
-			// not kept.
 			result.Truncated = true
+			if opts.ReadOnly {
+				// What is on its way is read, and thrown away. A request to
+				// stop that fails leaves the whole result to be.
+				cancelCtx, cancel := context.WithTimeout(ctx, cancelTimeout)
+				stopped = pg.CancelRequest(cancelCtx) == nil
+				cancel()
+			}
 			continue
 		}
 		values := reader.Values()
@@ -121,6 +166,10 @@ func runStatement(ctx context.Context, pg *pgconn.PgConn, statement string, opts
 		result.Rows = append(result.Rows, row)
 	}
 	tag, err := reader.Close()
+	var refused *pgconn.PgError
+	if stopped && errors.As(err, &refused) && refused.Code == queryCanceled {
+		return result, nil
+	}
 	if err != nil {
 		return nil, fmt.Errorf("postgresql: %w", err)
 	}
@@ -129,6 +178,9 @@ func runStatement(ctx context.Context, pg *pgconn.PgConn, statement string, opts
 	}
 	return result, nil
 }
+
+// queryCanceled is the server's code for a statement stopped on request.
+const queryCanceled = "57014"
 
 // userSchemas filters out PostgreSQL's own schemas.
 const userSchemas = `n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\_toast%' AND n.nspname NOT LIKE 'pg\_temp%'`
@@ -145,8 +197,9 @@ func object(schema, name string) engine.Object {
 }
 
 // Inventory lists the database's tables, views, routines and triggers.
-// PostgreSQL has no events.
-func (s *Session) Inventory(ctx context.Context) (*engine.Inventory, error) {
+// PostgreSQL has no events. Rows are the server's estimates and Bytes what
+// its files take, so they are always there.
+func (s *session) Inventory(ctx context.Context, _ engine.InventoryOptions) (*engine.Inventory, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	inv := &engine.Inventory{}
@@ -229,7 +282,7 @@ func (s *Session) Inventory(ctx context.Context) (*engine.Inventory, error) {
 
 // triggers lists the triggers of user tables, less the server's own (those
 // behind foreign keys).
-func (s *Session) triggers(ctx context.Context) ([]engine.Trigger, error) {
+func (s *session) triggers(ctx context.Context) ([]engine.Trigger, error) {
 	var triggers []engine.Trigger
 	err := s.each(ctx, `
 		SELECT n.nspname, t.tgname, c.relname
@@ -242,7 +295,7 @@ func (s *Session) triggers(ctx context.Context) ([]engine.Trigger, error) {
 		if err := rows.Scan(&schema, &name, &table); err != nil {
 			return err
 		}
-		triggers = append(triggers, engine.Trigger{Object: object(schema, name), Table: object(schema, table).String()})
+		triggers = append(triggers, engine.Trigger{Object: object(schema, name), Table: object(schema, table)})
 		return nil
 	})
 	if err != nil {
@@ -252,7 +305,7 @@ func (s *Session) triggers(ctx context.Context) ([]engine.Trigger, error) {
 }
 
 // primaryKeys returns each table's primary key columns in key order.
-func (s *Session) primaryKeys(ctx context.Context) (map[engine.Object][]string, error) {
+func (s *session) primaryKeys(ctx context.Context) (map[engine.Object][]string, error) {
 	keys := map[engine.Object][]string{}
 	err := s.each(ctx, `
 		SELECT n.nspname, c.relname, a.attname
@@ -279,7 +332,7 @@ func (s *Session) primaryKeys(ctx context.Context) (map[engine.Object][]string, 
 
 // parents returns the tables each table is a partition or a child of, its
 // parents' parents included.
-func (s *Session) parents(ctx context.Context) (map[engine.Object][]engine.Object, error) {
+func (s *session) parents(ctx context.Context) (map[engine.Object][]engine.Object, error) {
 	parents := map[engine.Object][]engine.Object{}
 	err := s.each(ctx, `
 		WITH RECURSIVE up (relid, parent) AS (
@@ -311,7 +364,7 @@ func (s *Session) parents(ctx context.Context) (map[engine.Object][]engine.Objec
 
 // columns returns each table's columns in declaration order, with their
 // types as format_type writes them.
-func (s *Session) columns(ctx context.Context) (map[engine.Object][]engine.Column, error) {
+func (s *session) columns(ctx context.Context) (map[engine.Object][]engine.Column, error) {
 	columns := map[engine.Object][]engine.Column{}
 	err := s.each(ctx, `
 		SELECT n.nspname, c.relname, a.attname, format_type(a.atttypid, a.atttypmod)
@@ -336,7 +389,7 @@ func (s *Session) columns(ctx context.Context) (map[engine.Object][]engine.Colum
 
 // each runs query and calls row for every row it returns. The caller holds
 // s.mu.
-func (s *Session) each(ctx context.Context, query string, row func(pgx.Rows) error, args ...any) error {
+func (s *session) each(ctx context.Context, query string, row func(pgx.Rows) error, args ...any) error {
 	rows, err := s.conn.Query(ctx, query, args...)
 	if err != nil {
 		return err
@@ -355,7 +408,7 @@ func (s *Session) each(ctx context.Context, query string, row func(pgx.Rows) err
 // database's size is known only where the user may connect. One dropped
 // while it is listed has no size (pg_database_size is NULL for it) and is
 // listed as empty rather than failing the list.
-func (s *Session) Databases(ctx context.Context) ([]engine.Database, error) {
+func (s *session) Databases(ctx context.Context) ([]engine.Database, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var databases []engine.Database
@@ -378,17 +431,11 @@ func (s *Session) Databases(ctx context.Context) ([]engine.Database, error) {
 	return databases, nil
 }
 
-// The codes of the notices CreateDatabase gives.
-const (
-	NoticeCharsetNotKept   = "charset-not-kept"
-	NoticeCollationNotKept = "collation-not-kept"
-)
-
 // CreateDatabase makes the database with the server's defaults. Encoding
 // and locale are the server's: a database copied from another server takes
 // the destination's, which its own locales are made for, and a notice says
 // where that differs from db's.
-func (s *Session) CreateDatabase(ctx context.Context, db engine.Database) ([]engine.Notice, error) {
+func (s *session) CreateDatabase(ctx context.Context, db engine.Database) ([]engine.Notice, error) {
 	if db.Name == "" {
 		return nil, errors.New("postgresql: a database to create needs a name")
 	}
@@ -407,13 +454,13 @@ func (s *Session) CreateDatabase(ctx context.Context, db engine.Database) ([]eng
 	var notices []engine.Notice
 	if db.Charset != "" && db.Charset != charset {
 		notices = append(notices, engine.Notice{
-			Code: NoticeCharsetNotKept, Subject: db.Name,
+			Code: engine.NoticeCharsetNotKept, Subject: db.Name,
 			Text: fmt.Sprintf("database %s was made with the server's encoding %s, not %s", db.Name, charset, db.Charset),
 		})
 	}
 	if db.Collation != "" && db.Collation != collation {
 		notices = append(notices, engine.Notice{
-			Code: NoticeCollationNotKept, Subject: db.Name,
+			Code: engine.NoticeCollationNotKept, Subject: db.Name,
 			Text: fmt.Sprintf("database %s was made with the server's collation %s, not %s", db.Name, collation, db.Collation),
 		})
 	}
@@ -422,7 +469,7 @@ func (s *Session) CreateDatabase(ctx context.Context, db engine.Database) ([]eng
 
 // DropDatabase drops the database. The server refuses while anyone else is
 // connected to it, and siphon does not put them out.
-func (s *Session) DropDatabase(ctx context.Context, name string) error {
+func (s *session) DropDatabase(ctx context.Context, name string) error {
 	if name == "" || name == serverDatabase || name == "template0" || name == "template1" {
 		return fmt.Errorf("postgresql: %q is not a database to drop", name)
 	}

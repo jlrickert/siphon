@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jlrickert/siphon/engine"
+	"github.com/jlrickert/siphon/internal/enginekit"
 	"github.com/jlrickert/siphon/internal/topo"
 )
 
@@ -22,10 +23,12 @@ const (
 	// PhaseDrop removes what the move is about to create.
 	PhaseDrop engine.Phase = "drop"
 	// PhaseClear empties tables before rows alone replace theirs.
-	PhaseClear    engine.Phase = "clear"
-	PhasePreData  engine.Phase = "pre-data"
-	PhaseData     engine.Phase = "data"
-	PhasePostData engine.Phase = "post-data"
+	PhaseClear   engine.Phase = "clear"
+	PhasePreData engine.Phase = "pre-data"
+	PhaseData    engine.Phase = "data"
+	// PhaseSequences sets the sequences no column owns.
+	PhaseSequences engine.Phase = "sequences"
+	PhasePostData  engine.Phase = "post-data"
 	// PhaseSnapshot is the one step of a snapshot.
 	PhaseSnapshot engine.Phase = "snapshot"
 )
@@ -42,40 +45,22 @@ const (
 	dstPassFile = "destination.pgpass"
 )
 
-// The rewrites of a dump's stream (Planner.Rewrite).
-const (
-	// RewriteFixHeader makes a dump's opening settings acceptable to servers
-	// older than the pg_dump that wrote it.
-	RewriteFixHeader engine.RewriteID = "fix-header"
-	// RewriteKeepDrops keeps only the removals at the start of a --clean
-	// dump.
-	RewriteKeepDrops engine.RewriteID = "keep-drops"
-	// RewriteUncheckKeys adds a post-data dump's foreign keys NOT VALID.
-	RewriteUncheckKeys engine.RewriteID = "uncheck-keys"
-	// RewriteRowsHeader is RewriteFixHeader for rows that go into tables
-	// already there: it leaves the destination's search path as it is, by
-	// which their triggers' functions find what they use.
-	RewriteRowsHeader engine.RewriteID = "rows-header"
-)
-
 // The codes of the notices a plan gives.
 const (
 	NoticeKeysNotValid   = "keys-not-valid"
 	NoticeKeysOutside    = "keys-outside"
-	NoticeTriggersFire   = "triggers-fire"
+	NoticeLargeObjects   = "large-objects"
 	NoticeTriggersKept   = "triggers-kept"
 	NoticeForeignKeyLoop = "foreign-key-cycle"
 )
 
-// Planner is the PostgreSQL planner. It is pure: what it needs to know of
-// the source beyond the spec is in its Facts.
-type Planner struct{}
-
-var _ engine.Planner = Planner{}
+// planner is pure: what it needs to know of the source beyond the spec is in
+// its Facts.
+type planner struct{}
 
 // Dump plans reading spec from the source src reaches.
-func (Planner) Dump(spec engine.Spec, facts engine.Facts, src engine.ToolAccess) (*engine.DumpPlan, error) {
-	f, err := factsOf(facts)
+func (planner) Dump(spec engine.Spec, facts engine.Facts, src engine.ToolAccess) (*engine.DumpPlan, error) {
+	f, err := enginekit.ReadFacts[Facts](engine.PostgreSQL, facts)
 	if err != nil {
 		return nil, err
 	}
@@ -84,6 +69,9 @@ func (Planner) Dump(spec engine.Spec, facts engine.Facts, src engine.ToolAccess)
 		return nil, err
 	}
 	p.warnTriggers()
+	if _, snapshot := spec.Read.(engine.Snapshot); f.LargeObjects && spec.Content.Data() && (!snapshot || !spec.Others) {
+		p.notice(NoticeLargeObjects, "", "the source holds large objects, which are not moved: only a snapshot of the whole database takes them")
+	}
 
 	switch read := spec.Read.(type) {
 	case engine.Snapshot:
@@ -106,7 +94,7 @@ func (Planner) Dump(spec engine.Spec, facts engine.Facts, src engine.ToolAccess)
 // Loader plans the psql that loads a dump into dst. Each stream is one
 // transaction that stops at its first error, so a step that fails leaves
 // nothing of itself behind.
-func (Planner) Loader(dst engine.ToolAccess) (*engine.Loader, error) {
+func (planner) Loader(dst engine.ToolAccess) (*engine.Loader, error) {
 	files := map[string]string{}
 	args, env, err := connection(dst, dstPassFile, files)
 	if err != nil {
@@ -116,35 +104,13 @@ func (Planner) Loader(dst engine.ToolAccess) (*engine.Loader, error) {
 	return &engine.Loader{Call: engine.ToolCall{Tool: LoadTool, Args: args, Env: env}, Files: files}, nil
 }
 
-// Rewrite returns the stream rewrite id names.
-func (pl Planner) Rewrite(id engine.RewriteID) (engine.Rewrite, error) {
-	if name, keys, ok := strings.Cut(string(id), outsideMark); ok {
-		rewrite, err := pl.Rewrite(engine.RewriteID(name))
-		if err != nil {
-			return nil, err
-		}
-		return guarded(rewrite, keys)
-	}
-	switch id {
-	case RewriteFixHeader:
-		return fixHeader, nil
-	case RewriteKeepDrops:
-		return keepDrops, nil
-	case RewriteUncheckKeys:
-		return uncheckKeys, nil
-	case RewriteRowsHeader:
-		return keepSearchPath, nil
-	}
-	return nil, fmt.Errorf("postgresql: no rewrite %q", id)
-}
-
 var messagePrefix = regexp.MustCompile(`^psql:[^ ]*:\d+: `)
 
 // ReduceError keeps the lines that say what went wrong and drops those that
 // show where: a COPY's context and a statement's text carry rows. What is
 // kept is cut down like any long message, as a DETAIL can list every object
 // that depends on another.
-func (Planner) ReduceError(stderr string) string {
+func (planner) ReduceError(stderr string) string {
 	var kept []string
 	for line := range strings.SplitSeq(stderr, "\n") {
 		line = messagePrefix.ReplaceAllString(strings.TrimSpace(line), "")
@@ -156,7 +122,7 @@ func (Planner) ReduceError(stderr string) string {
 		}
 	}
 	if len(kept) == 0 {
-		return engine.Excerpt(stderr)
+		return enginekit.Excerpt(stderr)
 	}
 	if slices.ContainsFunc(kept, func(line string) bool { return strings.Contains(line, "because other objects depend on it") }) {
 		// The server suggests CASCADE, which would take the dependents with
@@ -166,23 +132,7 @@ func (Planner) ReduceError(stderr string) string {
 		})
 		kept = append(kept, "(a data-only move replaces a table's rows without dropping it)")
 	}
-	return engine.Excerpt(strings.Join(kept, " "))
-}
-
-// factsOf is the session's facts, or none.
-func factsOf(facts engine.Facts) (Facts, error) {
-	switch f := facts.(type) {
-	case nil:
-		return Facts{}, nil
-	case Facts:
-		return f, nil
-	case *Facts:
-		if f == nil {
-			return Facts{}, nil
-		}
-		return *f, nil
-	}
-	return Facts{}, fmt.Errorf("postgresql: facts of another engine (%T)", facts)
+	return enginekit.Excerpt(strings.Join(kept, " "))
 }
 
 // connection returns the arguments and environment that connect a client
@@ -278,10 +228,27 @@ func (p *plan) dump(options ...string) engine.ToolCall {
 	return engine.ToolCall{Tool: DumpTool, Args: append(args, options...), Env: slices.Clone(p.srcEnv)}
 }
 
-// readOnly makes every later transaction of a psql session read-only. It
-// is sent as a statement as well as set in PGOPTIONS, because a proxy in
-// between (an agent's session) may not pass the startup options on.
+// readOnly makes every later transaction of a psql session read-only.
 const readOnly = "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY"
+
+// rowSettings are what pg_dump sets for itself before it reads rows: that no
+// timeout of the login's or the database's cuts a long read short, how values
+// are written, and that the server refuses to read a table whose policies
+// hide rows from the login instead of leaving those rows out. They are
+// statements, not startup options, as a session that is logged in already may
+// not pass those on.
+const rowSettings = "SET statement_timeout = 0; SET lock_timeout = 0; SET idle_in_transaction_session_timeout = 0; " +
+	timeoutGuarded + " SET client_encoding = 'UTF8'; SET datestyle = 'ISO'; SET intervalstyle = 'postgres'; " +
+	"SET timezone = 'UTC'; SET extra_float_digits = 3; SET synchronize_seqscans = off; SET row_security = off"
+
+// qualifiedNames has values that are names (regclass and its like) written
+// with their schemas. A raw Where is read under the login's own search path.
+const qualifiedNames = "SET search_path = ''"
+
+// loadSettings open the load of a query's rows, as the top of a dump does.
+const loadSettings = "SET statement_timeout = 0;\nSET lock_timeout = 0;\nSET idle_in_transaction_session_timeout = 0;\n" +
+	timeoutGuarded + "\nSET client_encoding = 'UTF8';\nSET standard_conforming_strings = on;\n" +
+	"SET xmloption = content;\nSET client_min_messages = warning;\nSET row_security = off;\n"
 
 // extended has psql send the next statement in the extended protocol, which
 // refuses several statements in one (psql 16 and later).
@@ -295,14 +262,11 @@ const extended = `\bind`
 func (p *plan) query(statements ...string) engine.ToolCall {
 	args := slices.Clone(p.srcArgs)
 	args = append(args, "--no-psqlrc", "--quiet", "--no-align", "--tuples-only", "--set=ON_ERROR_STOP=1",
-		"--command="+readOnly)
+		"--command="+readOnly, "--command="+rowSettings)
 	for _, statement := range statements {
 		args = append(args, "--command="+statement)
 	}
-	// What COPY writes depends on these settings; pg_dump fixes them the
-	// same way.
-	env := append(slices.Clone(p.srcEnv), "PGDATESTYLE=ISO", "PGTZ=UTC",
-		"PGOPTIONS=-c intervalstyle=postgres -c extra_float_digits=3 -c default_transaction_read_only=on")
+	env := append(slices.Clone(p.srcEnv), "PGOPTIONS=-c default_transaction_read_only=on")
 	return engine.ToolCall{Tool: LoadTool, Args: args, Env: env}
 }
 
@@ -332,14 +296,15 @@ func (p *plan) selectors() ([]string, bool) {
 
 // warnTriggers says so when triggers are not treated as the move asked.
 func (p *plan) warnTriggers() {
-	wanted := map[engine.Object]bool{}
+	wanted := map[engine.Trigger]bool{}
 	for _, trigger := range p.spec.Triggers {
-		wanted[trigger.Object] = true
+		wanted[trigger] = true
 	}
 	var tables []string
 	for _, trigger := range p.facts.Triggers {
-		if (!p.spec.Content.Structure() || !wanted[trigger.Object]) && !slices.Contains(tables, trigger.Table) {
-			tables = append(tables, trigger.Table)
+		name := trigger.Table.String()
+		if (!p.spec.Content.Structure() || !wanted[trigger]) && !slices.Contains(tables, name) {
+			tables = append(tables, name)
 		}
 	}
 	if len(tables) == 0 {
@@ -350,7 +315,7 @@ func (p *plan) warnTriggers() {
 	if p.spec.Content.Structure() {
 		p.notice(NoticeTriggersKept, list, "triggers cannot be left out for PostgreSQL; they are created with: %s", list)
 	} else {
-		p.notice(NoticeTriggersFire, list,
+		p.notice(engine.NoticeTriggersFire, list,
 			"the source has triggers on these tables; if the destination has them too they fire for every row loaded, and only a superuser could turn them off: %s", list)
 	}
 }
@@ -399,8 +364,8 @@ func (p *plan) clearSQL() string {
 // only pg_dump knows an order they load in.
 var all = engine.Coverage{Kind: engine.CoverAll}
 
-func tableCover(name string) engine.Coverage {
-	return engine.Coverage{Kind: engine.CoverTable, Table: name}
+func tableCover(table engine.Table) engine.Coverage {
+	return engine.Coverage{Kind: engine.CoverTable, Table: table.Object}
 }
 
 // phases plans a move section by section, with the rows of each table as
@@ -419,11 +384,11 @@ func (p *plan) phases() error {
 		// of every section drops in an order that works. Nothing is dropped
 		// with CASCADE, which would take with it what was not selected.
 		p.add(engine.Step{
-			Phase: PhaseDrop, Covers: all, Rewrite: RewriteKeepDrops,
+			Phase: PhaseDrop, Covers: all, Rewrite: keepDrops,
 			Dump: p.dump(append([]string{"--schema-only", "--clean", "--if-exists"}, selectors...)...),
 		})
 		p.add(engine.Step{
-			Phase: PhasePreData, Covers: all, Rewrite: RewriteFixHeader,
+			Phase: PhasePreData, Covers: all, Rewrite: fixHeader,
 			Dump: p.dump(append([]string{"--section=pre-data"}, selectors...)...),
 		})
 	}
@@ -442,57 +407,48 @@ func (p *plan) phases() error {
 			p.dataSteps(work)
 		}
 	}
+	if len(p.facts.Loose) > 0 {
+		p.add(engine.Step{Phase: PhaseSequences, Covers: all, Dump: p.query(setSequences(p.facts.Loose)...)})
+	}
 
 	if structure && some {
-		rewrite := RewriteFixHeader
+		rewrite := engine.Rewrite(fixHeader)
 		if data && p.filtersRows() {
 			// A foreign key cannot be added over rows that break it, and rows
 			// a filter left behind make such rows.
-			rewrite = RewriteUncheckKeys
+			rewrite = uncheckKeys
 			p.notice(NoticeKeysNotValid, "",
 				"rows are filtered, so foreign keys are created NOT VALID: they hold for rows written from now on, and the rows loaded were not checked")
 		}
-		rewrite, err := guarding(rewrite, p.facts.Outside)
-		if err != nil {
-			return err
-		}
 		p.warnOutside()
 		p.add(engine.Step{
-			Phase: PhasePostData, Covers: all, Rewrite: rewrite,
+			Phase: PhasePostData, Covers: all, Rewrite: guarding(rewrite, p.facts.Outside),
 			Dump: p.dump(append([]string{"--section=post-data"}, selectors...)...),
 		})
 	}
 	return nil
 }
 
-// dataSteps plans the rows of one table. A table taken whole is pg_dump's
-// work; pg_dump cannot filter rows or read part of a table, so a table that
-// is filtered or split is read with a query instead.
+// dataSteps plans the rows of one table: a query of them, or one for each
+// range of its key, or pg_dump where a query will not do (readsByQuery).
 func (p *plan) dataSteps(work engine.TableWork) {
 	table := work.Table
-	name := table.String()
-	parallel := p.spec.Content.Structure()
+	step := engine.Step{Phase: PhaseData, Covers: tableCover(table), Parallel: p.spec.Content.Structure(), Estimate: table.Bytes}
+	if !p.facts.readsByQuery(work) {
+		step.Rewrite, step.Dump = p.rowsRewrite(), p.dump("--data-only", "--table="+qualified(table.Object))
+		p.add(step)
+		return
+	}
 	ranges := p.chunkRanges(work)
-	switch {
-	case work.Filter.IsZero() && len(ranges) == 0:
-		p.add(engine.Step{
-			Phase: PhaseData, Covers: tableCover(name), Rewrite: p.rowsRewrite(), Parallel: parallel,
-			Estimate: table.Bytes,
-			Dump:     p.dump("--data-only", "--table="+qualified(table.Object)),
-		})
-	case len(ranges) == 0:
-		p.add(engine.Step{
-			Phase: PhaseData, Covers: tableCover(name), Parallel: parallel, Estimate: table.Bytes,
-			Dump: p.copyQuery(table, work.Filter, "", true),
-		})
-	default:
-		for i, bounds := range ranges {
-			p.add(engine.Step{
-				Phase: PhaseData, Covers: tableCover(name), Chunk: i + 1, Parallel: parallel,
-				Estimate: table.Bytes / int64(len(ranges)),
-				Dump:     p.copyQuery(table, work.Filter, bounds, i == 0),
-			})
-		}
+	if len(ranges) == 0 {
+		step.Dump = p.copyQuery(table, work.Filter, "", true)
+		p.add(step)
+		return
+	}
+	step.Estimate /= int64(len(ranges))
+	for i, bounds := range ranges {
+		step.Chunk, step.Dump = i+1, p.copyQuery(table, work.Filter, bounds, i == 0)
+		p.add(step)
 	}
 }
 
@@ -500,17 +456,18 @@ func (p *plan) dataSteps(work engine.TableWork) {
 // go into tables that are there, triggers and all, which fire for them
 // under the destination's own search path, as they do for rows a query
 // step writes.
-func (p *plan) rowsRewrite() engine.RewriteID {
+func (p *plan) rowsRewrite() engine.Rewrite {
 	if p.spec.Content.Structure() {
-		return RewriteFixHeader
+		return fixHeader
 	}
-	return RewriteRowsHeader
+	return keepSearchPath
 }
 
 // chunkRanges splits a table into conditions on its key that together
 // cover every row. It returns nil when the table moves in one piece.
 func (p *plan) chunkRanges(work engine.TableWork) []string {
-	if !mayChunk(p.spec, work) {
+	key, ok := chunkKey(p.spec, work)
+	if !ok {
 		return nil
 	}
 	r, ok := p.facts.Ranges[work.Table.String()]
@@ -518,7 +475,7 @@ func (p *plan) chunkRanges(work engine.TableWork) []string {
 		return nil
 	}
 	read, _ := p.spec.Read.(engine.PerTable)
-	return engine.SplitRange(quoteIdent(work.Table.PrimaryKey[0]), r.Low, r.High, work.Table.Rows, read.ChunkRows)
+	return enginekit.SplitRange(quoteIdent(key), r.Low, r.High, work.Table.Rows, read.ChunkRows)
 }
 
 // copyQuery returns the call that writes some rows of a table as a COPY the
@@ -541,28 +498,36 @@ func (p *plan) copyQuery(table engine.Table, filter engine.RowFilter, bounds str
 	// ONLY: rows held by a table's partitions or children belong to those
 	// tables' own steps.
 	rows := "SELECT " + list + " FROM ONLY " + name + selectTail(table, filter, bounds)
-	header := "SET client_encoding = 'UTF8';\nSET standard_conforming_strings = on;\nCOPY " + name
+	header := loadSettings + "COPY " + name
 	if len(columns) > 0 {
 		header += " (" + list + ")"
 	}
-	// The rows go in the extended protocol: a raw Where is part of the
-	// statement, and there it cannot end the statement and start another,
-	// as in the simple protocol, where one could also end the read-only
-	// transaction and switch the session back.
-	statements := []string{
-		"SELECT " + quoteLiteral(header+" FROM stdin;"),
-		extended,
-		"COPY (" + rows + ") TO STDOUT",
-		`SELECT chr(92) || '.'`,
+	statements := []string{"SELECT " + quoteLiteral(header+" FROM stdin;")}
+	if filter.Where != "" {
+		// The rows go in the extended protocol: a raw Where is part of the
+		// statement, and there it cannot end the statement and start
+		// another, as in the simple protocol, where one could also end the
+		// read-only transaction and switch the session back.
+		statements = append(statements, extended)
+	} else {
+		statements = append(statements, qualifiedNames)
 	}
+	statements = append(statements, "COPY ("+rows+") TO STDOUT", `SELECT chr(92) || '.'`)
 	if sequences {
-		for _, sequence := range p.facts.Sequences[table.String()] {
-			seq := qualified(sequence)
-			statements = append(statements,
-				"SELECT format('SELECT pg_catalog.setval(%L, %s, %L);', "+quoteLiteral(seq)+", last_value, is_called) FROM "+seq)
-		}
+		statements = append(statements, setSequences(p.facts.Sequences[table.String()])...)
 	}
 	return p.query(statements...)
+}
+
+// setSequences returns the queries that write statements giving sequences the
+// values they have.
+func setSequences(sequences []engine.Object) []string {
+	statements := make([]string, len(sequences))
+	for i, sequence := range sequences {
+		name := qualified(sequence)
+		statements[i] = "SELECT format('SELECT pg_catalog.setval(%L, %s, %L);', " + quoteLiteral(name) + ", last_value, is_called) FROM " + name
+	}
+	return statements
 }
 
 // selectTail writes a row filter, and a chunk's bounds, as what follows the
@@ -572,10 +537,10 @@ func (p *plan) copyQuery(table engine.Table, filter engine.RowFilter, bounds str
 // compares exactly; a timestamp column has no zone and is compared as
 // written.
 func selectTail(table engine.Table, filter engine.RowFilter, bounds string) string {
-	return filter.SelectTail(table, bounds, filterSyntax)
+	return enginekit.SelectTail(filter, table, bounds, filterSyntax)
 }
 
-var filterSyntax = engine.FilterSyntax{
+var filterSyntax = enginekit.FilterSyntax{
 	QuoteIdent:  quoteIdent,
 	IsInteger:   isInteger,
 	TimeLiteral: func(t time.Time) string { return "'" + t.UTC().Format("2006-01-02 15:04:05.999999") + "+00'" },
@@ -635,10 +600,7 @@ func (p *plan) snapshot() error {
 	}
 	rewrite := p.rowsRewrite()
 	if spec.Content.Structure() {
-		var err error
-		if rewrite, err = guarding(rewrite, p.facts.Outside); err != nil {
-			return err
-		}
+		rewrite = guarding(rewrite, p.facts.Outside)
 		p.warnOutside()
 	}
 	step := engine.Step{

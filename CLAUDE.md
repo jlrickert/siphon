@@ -52,6 +52,7 @@ what is in the tree.
 | `connect/` | The connector that goes to a target itself, and runs its password command. |
 | `engine/sqlite/` | SQLite: the Go driver, and the `sqlite3` shell to dump and load. |
 | `engine/mariadb/` | MariaDB: the Go driver, and `mariadb-dump` into `mariadb`. |
+| `engine/postgres/` | PostgreSQL: the pgx driver, and `pg_dump` and `psql` into `psql`. |
 | `internal/enginekit/` | What the engines share: row filters as SQL, key ranges, running a statement. |
 | `internal/{job,proc}/` | Running a plan's steps, and the client programs they name. |
 | `internal/{pool,scope}/` | A bounded worker pool; closing what an operation opened, in reverse. |

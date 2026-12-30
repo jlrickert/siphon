@@ -1,9 +1,8 @@
 package postgres
 
 import (
+	"bufio"
 	"bytes"
-	"encoding/json"
-	"fmt"
 	"io"
 	"slices"
 	"strings"
@@ -21,37 +20,24 @@ type OutsideKey struct {
 	To engine.Object
 }
 
-// outsideMark parts the name of a rewrite from the foreign keys it guards,
-// which are in the rewrite's name because the planner that is asked for the
-// rewrite has no other way to know them.
-const outsideMark = " guarding "
-
-// guarding is the rewrite id with the foreign keys to tables outside of the
-// move guarded.
-func guarding(id engine.RewriteID, keys []OutsideKey) (engine.RewriteID, error) {
+// guarding is rewrite with the foreign keys to tables outside of the move
+// guarded in what it writes. The guard writes a line at a time, so its output
+// is buffered.
+func guarding(rewrite engine.Rewrite, keys []OutsideKey) engine.Rewrite {
 	if len(keys) == 0 {
-		return id, nil
-	}
-	list, err := json.Marshal(keys)
-	if err != nil {
-		return "", fmt.Errorf("postgresql: naming foreign keys: %w", err)
-	}
-	return id + outsideMark + engine.RewriteID(list), nil
-}
-
-// guarded is rewrite with the keys in list guarded in what it writes.
-func guarded(rewrite engine.Rewrite, list string) (engine.Rewrite, error) {
-	var keys []OutsideKey
-	if err := json.Unmarshal([]byte(list), &keys); err != nil {
-		return nil, fmt.Errorf("postgresql: reading the names of foreign keys: %w", err)
+		return rewrite
 	}
 	return func(r io.Reader, w io.Writer) error {
-		guard := &keyGuard{w: w, keys: keys}
+		out := bufio.NewWriterSize(w, 1<<16)
+		guard := &keyGuard{w: out, keys: keys}
 		if err := rewrite(r, guard); err != nil {
 			return err
 		}
-		return guard.flush()
-	}, nil
+		if err := guard.flush(); err != nil {
+			return err
+		}
+		return out.Flush()
+	}
 }
 
 // keyGuard writes a dump on to w, with the statements that add its foreign

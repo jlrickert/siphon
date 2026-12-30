@@ -1,12 +1,12 @@
 package postgres
 
 import (
-	"bytes"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jlrickert/siphon/engine"
+	"github.com/jlrickert/siphon/internal/enginekit"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,17 +34,24 @@ var srcConnection = []string{"--host=db1", "--port=5433", "--username=app", "--d
 
 func dumpPlan(t *testing.T, spec engine.Spec, facts engine.Facts) *engine.DumpPlan {
 	t.Helper()
-	p, err := Planner{}.Dump(spec, facts, source)
+	p, err := planner{}.Dump(spec, facts, source)
 	require.NoError(t, err)
 	return p
+}
+
+// requireRewrite requires a step's rewrite to do what want does.
+func requireRewrite(t *testing.T, want, got engine.Rewrite) {
+	t.Helper()
+	require.NotNil(t, got)
+	require.Equal(t, rewritten(t, want, dumped), rewritten(t, got, dumped))
 }
 
 func names(p *engine.DumpPlan) []string {
 	var out []string
 	for _, step := range p.Steps {
 		name := string(step.Phase)
-		if step.Covers.Table != "" {
-			name += " " + step.Covers.Table
+		if !step.Covers.Table.IsZero() {
+			name += " " + step.Covers.Table.String()
 		}
 		if step.Chunk > 0 {
 			name += "#" + string(rune('0'+step.Chunk))
@@ -67,7 +74,7 @@ func TestEngine_Caps(t *testing.T) {
 	e := New()
 	require.Equal(t, engine.PostgreSQL, e.Kind())
 	caps := e.Caps()
-	require.True(t, caps.Servers && caps.Network && caps.Snapshot && caps.ParallelData && caps.CreateDatabase && caps.Definers && caps.Others)
+	require.True(t, caps.Servers && caps.Network && caps.Snapshot && caps.ParallelData && caps.CreateDatabase && caps.Definers && caps.Others && caps.TriggersOfTables)
 	require.False(t, caps.Lock, "pg_dump locks nothing more than it does anyway, so a lock is refused, not ignored")
 	require.Equal(t, 5432, caps.DefaultPort)
 	require.Equal(t, ".s.PGSQL.5433", e.ToolSocket(5433))
@@ -89,28 +96,67 @@ func TestDump_WholeDatabase(t *testing.T) {
 		require.False(t, step.Parallel)
 	}
 	require.True(t, data.Parallel)
-	require.Equal(t, engine.Coverage{Kind: engine.CoverTable, Table: "orders"}, data.Covers)
+	require.Equal(t, engine.Coverage{Kind: engine.CoverTable, Table: orders.Object}, data.Covers)
 	require.Equal(t, int64(4096), data.Estimate)
 
 	connection := append(srcConnection, "--no-owner", "--no-privileges")
 	exclude := []string{`--exclude-table="public"."left out"`, `--exclude-table="x"."v"`}
 	require.Equal(t, append(append(connection, "--schema-only", "--clean", "--if-exists"), exclude...), drop.Dump.Args)
 	require.Equal(t, append(append(connection, "--section=pre-data"), exclude...), pre.Dump.Args)
-	require.Equal(t, append(connection, "--data-only", `--table="public"."orders"`), data.Dump.Args)
-	require.Equal(t, append(connection, "--data-only", `--table="audit"."Log Entries"`), p.Steps[3].Dump.Args)
+	// Rows are read with a query, which a rewrite has nothing to do for.
+	require.Equal(t, LoadTool, data.Dump.Tool)
+	require.Contains(t, data.Dump.Args, `--command=COPY (SELECT "id", "created_at", "day" FROM ONLY "public"."orders") TO STDOUT`)
+	require.Contains(t, data.Dump.Args, "--command="+qualifiedNames)
+	require.NotContains(t, data.Dump.Args, "--command="+extended)
+	require.Nil(t, data.Rewrite)
 	require.Equal(t, append(append(connection, "--section=post-data"), exclude...), post.Dump.Args)
 	require.Equal(t, DumpTool, drop.Dump.Tool)
 
-	require.Equal(t, RewriteKeepDrops, drop.Rewrite)
-	require.Equal(t, RewriteFixHeader, pre.Rewrite)
-	require.Equal(t, RewriteFixHeader, data.Rewrite)
-	require.Equal(t, RewriteFixHeader, post.Rewrite)
+	requireRewrite(t, keepDrops, drop.Rewrite)
+	requireRewrite(t, fixHeader, pre.Rewrite)
+	requireRewrite(t, fixHeader, post.Rewrite)
 	require.Empty(t, p.Notices)
+}
+
+func TestPlan_WhatIsInNoTable(t *testing.T) {
+	t.Parallel()
+	facts := Facts{Loose: []engine.Object{{Name: "tickets"}}, LargeObjects: true}
+	spec := engine.Spec{Tables: []engine.TableWork{{Table: orders}}, Others: true}
+	p := dumpPlan(t, spec, facts)
+	require.Equal(t, []string{"drop", "pre-data", "data orders", "sequences", "post-data"}, names(p))
+	args := p.Steps[3].Dump.Args
+	require.Equal(t, `--command=SELECT format('SELECT pg_catalog.setval(%L, %s, %L);', '"public"."tickets"', last_value, is_called) FROM "public"."tickets"`, args[len(args)-1])
+	require.Equal(t, engine.CoverAll, p.Steps[3].Covers.Kind)
+	require.Equal(t, []string{NoticeLargeObjects}, codes(p.Notices))
+
+	// pg_dump takes both in a snapshot of the whole database.
+	spec.Read = engine.Snapshot{}
+	p = dumpPlan(t, spec, facts)
+	require.Equal(t, []string{"snapshot"}, names(p))
+	require.Empty(t, p.Notices)
+	spec.Others = false
+	require.Equal(t, []string{NoticeLargeObjects}, codes(dumpPlan(t, spec, facts).Notices))
+}
+
+func TestPlan_RowsOnlyPgDumpWrites(t *testing.T) {
+	t.Parallel()
+	bare, computed := orders, items
+	bare.Columns, computed.Columns = nil, []engine.Column{{Name: "one", Type: "integer"}}
+	facts := Facts{Dumped: []string{auditLog.String()}, Generated: map[string][]string{"order_items": {"one"}}}
+	p := dumpPlan(t, engine.Spec{Tables: []engine.TableWork{{Table: bare}, {Table: auditLog}, {Table: computed}}}, facts)
+	for i, table := range []string{`"public"."orders"`, `"audit"."Log Entries"`, `"public"."order_items"`} {
+		step := p.Steps[2+i]
+		require.Equal(t, append(srcConnection, "--no-owner", "--no-privileges", "--data-only", "--table="+table), step.Dump.Args)
+		requireRewrite(t, fixHeader, step.Rewrite)
+	}
+	// Some rows of one are the caller's choice, which pg_dump cannot make.
+	p = dumpPlan(t, engine.Spec{Tables: []engine.TableWork{{Table: auditLog, Filter: engine.RowFilter{Limit: 1}}}}, facts)
+	require.Equal(t, LoadTool, p.Steps[2].Dump.Tool)
 }
 
 func TestLoader(t *testing.T) {
 	t.Parallel()
-	loader, err := Planner{}.Loader(destination)
+	loader, err := planner{}.Loader(destination)
 	require.NoError(t, err)
 	// The destination is a socket: its directory is the host.
 	require.Equal(t, LoadTool, loader.Call.Tool)
@@ -119,19 +165,19 @@ func TestLoader(t *testing.T) {
 	require.Equal(t, map[string]string{"destination.pgpass": "*:*:*:*:other\n"}, loader.Files)
 	require.Contains(t, loader.Call.Env, "PGPASSFILE="+engine.FileRef("destination.pgpass"))
 
-	_, err = Planner{}.Loader(engine.ToolAccess{Socket: "/tmp/x/not-a-socket", Database: "shop"})
+	_, err = planner{}.Loader(engine.ToolAccess{Socket: "/tmp/x/not-a-socket", Database: "shop"})
 	require.ErrorContains(t, err, "is not named")
-	_, err = Planner{}.Loader(engine.ToolAccess{Socket: "/tmp/x/.s.PGSQL.x", Database: "shop"})
+	_, err = planner{}.Loader(engine.ToolAccess{Socket: "/tmp/x/.s.PGSQL.x", Database: "shop"})
 	require.ErrorContains(t, err, "does not end in a port")
-	_, err = Planner{}.Loader(engine.ToolAccess{Host: "db"})
+	_, err = planner{}.Loader(engine.ToolAccess{Host: "db"})
 	require.ErrorContains(t, err, "no database")
-	_, err = Planner{}.Loader(engine.ToolAccess{Path: "/x.db", Database: "x"})
+	_, err = planner{}.Loader(engine.ToolAccess{Path: "/x.db", Database: "x"})
 	require.ErrorContains(t, err, "is a file")
-	_, err = Planner{}.Loader(engine.ToolAccess{Database: "x"})
+	_, err = planner{}.Loader(engine.ToolAccess{Database: "x"})
 	require.ErrorContains(t, err, "nowhere to connect")
 
 	// A host without a port is the default port.
-	loader, err = Planner{}.Loader(engine.ToolAccess{Host: "db", Database: "x"})
+	loader, err = planner{}.Loader(engine.ToolAccess{Host: "db", Database: "x"})
 	require.NoError(t, err)
 	require.Contains(t, loader.Call.Args, "--port=5432")
 	require.NotContains(t, strings.Join(loader.Call.Args, " "), "--username")
@@ -142,7 +188,7 @@ func TestPlan_PasswordsAreOnlyInPrivateFiles(t *testing.T) {
 	p := dumpPlan(t, engine.Spec{Tables: []engine.TableWork{
 		{Table: orders}, {Table: items, Filter: engine.RowFilter{Limit: 5}},
 	}}, nil)
-	loader, err := Planner{}.Loader(destination)
+	loader, err := planner{}.Loader(destination)
 	require.NoError(t, err)
 	require.Equal(t, map[string]string{"source.pgpass": `*:*:*:*:s3\:cr\\et` + "\n"}, p.Files)
 
@@ -156,7 +202,7 @@ func TestPlan_PasswordsAreOnlyInPrivateFiles(t *testing.T) {
 	require.Greater(t, len(calls), 3)
 	for _, call := range calls {
 		text := strings.Join(append(call.Args, call.Env...), " ")
-		require.NotContains(t, text, "cr")
+		require.NotContains(t, text, "s3")
 		require.NotContains(t, text, "other")
 		// What the environment siphon runs in says cannot send the tools
 		// elsewhere, or log them in with another password.
@@ -170,7 +216,7 @@ func TestPlan_NoPasswordStillKeepsThePgpassOut(t *testing.T) {
 	t.Parallel()
 	access := source
 	access.Login.Password = ""
-	p, err := Planner{}.Dump(engine.Spec{Tables: []engine.TableWork{{Table: orders}}}, nil, access)
+	p, err := planner{}.Dump(engine.Spec{Tables: []engine.TableWork{{Table: orders}}}, nil, access)
 	require.NoError(t, err)
 	// An empty file, so the user's ~/.pgpass is not read for a password.
 	require.Equal(t, map[string]string{"source.pgpass": ""}, p.Files)
@@ -182,10 +228,10 @@ func TestPlan_AnAgentSessionGetsNoPasswordFile(t *testing.T) {
 		Socket: "/tmp/agent-1/.s.PGSQL.5432", Database: "shop",
 		Login: engine.Login{Preauthenticated: true},
 	}
-	p, err := Planner{}.Dump(engine.Spec{Tables: []engine.TableWork{{Table: orders}}, Others: true}, nil, access)
+	p, err := planner{}.Dump(engine.Spec{Tables: []engine.TableWork{{Table: orders}}, Others: true}, nil, access)
 	require.NoError(t, err)
 	require.Empty(t, p.Files)
-	loader, err := Planner{}.Loader(access)
+	loader, err := planner{}.Loader(access)
 	require.NoError(t, err)
 	require.Empty(t, loader.Files)
 	for _, call := range []engine.ToolCall{p.Steps[0].Dump, loader.Call} {
@@ -211,8 +257,8 @@ func TestPlan_ScopedSelectionNamesItsTables(t *testing.T) {
 	require.Empty(t, p.Steps)
 
 	// Triggers alone cannot be dumped: pg_dump takes them with their tables.
-	_, err := Planner{}.Dump(engine.Spec{Content: engine.ContentStructure,
-		Triggers: []engine.Trigger{{Object: engine.Object{Name: "trg"}, Table: "orders"}}}, nil, source)
+	_, err := planner{}.Dump(engine.Spec{Content: engine.ContentStructure,
+		Triggers: []engine.Trigger{{Object: engine.Object{Name: "trg"}, Table: engine.Object{Name: "orders"}}}}, nil, source)
 	require.ErrorIs(t, err, engine.ErrUnsupported)
 }
 
@@ -245,35 +291,30 @@ func TestPlan_FilteredRowsAreReadWithAQuery(t *testing.T) {
 	require.Contains(t, p.Notices[0].Text, "NOT VALID")
 
 	data := p.Steps[2]
-	require.Empty(t, data.Rewrite)
+	require.Nil(t, data.Rewrite)
 	dump := data.Dump
 	require.Equal(t, LoadTool, dump.Tool)
-	require.Subset(t, dump.Env, []string{"PGDATESTYLE=ISO", "PGTZ=UTC", "PGCLIENTENCODING=UTF8",
-		"PGOPTIONS=-c intervalstyle=postgres -c extra_float_digits=3 -c default_transaction_read_only=on"})
+	require.Contains(t, dump.Env, "PGOPTIONS=-c default_transaction_read_only=on")
 	require.Equal(t, append(srcConnection, "--no-psqlrc", "--quiet", "--no-align", "--tuples-only", "--set=ON_ERROR_STOP=1"),
-		dump.Args[:len(dump.Args)-6])
-	commands := dump.Args[len(dump.Args)-6:]
+		dump.Args[:len(dump.Args)-7])
+	commands := dump.Args[len(dump.Args)-7:]
 	// The session is read-only before anything runs.
 	require.Equal(t, `--command=SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY`, commands[0])
-	require.Equal(t, `--command=SELECT 'SET client_encoding = ''UTF8'';`+"\n"+`SET standard_conforming_strings = on;`+"\n"+
-		`COPY "public"."orders" ("id", "created_at", "day") FROM stdin;'`, commands[1])
-	// The rows, which hold the raw Where, go in the extended protocol.
-	require.Equal(t, `--command=\bind`, commands[2])
+	require.Equal(t, "--command="+rowSettings, commands[1])
+	require.Equal(t, "--command=SELECT "+quoteLiteral(loadSettings+
+		`COPY "public"."orders" ("id", "created_at", "day") FROM stdin;`), commands[2])
+	// The rows, which hold the raw Where, go in the extended protocol, under the
+	// login's own search path.
+	require.Equal(t, `--command=\bind`, commands[3])
 	require.Equal(t, `--command=COPY (SELECT "id", "created_at", "day" FROM ONLY "public"."orders" `+
-		`WHERE (status = 'paid') AND "created_at" >= '2026-12-01 14:30:00+00' ORDER BY "created_at" DESC LIMIT 10) TO STDOUT`, commands[3])
-	require.Equal(t, `--command=SELECT chr(92) || '.'`, commands[4])
+		`WHERE (status = 'paid') AND "created_at" >= '2026-12-01 14:30:00+00' ORDER BY "created_at" DESC LIMIT 10) TO STDOUT`, commands[4])
+	require.Equal(t, `--command=SELECT chr(92) || '.'`, commands[5])
 	require.Equal(t, `--command=SELECT format('SELECT pg_catalog.setval(%L, %s, %L);', '"public"."orders_id_seq"', last_value, is_called) FROM "public"."orders_id_seq"`,
-		commands[5])
+		commands[6])
 
 	// With rows left behind, foreign keys are added without checking them.
 	post := p.Steps[3]
-	require.Equal(t, RewriteUncheckKeys, post.Rewrite)
-	rewrite, err := Planner{}.Rewrite(post.Rewrite)
-	require.NoError(t, err)
-	var out bytes.Buffer
-	require.NoError(t, rewrite(strings.NewReader(
-		"ALTER TABLE ONLY public.order_items\n    ADD CONSTRAINT fk FOREIGN KEY (order_id) REFERENCES public.orders(id);\n"), &out))
-	require.Contains(t, out.String(), "REFERENCES public.orders(id) NOT VALID;")
+	requireRewrite(t, uncheckKeys, post.Rewrite)
 }
 
 func TestPlan_ChunksComeFromTheFacts(t *testing.T) {
@@ -283,7 +324,7 @@ func TestPlan_ChunksComeFromTheFacts(t *testing.T) {
 		Read:   engine.PerTable{ChunkRows: 300},
 	}
 	facts := Facts{
-		Ranges:    map[string]KeyRange{"order_items": {Low: 1, High: 1200}},
+		Ranges:    map[string]enginekit.KeyRange{"order_items": {Low: 1, High: 1200}},
 		Sequences: map[string][]engine.Object{"order_items": {{Name: "order_items_id_seq"}}},
 	}
 	p := dumpPlan(t, spec, facts)
@@ -294,8 +335,7 @@ func TestPlan_ChunksComeFromTheFacts(t *testing.T) {
 	for _, step := range p.Steps[3:7] {
 		require.True(t, step.Parallel)
 		require.Equal(t, int64(9000/4), step.Estimate)
-		require.Equal(t, `--command=\bind`, step.Dump.Args[len(srcConnection)+5+2])
-		bounds = append(bounds, step.Dump.Args[len(srcConnection)+5+3])
+		bounds = append(bounds, step.Dump.Args[len(srcConnection)+5+4])
 	}
 	require.Contains(t, bounds[0], `WHERE "id" < 301)`)
 	require.Contains(t, bounds[1], `WHERE "id" >= 301 AND "id" < 601)`)
@@ -304,7 +344,7 @@ func TestPlan_ChunksComeFromTheFacts(t *testing.T) {
 	require.Contains(t, strings.Join(p.Steps[3].Dump.Args, " "), "setval")
 	require.NotContains(t, strings.Join(p.Steps[4].Dump.Args, " "), "setval")
 	// Rows were not filtered: the keys are checked.
-	require.Equal(t, RewriteFixHeader, p.Steps[7].Rewrite)
+	requireRewrite(t, fixHeader, p.Steps[7].Rewrite)
 
 	// A limit is the newest rows, not a range; without structure the
 	// destination's keys decide the order, one table at a time.
@@ -325,7 +365,7 @@ func TestPlan_DataOnly(t *testing.T) {
 	}
 	facts := Facts{
 		References: map[string][]string{"order_items": {"orders"}},
-		Triggers:   []engine.Trigger{{Object: engine.Object{Name: "trg"}, Table: "order_items"}},
+		Triggers:   []engine.Trigger{{Object: engine.Object{Name: "trg"}, Table: engine.Object{Name: "order_items"}}},
 	}
 	p := dumpPlan(t, spec, facts)
 	// Tables after the tables they refer to.
@@ -337,10 +377,10 @@ func TestPlan_DataOnly(t *testing.T) {
 	for _, step := range p.Steps {
 		require.False(t, step.Parallel)
 	}
-	require.Equal(t, []string{NoticeTriggersFire}, codes(p.Notices))
+	require.Equal(t, []string{engine.NoticeTriggersFire}, codes(p.Notices))
 	require.Contains(t, p.Notices[0].Text, "order_items")
 	// The destination's triggers find what they use by its search path.
-	require.Equal(t, RewriteRowsHeader, p.Steps[1].Rewrite)
+	requireRewrite(t, keepSearchPath, p.Steps[1].Rewrite)
 
 	spec.Content = engine.ContentDataAppend
 	require.Equal(t, []string{"data audit.Log Entries", "data orders", "data order_items"}, names(dumpPlan(t, spec, facts)))
@@ -354,7 +394,7 @@ func TestPlan_DataOnly(t *testing.T) {
 
 func TestPlan_TriggersMoveWithTheirTables(t *testing.T) {
 	t.Parallel()
-	trigger := engine.Trigger{Object: engine.Object{Name: "trg"}, Table: "orders"}
+	trigger := engine.Trigger{Object: engine.Object{Name: "trg"}, Table: engine.Object{Name: "orders"}}
 	spec := engine.Spec{Tables: []engine.TableWork{{Table: orders}}, Triggers: []engine.Trigger{trigger}}
 	facts := Facts{Triggers: []engine.Trigger{trigger}}
 	require.Empty(t, dumpPlan(t, spec, facts).Notices)
@@ -372,7 +412,7 @@ func TestPlan_Snapshot(t *testing.T) {
 	require.Equal(t, []string{"snapshot"}, names(p))
 	step := p.Steps[0]
 	require.Equal(t, engine.CoverAll, step.Covers.Kind)
-	require.Equal(t, RewriteFixHeader, step.Rewrite)
+	requireRewrite(t, fixHeader, step.Rewrite)
 	require.Equal(t, int64(4096+9000), step.Estimate)
 	require.Equal(t, append(srcConnection, "--no-owner", "--no-privileges", "--clean", "--if-exists"), step.Dump.Args)
 
@@ -381,38 +421,25 @@ func TestPlan_Snapshot(t *testing.T) {
 	spec.Content = engine.ContentDataReplace
 	step = dumpPlan(t, spec, nil).Steps[0]
 	require.Contains(t, step.Dump.Args, "--data-only")
-	require.Equal(t, RewriteRowsHeader, step.Rewrite)
+	requireRewrite(t, keepSearchPath, step.Rewrite)
 	require.Equal(t, `TRUNCATE TABLE "public"."orders", "public"."order_items";`+"\n", step.Prologue)
 
 	spec.Tables[0].Filter = engine.RowFilter{Limit: 5}
-	_, err := Planner{}.Dump(spec, nil, source)
+	_, err := planner{}.Dump(spec, nil, source)
 	require.ErrorContains(t, err, "cannot filter rows")
 
-	_, err = Planner{}.Dump(engine.Spec{Read: engine.Snapshot{}}, nil, source)
+	_, err = planner{}.Dump(engine.Spec{Read: engine.Snapshot{}}, nil, source)
 	require.ErrorContains(t, err, "nothing is selected")
 }
 
 func TestPlan_Refusals(t *testing.T) {
 	t.Parallel()
-	_, err := Planner{}.Dump(engine.Spec{}, nil, engine.ToolAccess{Host: "db"})
+	_, err := planner{}.Dump(engine.Spec{}, nil, engine.ToolAccess{Host: "db"})
 	require.ErrorContains(t, err, "no database")
-	_, err = Planner{}.Dump(engine.Spec{Read: engine.PerTable{Lock: true}}, nil, source)
+	_, err = planner{}.Dump(engine.Spec{Read: engine.PerTable{Lock: true}}, nil, source)
 	require.ErrorIs(t, err, engine.ErrUnsupported)
-	_, err = Planner{}.Dump(engine.Spec{}, struct{}{}, source)
+	_, err = planner{}.Dump(engine.Spec{}, struct{}{}, source)
 	require.ErrorContains(t, err, "another engine")
-	_, err = Planner{}.Rewrite("strip-definer")
-	require.Error(t, err)
-	for _, id := range []engine.RewriteID{RewriteFixHeader, RewriteKeepDrops, RewriteUncheckKeys, RewriteRowsHeader} {
-		rewrite, err := Planner{}.Rewrite(id)
-		require.NoError(t, err, id)
-		require.NotNil(t, rewrite, id)
-	}
-
-	// Facts by pointer serve as well.
-	p, err := Planner{}.Dump(engine.Spec{Tables: []engine.TableWork{{Table: orders}}, Others: true},
-		&Facts{Excluded: []engine.Object{{Name: "x"}}}, source)
-	require.NoError(t, err)
-	require.Contains(t, p.Steps[0].Dump.Args, `--exclude-table="public"."x"`)
 }
 
 func TestPlan_IsPure(t *testing.T) {
@@ -421,8 +448,13 @@ func TestPlan_IsPure(t *testing.T) {
 		Tables: []engine.TableWork{{Table: orders, Filter: engine.RowFilter{Where: "id > 1"}}, {Table: items}, {Table: auditLog}},
 		Read:   engine.PerTable{ChunkRows: 100}, Others: true,
 	}
-	facts := Facts{Ranges: map[string]KeyRange{"order_items": {Low: 1, High: 1200}}, Excluded: []engine.Object{{Name: "a"}}}
-	require.Equal(t, dumpPlan(t, spec, facts), dumpPlan(t, spec, facts))
+	facts := Facts{Ranges: map[string]enginekit.KeyRange{"order_items": {Low: 1, High: 1200}}, Excluded: []engine.Object{{Name: "a"}}}
+	once, again := dumpPlan(t, spec, facts), dumpPlan(t, spec, facts)
+	for i := range once.Steps {
+		// Functions do not compare.
+		once.Steps[i].Rewrite, again.Steps[i].Rewrite = nil, nil
+	}
+	require.Equal(t, once, again)
 }
 
 func TestSelectTail(t *testing.T) {
@@ -440,7 +472,7 @@ func TestSelectTail(t *testing.T) {
 
 func TestReduceError(t *testing.T) {
 	t.Parallel()
-	reduce := Planner{}.ReduceError
+	reduce := planner{}.ReduceError
 	require.Equal(t,
 		`ERROR: duplicate key value violates unique constraint "customers_pkey" DETAIL: Key (id)=(1) already exists.`,
 		reduce("psql:<stdin>:14: ERROR:  duplicate key value violates unique constraint \"customers_pkey\"\n"+
@@ -467,4 +499,17 @@ func TestQuoting(t *testing.T) {
 	require.Equal(t, `"public"."orders"`, qualified(engine.Object{Name: "orders"}))
 	require.True(t, isInteger("bigint"))
 	require.False(t, isInteger("numeric(10,2)"))
+}
+
+func TestCheckTool(t *testing.T) {
+	t.Parallel()
+	e := New()
+	require.Equal(t, []int{17}, e.Series("17.6 (Debian 17.6-1.pgdg13+1)"))
+	require.Nil(t, e.Series("unknown"))
+	require.Empty(t, e.CheckTool("pg_dump (PostgreSQL) 18.1 (Debian 18.1-1)", "18.3"))
+	require.Empty(t, e.CheckTool("pg_dump (PostgreSQL) 19.0", "18.3"))
+	require.Empty(t, e.CheckTool("pg_dump", "18.3"))
+	notices := e.CheckTool("pg_dump (PostgreSQL) 17.6", "18.3")
+	require.Equal(t, []string{engine.NoticeToolOlder}, codes(notices))
+	require.Contains(t, notices[0].Text, "of PostgreSQL 17 and the server of 18")
 }

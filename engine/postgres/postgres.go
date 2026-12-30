@@ -1,6 +1,38 @@
 // Package postgres is the PostgreSQL engine: a session of the pgx driver
-// over an engine.Link, and a planner whose dumps are pg_dump (and psql, for
-// rows pg_dump cannot pick) and whose loads are psql.
+// over an engine.Link, and a planner whose dumps are pg_dump for
+// definitions and psql for rows, and whose loads are psql.
+//
+// Things to keep true:
+//
+//   - A session dials only through its link and looks no name up. Its settings
+//     are parsed from a string that names every key the PG* environment,
+//     ~/.pgpass or a service file could set, so none of them changes where or
+//     how it logs in. The tools are given a password file of the plan's, or an
+//     empty one, and the variables that could send them elsewhere emptied.
+//   - Definitions are one pg_dump per section for the whole selection: only
+//     pg_dump knows an order they load in. Everything the move creates is
+//     dropped before anything is created, and never with CASCADE: a table that
+//     something left out depends on fails the step.
+//   - pg_dump only picks tables. With Spec.Others a dump is the whole database
+//     less what is left out; without, the tables named and none of the types or
+//     functions they need. Triggers go with their tables.
+//   - Rows are read by psql's COPY: every pg_dump reads the whole catalog first,
+//     and it can neither filter rows nor split a table. The session is read-only
+//     on the server and sets what pg_dump sets for itself (rowSettings), and a
+//     COPY that holds a raw Where goes in the extended protocol, so a Where
+//     cannot add statements that switch the session back and write. The rows
+//     of a few tables stay pg_dump's (Facts.Dumped), and the sequences no
+//     column owns get their values in a step of their own.
+//   - With rows filtered, foreign keys are added NOT VALID. A key to a table
+//     that does not move is added in a block that lets the destination decide:
+//     it must not fail the step that holds the primary keys and indexes too.
+//   - Rows alone load into the destination's tables with its keys and triggers
+//     in force: one table at a time, in foreign-key order, never split.
+//   - Every load is one transaction that stops at its first error, so a step
+//     that fails leaves nothing of itself.
+//   - pg_dump 17 and later open with a setting older servers reject; every
+//     rewrite replaces it, at the top of a dump only. \restrict lines need psql
+//     17.6 or later to load.
 package postgres
 
 import (
@@ -15,6 +47,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jlrickert/siphon/engine"
+	"github.com/jlrickert/siphon/internal/enginekit"
 )
 
 // DefaultPort is the port a PostgreSQL server listens on.
@@ -23,6 +56,10 @@ const DefaultPort = 5432
 // serverDatabase is the database a session on the server itself works in:
 // every server has it. It is never listed.
 const serverDatabase = "postgres"
+
+// noSuchDatabase is the server's code for a database it does not have
+// (invalid_catalog_name).
+const noSuchDatabase = "3D000"
 
 // socketPrefix is how libpq names a server's unix socket inside a
 // directory; the port is appended. Every PostgreSQL client finds sockets by
@@ -55,6 +92,8 @@ func (*Engine) Caps() engine.Caps {
 		CreateDatabase: true,
 		Definers:       true,
 		Others:         true,
+
+		TriggersOfTables: true,
 	}
 }
 
@@ -68,14 +107,33 @@ func (*Engine) ToolSocket(port int) string {
 }
 
 // Planner returns the engine's planner.
-func (*Engine) Planner() engine.Planner { return Planner{} }
+func (*Engine) Planner() engine.Planner { return planner{} }
+
+// Series is the major version of a server: servers of one differ in fixes
+// only.
+func (*Engine) Series(serverVersion string) []int {
+	return enginekit.VersionNumbers(serverVersion, 1)
+}
+
+// CheckTool warns of a pg_dump older than the server, which it refuses to
+// dump.
+func (e *Engine) CheckTool(toolVersion, serverVersion string) []engine.Notice {
+	tool, server := e.Series(toolVersion), e.Series(serverVersion)
+	if tool == nil || server == nil || tool[0] >= server[0] {
+		return nil
+	}
+	return []engine.Notice{{
+		Code: engine.NoticeToolOlder, Subject: DumpTool,
+		Text: fmt.Sprintf("pg_dump is of PostgreSQL %d and the server of %d; it refuses to dump a server newer than itself", tool[0], server[0]),
+	}}
+}
 
 // connString is what a session's settings are parsed from. pgx merges the
 // PG* environment and the user's ~/.pgpass and service file into whatever
 // it parses, and a key named here is not taken from them, so nothing of
 // the environment siphon runs in changes where or how a session logs in.
-// Every field that matters is set again after parsing all the same. As for
-// the login proxy, a PGSERVICE that names no service still fails it.
+// Every field that matters is set again after parsing all the same. A
+// PGSERVICE that names no service still fails it.
 const connString = "host=postgresql port=5432 user=siphon dbname=postgres password='' passfile='' " +
 	"sslmode=disable sslcertmode=disable sslkey='' sslcert='' sslrootcert='' sslpassword='' sslsni=0 " +
 	"sslnegotiation=postgres connect_timeout=0 target_session_attrs=any channel_binding=prefer " +
@@ -87,7 +145,7 @@ const connString = "host=postgresql port=5432 user=siphon dbname=postgres passwo
 //
 // Every connection is the link's: the driver dials nothing itself and
 // looks no name up, as the far side may be behind an SSH host. A link that
-// is Preauthenticated is an agent session: any user, no password, no TLS.
+// is Preauthenticated takes any user, no password and no TLS.
 // Otherwise the driver logs in as the link says, and over TCP asks for TLS
 // first, takes the server's certificate as it is, and speaks in the clear
 // to a server that has none (libpq's sslmode=prefer, which is what psql
@@ -124,10 +182,14 @@ func (e *Engine) Open(ctx context.Context, link engine.Link, database string) (e
 		_ = first.Close()
 	}
 	mu.Unlock()
+	var refused *pgconn.PgError
+	if errors.As(err, &refused) && refused.Code == noSuchDatabase {
+		return nil, fmt.Errorf("postgresql: %w: %s", engine.ErrNoSuchDatabase, database)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("postgresql: %w", err)
 	}
-	return &Session{conn: conn}, nil
+	return &session{conn: conn}, nil
 }
 
 // connConfig is how a session logs in, to database (the server's own when
@@ -145,8 +207,7 @@ func connConfig(login engine.Login, database string, useTLS bool) (*pgx.ConnConf
 	cfg.Database = database
 	cfg.User, cfg.Password = login.User, login.Password
 	if login.Preauthenticated {
-		// The agent logs in itself: any user will do, no password is asked
-		// for, and its socket has no TLS.
+		// Any user will do, no password is asked for, and there is no TLS.
 		cfg.Password, useTLS = "", false
 		if cfg.User == "" {
 			cfg.User = "siphon"

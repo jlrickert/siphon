@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jlrickert/siphon/engine"
+	"github.com/jlrickert/siphon/internal/enginekit"
 )
 
 // Facts is what a PostgreSQL session gathers about the source for its
@@ -19,13 +20,24 @@ type Facts struct {
 	Excluded []engine.Object
 	// Ranges are the lowest and highest keys of the tables a spec may split
 	// into chunks.
-	Ranges map[string]KeyRange
+	Ranges map[string]enginekit.KeyRange
+	// Dumped are the spec's tables whose rows only pg_dump writes right: of
+	// an extension's table it knows which rows are the user's, and those of
+	// a hash partition it can load through the partitioned table, as a
+	// value's hash may differ between servers.
+	Dumped []string
 	// Generated are the columns of each table whose values the server
 	// computes, which a load cannot write.
 	Generated map[string][]string
 	// Sequences are the sequences each table owns (its serial and identity
-	// columns'), as a COPY of some of its rows must set them itself.
+	// columns'), as a COPY of its rows must set them itself.
 	Sequences map[string][]engine.Object
+	// Loose are the sequences no column owns, which move with the rest of
+	// the database, and whose values no table's rows bring.
+	Loose []engine.Object
+	// LargeObjects is whether the database holds large objects, which are
+	// in no table, so only a snapshot of the whole database has them.
+	LargeObjects bool
 	// References are, for each table of the spec, the other tables of the
 	// spec its foreign keys point at: the order rows load in when the
 	// destination's keys are in force.
@@ -39,33 +51,27 @@ type Facts struct {
 	Triggers []engine.Trigger
 }
 
-// KeyRange is the lowest and highest value of a table's integer key.
-type KeyRange struct{ Low, High int64 }
-
 // readsByQuery reports whether a table's rows are read with a query rather
-// than pg_dump: pg_dump cannot filter rows, nor read part of a table.
-func readsByQuery(work engine.TableWork, chunked bool) bool {
-	return !work.Filter.IsZero() || chunked
+// than pg_dump. Every pg_dump reads the whole catalog before a row, so with
+// many tables most of a move would be that.
+func (f Facts) readsByQuery(work engine.TableWork) bool {
+	name := work.Table.String()
+	return !work.Filter.IsZero() ||
+		(!slices.Contains(f.Dumped, name) && len(work.Table.Columns) > len(f.Generated[name]))
 }
 
-// mayChunk reports whether a table is one to split into key ranges, before
-// its range is known: only when structure moves (data alone loads in
-// foreign-key order, one table at a time), only a table with more rows than
-// a chunk and a single integer key, and never one whose rows are limited,
-// as the newest rows are not a range.
-func mayChunk(spec engine.Spec, work engine.TableWork) bool {
-	read, _ := spec.Read.(engine.PerTable)
-	table := work.Table
-	if !spec.Content.Structure() || read.ChunkRows <= 0 || table.Rows <= read.ChunkRows ||
-		work.Filter.Limit > 0 || len(table.PrimaryKey) != 1 {
-		return false
+// chunkKey is the column a table may be split into key ranges by. A move
+// without structure loads in foreign-key order, one table at a time, and
+// splits none.
+func chunkKey(spec engine.Spec, work engine.TableWork) (string, bool) {
+	if !spec.Content.Structure() {
+		return "", false
 	}
-	column, _ := table.Column(table.PrimaryKey[0])
-	return isInteger(column.Type)
+	return enginekit.ChunkKey(spec, work, isInteger)
 }
 
 // Facts gathers what the planner needs for spec.
-func (s *Session) Facts(ctx context.Context, spec engine.Spec) (engine.Facts, error) {
+func (s *session) Facts(ctx context.Context, spec engine.Spec) (engine.Facts, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	facts := Facts{}
@@ -75,12 +81,10 @@ func (s *Session) Facts(ctx context.Context, spec engine.Spec) (engine.Facts, er
 	}
 
 	if _, snapshot := spec.Read.(engine.Snapshot); !snapshot && spec.Content.Data() {
-		var queried []string
 		for _, work := range spec.Tables {
 			name := work.Table.String()
-			chunk := mayChunk(spec, work)
+			key, chunk := chunkKey(spec, work)
 			if chunk {
-				key := work.Table.PrimaryKey[0]
 				var low, high *int64
 				query := "SELECT min(" + quoteIdent(key) + ")::bigint, max(" + quoteIdent(key) + ")::bigint FROM ONLY " + qualified(work.Table.Object)
 				if err := s.conn.QueryRow(ctx, query).Scan(&low, &high); err != nil {
@@ -90,21 +94,21 @@ func (s *Session) Facts(ctx context.Context, spec engine.Spec) (engine.Facts, er
 				}
 				if low != nil && high != nil {
 					if facts.Ranges == nil {
-						facts.Ranges = map[string]KeyRange{}
+						facts.Ranges = map[string]enginekit.KeyRange{}
 					}
-					facts.Ranges[name] = KeyRange{Low: *low, High: *high}
+					facts.Ranges[name] = enginekit.KeyRange{Low: *low, High: *high}
 				}
 			}
-			if readsByQuery(work, chunk) {
-				queried = append(queried, name)
-			}
 		}
-		if len(queried) > 0 {
+		if len(spec.Tables) > 0 {
 			var err error
-			if facts.Generated, err = s.generatedColumns(ctx, queried); err != nil {
+			if facts.Dumped, err = s.dumpedTables(ctx, chosen); err != nil {
 				return nil, err
 			}
-			if facts.Sequences, err = s.ownedSequences(ctx, queried); err != nil {
+			if facts.Generated, err = s.generatedColumns(ctx, chosen); err != nil {
+				return nil, err
+			}
+			if facts.Sequences, err = s.ownedSequences(ctx, chosen); err != nil {
 				return nil, err
 			}
 		}
@@ -116,13 +120,25 @@ func (s *Session) Facts(ctx context.Context, spec engine.Spec) (engine.Facts, er
 		}
 	}
 
+	if spec.Content.Data() {
+		if err := s.conn.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_largeobject_metadata)").Scan(&facts.LargeObjects); err != nil {
+			return nil, fmt.Errorf("postgresql: looking for large objects: %w", err)
+		}
+	}
+	if spec.Others && spec.Content == engine.ContentAll {
+		var err error
+		if facts.Loose, err = s.looseSequences(ctx); err != nil {
+			return nil, err
+		}
+	}
+
 	if len(spec.Tables) > 0 {
 		triggers, err := s.triggers(ctx)
 		if err != nil {
 			return nil, err
 		}
 		for _, trigger := range triggers {
-			if chosen[trigger.Table] {
+			if chosen[trigger.Table.String()] {
 				facts.Triggers = append(facts.Triggers, trigger)
 			}
 		}
@@ -168,9 +184,38 @@ func (s *Session) Facts(ctx context.Context, spec engine.Spec) (engine.Facts, er
 	return facts, nil
 }
 
+// dumpedTables lists the tables chosen that belong to an extension or are a
+// partition by hash, however far up.
+func (s *session) dumpedTables(ctx context.Context, chosen map[string]bool) ([]string, error) {
+	var tables []string
+	err := s.each(ctx, `
+		SELECT n.nspname, c.relname
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.relkind IN ('r', 'p') AND `+userSchemas+` AND (
+			EXISTS (SELECT 1 FROM pg_depend d
+				WHERE d.classid = 'pg_catalog.pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+			OR (c.relispartition AND EXISTS (SELECT 1 FROM pg_partition_ancestors(c.oid) a
+				JOIN pg_partitioned_table t ON t.partrelid = a.relid WHERE t.partstrat = 'h')))
+		ORDER BY n.nspname, c.relname`, func(rows pgx.Rows) error {
+		var schema, table string
+		if err := rows.Scan(&schema, &table); err != nil {
+			return err
+		}
+		if name := object(schema, table).String(); chosen[name] {
+			tables = append(tables, name)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("postgresql: listing tables that pg_dump reads: %w", err)
+	}
+	return tables, nil
+}
+
 // generatedColumns lists the columns the server computes, of the tables
-// named.
-func (s *Session) generatedColumns(ctx context.Context, tables []string) (map[string][]string, error) {
+// chosen.
+func (s *session) generatedColumns(ctx context.Context, chosen map[string]bool) (map[string][]string, error) {
 	generated := map[string][]string{}
 	err := s.each(ctx, `
 		SELECT n.nspname, c.relname, a.attname
@@ -183,7 +228,7 @@ func (s *Session) generatedColumns(ctx context.Context, tables []string) (map[st
 		if err := rows.Scan(&schema, &table, &column); err != nil {
 			return err
 		}
-		if name := object(schema, table).String(); slices.Contains(tables, name) {
+		if name := object(schema, table).String(); chosen[name] {
 			generated[name] = append(generated[name], column)
 		}
 		return nil
@@ -194,9 +239,9 @@ func (s *Session) generatedColumns(ctx context.Context, tables []string) (map[st
 	return generated, nil
 }
 
-// ownedSequences lists the sequences the tables named own: those of their
+// ownedSequences lists the sequences the tables chosen own: those of their
 // serial columns ('a', auto) and identity columns ('i', internal).
-func (s *Session) ownedSequences(ctx context.Context, tables []string) (map[string][]engine.Object, error) {
+func (s *session) ownedSequences(ctx context.Context, chosen map[string]bool) (map[string][]engine.Object, error) {
 	sequences := map[string][]engine.Object{}
 	err := s.each(ctx, `
 		SELECT tn.nspname, t.relname, sn.nspname, sq.relname
@@ -213,7 +258,7 @@ func (s *Session) ownedSequences(ctx context.Context, tables []string) (map[stri
 			return err
 		}
 		name := object(tableSchema, table).String()
-		if slices.Contains(tables, name) {
+		if chosen[name] {
 			sequences[name] = append(sequences[name], object(schema, sequence))
 		}
 		return nil
@@ -224,9 +269,32 @@ func (s *Session) ownedSequences(ctx context.Context, tables []string) (map[stri
 	return sequences, nil
 }
 
+// looseSequences lists the sequences no column owns.
+func (s *session) looseSequences(ctx context.Context) ([]engine.Object, error) {
+	var sequences []engine.Object
+	err := s.each(ctx, `
+		SELECT n.nspname, c.relname
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.relkind = 'S' AND `+userSchemas+` AND NOT EXISTS (SELECT 1 FROM pg_depend d
+			WHERE d.classid = 'pg_catalog.pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('a', 'i', 'e'))
+		ORDER BY n.nspname, c.relname`, func(rows pgx.Rows) error {
+		var schema, name string
+		if err := rows.Scan(&schema, &name); err != nil {
+			return err
+		}
+		sequences = append(sequences, object(schema, name))
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("postgresql: listing sequences: %w", err)
+	}
+	return sequences, nil
+}
+
 // references lists, for each table chosen, the other chosen tables its
 // foreign keys point at.
-func (s *Session) references(ctx context.Context, chosen map[string]bool) (map[string][]string, error) {
+func (s *session) references(ctx context.Context, chosen map[string]bool) (map[string][]string, error) {
 	refers := map[string][]string{}
 	err := s.each(ctx, `
 		SELECT cn.nspname, c.relname, pn.nspname, p.relname
@@ -256,7 +324,7 @@ func (s *Session) references(ctx context.Context, chosen map[string]bool) (map[s
 // outsideKeys lists the foreign keys of the tables chosen to tables that
 // are not. Those that a partitioned table's keys make for its partitions
 // (conparentid) are not in a dump.
-func (s *Session) outsideKeys(ctx context.Context, chosen map[string]bool) ([]OutsideKey, error) {
+func (s *session) outsideKeys(ctx context.Context, chosen map[string]bool) ([]OutsideKey, error) {
 	var keys []OutsideKey
 	err := s.each(ctx, `
 		SELECT k.conname, cn.nspname, c.relname, pn.nspname, p.relname

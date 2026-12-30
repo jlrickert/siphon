@@ -3,23 +3,18 @@
 package postgres_test
 
 import (
-	"context"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/jlrickert/siphon"
-	"github.com/jlrickert/siphon/connect"
 	"github.com/jlrickert/siphon/engine"
 	"github.com/jlrickert/siphon/engine/postgres"
-	"github.com/jlrickert/siphon/internal/conformance"
-	"github.com/jlrickert/siphon/login"
-	"github.com/jlrickert/siphon/transport"
+	"github.com/jlrickert/siphon/internal/stacktest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -28,9 +23,9 @@ var shopAndMore = []string{"customers", "products", "orders", "order_items", `"O
 
 func TestSession_Inventory(t *testing.T) {
 	t.Parallel()
-	src := newDatabase(t, srcHost, conformance.Name(t, "src"), "shop", "objects", "edge")
+	src := newDatabase(t, pgSrc, "src", "shop", "objects", "edge")
 	client := newClient(t)
-	ctx := testContext(t, time.Minute)
+	ctx := stacktest.Context(t)
 
 	inspection, err := client.Inspect(ctx, src)
 	require.NoError(t, err)
@@ -54,11 +49,11 @@ func TestSession_Inventory(t *testing.T) {
 		{Object: engine.Object{Name: "customer_spend"}, Type: engine.Function},
 		{Object: engine.Object{Name: "order_items_add_to_total"}, Type: engine.Function},
 	}, inv.Routines)
-	require.Equal(t, []engine.Trigger{{Object: engine.Object{Name: "trg_order_items_after_insert"}, Table: "order_items"}}, inv.Triggers)
+	require.Equal(t, []engine.Trigger{{Object: engine.Object{Name: "trg_order_items_after_insert"}, Table: engine.Object{Name: "order_items"}}}, inv.Triggers)
 	require.Empty(t, inv.Events)
 
 	// The server lists its databases, less its own and the templates.
-	inspection, err = client.Inspect(ctx, server(srcHost, ""))
+	inspection, err = client.Inspect(ctx, pgSrc.Target(""))
 	require.NoError(t, err)
 	var listed []string
 	for _, db := range inspection.Databases {
@@ -77,9 +72,9 @@ func TestSession_Inventory(t *testing.T) {
 // told of every table above one, and a backup remembers them.
 func TestGuard_PartitionsAndChildren(t *testing.T) {
 	t.Parallel()
-	src := newDatabase(t, srcHost, conformance.Name(t, "src"))
-	ctx := testContext(t, time.Minute)
-	_, err := adminConn(t, srcHost, src.Database).Exec(ctx, `
+	src := newDatabase(t, pgSrc, "src")
+	ctx := stacktest.Context(t)
+	_, err := connection(t, src).Exec(ctx, `
 		CREATE SCHEMA crm;
 		CREATE TABLE crm.users (id int, region text, y int) PARTITION BY LIST (region);
 		CREATE TABLE eu PARTITION OF crm.users FOR VALUES IN ('eu') PARTITION BY RANGE (y);
@@ -102,7 +97,7 @@ func TestGuard_PartitionsAndChildren(t *testing.T) {
 		return nil
 	}
 	client := newClient(t)
-	dir := "/backups/guarded"
+	dir := filepath.Join(t.TempDir(), "guarded")
 	backup, err := client.PrepareBackup(ctx, siphon.BackupRequest{From: src, Dir: dir, Guard: guard})
 	require.NoError(t, err)
 	defer func() { require.NoError(t, backup.Close()) }()
@@ -118,7 +113,7 @@ func TestGuard_PartitionsAndChildren(t *testing.T) {
 	require.NoError(t, err)
 
 	restore, err := client.PrepareRestore(ctx, siphon.RestoreRequest{
-		Dir: dir, To: newDatabase(t, dstHost, conformance.Name(t, "dst")), Guard: guard,
+		Dir: dir, To: newDatabase(t, pgDst, "dst"), Guard: guard,
 	})
 	require.NoError(t, err)
 	defer func() { require.NoError(t, restore.Close()) }()
@@ -127,9 +122,9 @@ func TestGuard_PartitionsAndChildren(t *testing.T) {
 
 func TestSession_Query(t *testing.T) {
 	t.Parallel()
-	src := newDatabase(t, srcHost, conformance.Name(t, "src"), "shop", "edge")
+	src := newDatabase(t, pgSrc, "src", "shop", "edge")
 	client := newClient(t)
-	ctx := testContext(t, time.Minute)
+	ctx := stacktest.Context(t)
 	query := func(sql string, readOnly bool, maxRows int) (*siphon.QueryResult, error) {
 		return client.Query(ctx, siphon.QueryRequest{On: src, SQL: sql, ReadOnly: readOnly, MaxRows: maxRows})
 	}
@@ -163,15 +158,10 @@ func TestSession_Query(t *testing.T) {
 
 func TestSession_ReadOnlyQueryRefusedInATransaction(t *testing.T) {
 	t.Parallel()
-	src := newDatabase(t, srcHost, conformance.Name(t, "src"), "shop")
-	ctx := testContext(t, time.Minute)
-	link, err := connect.Direct(newRuntime(t), transport.New(newRuntime(t), transport.Options{})).
-		Connect(ctx, src, engine.Need{Database: src.Database})
+	src := newDatabase(t, pgSrc, "src", "shop")
+	ctx := stacktest.Context(t)
+	session, err := open(t, src)
 	require.NoError(t, err)
-	defer func() { require.NoError(t, link.Close()) }()
-	session, err := postgres.New().Open(ctx, link, src.Database)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, session.Close()) }()
 
 	_, err = session.Query(ctx, "BEGIN", engine.QueryOptions{Write: true})
 	require.NoError(t, err)
@@ -189,8 +179,8 @@ func TestSession_ReadOnlyQueryRefusedInATransaction(t *testing.T) {
 
 func TestTransfer_FilteredRowsLeaveForeignKeysUnchecked(t *testing.T) {
 	t.Parallel()
-	src := newDatabase(t, srcHost, conformance.Name(t, "src"), "shop")
-	dst := newDatabase(t, dstHost, conformance.Name(t, "dst"))
+	src := newDatabase(t, pgSrc, "src", "shop")
+	dst := newDatabase(t, pgDst, "dst")
 	client := newClient(t)
 
 	// Half the orders, all their items: a foreign key that cannot be checked.
@@ -198,7 +188,7 @@ func TestTransfer_FilteredRowsLeaveForeignKeysUnchecked(t *testing.T) {
 		From: src, To: siphon.ToDatabase{Target: dst},
 		Rows: siphon.Rows{Where: map[string]string{"orders": "id > 200"}},
 	})
-	require.Contains(t, codes(result.Notices), postgres.NoticeKeysNotValid)
+	require.Contains(t, stacktest.Codes(result.Notices), postgres.NoticeKeysNotValid)
 	require.EqualValues(t, 3, number(t, dst, "SELECT count(*) FROM pg_constraint WHERE contype = 'f' AND NOT convalidated"))
 	require.EqualValues(t, 200, number(t, dst, "SELECT count(*) FROM orders"))
 	// The query that read the rows set the sequence as pg_dump would have.
@@ -211,7 +201,7 @@ func TestTransfer_FilteredRowsLeaveForeignKeysUnchecked(t *testing.T) {
 func foreignKeys(t *testing.T, on engine.Target) map[string]bool {
 	t.Helper()
 	keys := map[string]bool{}
-	for _, row := range rows(t, adminConn(t, on.Address.Host, on.Database), "(SELECT conname::text, convalidated::text FROM pg_constraint WHERE contype = 'f') k") {
+	for _, row := range rows(t, connection(t, on), "(SELECT conname::text, convalidated::text FROM pg_constraint WHERE contype = 'f') k") {
 		keys[row[0]] = row[1] == "true"
 	}
 	return keys
@@ -221,9 +211,9 @@ func foreignKeys(t *testing.T, on engine.Target) map[string]bool {
 // their primary keys, their indexes and the keys between them.
 func TestTransfer_KeysToTablesLeftOut(t *testing.T) {
 	t.Parallel()
-	src := newDatabase(t, srcHost, conformance.Name(t, "src"), "shop")
-	ctx := testContext(t, 5*time.Minute)
-	_, err := adminConn(t, srcHost, src.Database).Exec(ctx, `
+	src := newDatabase(t, pgSrc, "src", "shop")
+	ctx := stacktest.Context(t)
+	_, err := connection(t, src).Exec(ctx, `
 		COMMENT ON CONSTRAINT orders_customer_id_fkey ON orders IS 'who;
 it''s for';
 		CREATE SCHEMA audit;
@@ -268,10 +258,10 @@ it''s for';
 
 	for name, read := range map[string]engine.Read{"tables": nil, "snapshot": engine.Snapshot{}} {
 		t.Run("missing/"+name, func(t *testing.T) {
-			dst := newDatabase(t, dstHost, conformance.Name(t, "dst"))
+			dst := newDatabase(t, pgDst, "dst")
 			req := siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst}, Selection: left, Read: read}
 			result := transfer(t, client, req)
-			require.Contains(t, codes(result.Notices), postgres.NoticeKeysOutside)
+			require.Contains(t, stacktest.Codes(result.Notices), postgres.NoticeKeysOutside)
 			check(t, dst, inside)
 			require.Zero(t, number(t, dst, comments))
 			// Again, over itself.
@@ -293,9 +283,9 @@ it''s for';
 		"a view":     {change: "ALTER TABLE customers RENAME TO people; CREATE VIEW customers AS SELECT * FROM people", want: inside},
 	} {
 		t.Run(name, func(t *testing.T) {
-			dst := newDatabase(t, dstHost, conformance.Name(t, "dst"))
+			dst := newDatabase(t, pgDst, "dst")
 			transfer(t, client, siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst}, Selection: siphon.Objects{Tables: []string{"customers"}}})
-			_, err := adminConn(t, dstHost, dst.Database).Exec(ctx, c.change)
+			_, err := connection(t, dst).Exec(ctx, c.change)
 			require.NoError(t, err)
 			transfer(t, client, siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst}, Selection: left})
 			if name == "other rows" && number(t, dst, "SELECT current_setting('server_version_num')::int / 10000") >= 18 {
@@ -307,7 +297,7 @@ it''s for';
 	}
 
 	t.Run("filtered rows", func(t *testing.T) {
-		dst := newDatabase(t, dstHost, conformance.Name(t, "dst"))
+		dst := newDatabase(t, pgDst, "dst")
 		transfer(t, client, siphon.TransferRequest{
 			From: src, To: siphon.ToDatabase{Target: dst},
 			Selection: siphon.Objects{Exclude: []string{"customers", "visits*"}},
@@ -317,14 +307,14 @@ it''s for';
 	})
 
 	t.Run("backup", func(t *testing.T) {
-		dst := newDatabase(t, dstHost, conformance.Name(t, "dst"))
-		dir := "/backups/keys"
+		dst := newDatabase(t, pgDst, "dst")
+		dir := filepath.Join(t.TempDir(), "keys")
 		backup, err := client.PrepareBackup(ctx, siphon.BackupRequest{From: src, Dir: dir, Selection: left})
 		require.NoError(t, err)
 		_, err = backup.Run(ctx, nil)
 		require.NoError(t, err)
 		require.NoError(t, backup.Close())
-		require.Contains(t, codes(backup.Notices), postgres.NoticeKeysOutside)
+		require.Contains(t, stacktest.Codes(backup.Notices), postgres.NoticeKeysOutside)
 		restore, err := client.PrepareRestore(ctx, siphon.RestoreRequest{Dir: dir, To: dst})
 		require.NoError(t, err)
 		defer func() { require.NoError(t, restore.Close()) }()
@@ -336,7 +326,7 @@ it''s for';
 
 func TestTransfer_ARowFilterCannotWriteTheSource(t *testing.T) {
 	t.Parallel()
-	src := newDatabase(t, srcHost, conformance.Name(t, "src"), "shop")
+	src := newDatabase(t, pgSrc, "src", "shop")
 	client := newClient(t)
 	items := number(t, src, "SELECT count(*) FROM order_items")
 
@@ -353,8 +343,8 @@ func TestTransfer_ARowFilterCannotWriteTheSource(t *testing.T) {
 		"function": {where: "nextval('orders_id_seq') > 0", refusal: "read-only transaction"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			dst := newDatabase(t, dstHost, conformance.Name(t, "dst"))
-			ctx := testContext(t, 5*time.Minute)
+			dst := newDatabase(t, pgDst, "dst")
+			ctx := stacktest.Context(t)
 			job, err := client.PrepareTransfer(ctx, siphon.TransferRequest{
 				From: src, To: siphon.ToDatabase{Target: dst},
 				Rows: siphon.Rows{Where: map[string]string{"orders": c.where}},
@@ -371,8 +361,8 @@ func TestTransfer_ARowFilterCannotWriteTheSource(t *testing.T) {
 
 func TestTransfer_ObjectsAndAwkwardData(t *testing.T) {
 	t.Parallel()
-	src := newDatabase(t, srcHost, conformance.Name(t, "src"), "shop", "objects", "edge")
-	dst := newDatabase(t, dstHost, conformance.Name(t, "dst"))
+	src := newDatabase(t, pgSrc, "src", "shop", "objects", "edge")
+	dst := newDatabase(t, pgDst, "dst")
 	client := newClient(t)
 
 	transfer(t, client, siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst}})
@@ -381,7 +371,7 @@ func TestTransfer_ObjectsAndAwkwardData(t *testing.T) {
 	transfer(t, client, siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst}})
 	requireSame(t, src, dst, shopAndMore...)
 
-	inv, err := client.Inspect(testContext(t, time.Minute), dst)
+	inv, err := client.Inspect(stacktest.Context(t), dst)
 	require.NoError(t, err)
 	require.Len(t, inv.Inventory.Views, 1)
 	require.Len(t, inv.Inventory.Routines, 3)
@@ -394,7 +384,7 @@ func TestTransfer_ObjectsAndAwkwardData(t *testing.T) {
 
 	// The awkward rows, read by a query instead of pg_dump, come out the
 	// same.
-	odd := newDatabase(t, dstHost, conformance.Name(t, "odd"))
+	odd := newDatabase(t, pgDst, "odd")
 	transfer(t, client, siphon.TransferRequest{
 		From: src, To: siphon.ToDatabase{Target: odd},
 		Rows: siphon.Rows{Where: map[string]string{"Odd Name-with spaces": "id < 10"}},
@@ -404,14 +394,14 @@ func TestTransfer_ObjectsAndAwkwardData(t *testing.T) {
 
 func TestTransfer_ATableOthersDependOnIsNotDropped(t *testing.T) {
 	t.Parallel()
-	src := newDatabase(t, srcHost, conformance.Name(t, "src"), "shop", "objects")
-	dst := newDatabase(t, dstHost, conformance.Name(t, "dst"))
+	src := newDatabase(t, pgSrc, "src", "shop", "objects")
+	dst := newDatabase(t, pgDst, "dst")
 	client := newClient(t)
 	transfer(t, client, siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst}})
 
 	// The view over orders stands in the way, and the error says what can
 	// be done instead. Nothing is half done.
-	ctx := testContext(t, 2*time.Minute)
+	ctx := stacktest.Context(t)
 	job, err := client.PrepareTransfer(ctx, siphon.TransferRequest{
 		From: src, To: siphon.ToDatabase{Target: dst},
 		Selection: siphon.Objects{Tables: []string{"orders", "order_items"}},
@@ -434,21 +424,21 @@ func TestTransfer_ATableOthersDependOnIsNotDropped(t *testing.T) {
 
 func TestTransfer_RowsAloneSayTriggersFire(t *testing.T) {
 	t.Parallel()
-	src := newDatabase(t, srcHost, conformance.Name(t, "src"), "shop", "objects")
-	dst := newDatabase(t, dstHost, conformance.Name(t, "dst"))
+	src := newDatabase(t, pgSrc, "src", "shop", "objects")
+	dst := newDatabase(t, pgDst, "dst")
 	client := newClient(t)
 	structure := siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst}, Content: engine.ContentStructure}
 	transfer(t, client, structure)
 
-	job, err := client.PrepareTransfer(testContext(t, time.Minute), siphon.TransferRequest{
+	job, err := client.PrepareTransfer(stacktest.Context(t), siphon.TransferRequest{
 		From: src, To: siphon.ToDatabase{Target: dst}, Content: engine.ContentDataReplace,
 	})
 	require.NoError(t, err)
 	require.NoError(t, job.Close())
-	require.Contains(t, codes(job.Notices), postgres.NoticeTriggersFire)
+	require.Contains(t, stacktest.Codes(job.Notices), engine.NoticeTriggersFire)
 	at := map[string]int{}
 	for i, step := range job.Steps {
-		at[step.Covers.Table] = i
+		at[step.Covers.Table.String()] = i
 		require.False(t, step.Parallel)
 	}
 	require.Equal(t, postgres.PhaseClear, job.Steps[0].Phase)
@@ -461,14 +451,14 @@ func TestTransfer_RowsAloneSayTriggersFire(t *testing.T) {
 
 func TestTransfer_OnlyRoutines(t *testing.T) {
 	t.Parallel()
-	src := newDatabase(t, srcHost, conformance.Name(t, "src"), "shop", "objects")
-	dst := newDatabase(t, dstHost, conformance.Name(t, "dst"))
+	src := newDatabase(t, pgSrc, "src", "shop", "objects")
+	dst := newDatabase(t, pgDst, "dst")
 	client := newClient(t)
 	transfer(t, client, siphon.TransferRequest{
 		From: src, To: siphon.ToDatabase{Target: dst},
 		Selection: siphon.Only{Kinds: []siphon.ObjectKind{siphon.KindRoutines}},
 	})
-	inv, err := client.Inspect(testContext(t, time.Minute), dst)
+	inv, err := client.Inspect(stacktest.Context(t), dst)
 	require.NoError(t, err)
 	require.Len(t, inv.Inventory.Routines, 3)
 	require.Empty(t, inv.Inventory.Tables)
@@ -478,216 +468,37 @@ func TestTransfer_OnlyRoutines(t *testing.T) {
 
 func TestTransfer_IntoAFileThatPsqlLoads(t *testing.T) {
 	t.Parallel()
-	src := newDatabase(t, srcHost, conformance.Name(t, "src"), "shop", "objects", "edge")
-	dst := newDatabase(t, dstHost, conformance.Name(t, "dst"))
+	src := newDatabase(t, pgSrc, "src", "shop", "objects", "edge")
+	dst := newDatabase(t, pgDst, "dst")
 	client := newClient(t)
 	file := filepath.Join(t.TempDir(), "dump.sql")
 	transfer(t, client, siphon.TransferRequest{From: src, To: siphon.ToFile{Path: file}})
 
 	dump, err := os.ReadFile(file)
 	require.NoError(t, err)
-	require.NotContains(t, string(dump), stackPassword)
+	require.NotContains(t, string(dump), stacktest.Password)
 	require.NotContains(t, string(dump), "SET transaction_timeout = 0;", "the header is fixed")
 
 	// The file is whole: psql loads it into an empty database as it is.
-	cmd := exec.CommandContext(testContext(t, 2*time.Minute), "psql", "--no-psqlrc", "--quiet",
-		"--set=ON_ERROR_STOP=1", "--single-transaction", "--host="+dstHost, "--username="+stackUser,
+	cmd := exec.CommandContext(stacktest.Context(t), "psql", "--no-psqlrc", "--quiet",
+		"--set=ON_ERROR_STOP=1", "--single-transaction", "--host="+pgDst.Host, "--username="+stacktest.User,
 		"--dbname="+dst.Database, "--file="+file)
-	cmd.Env = append(os.Environ(), "PGPASSWORD="+stackPassword)
+	cmd.Env = append(os.Environ(), "PGPASSWORD="+stacktest.Password)
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
 	requireSame(t, src, dst, shopAndMore...)
 }
 
-func TestTransfer_ThroughTheSSHHost(t *testing.T) {
-	state := os.Getenv("SIPHON_STACK_STATE")
-	if state == "" {
-		t.Skip("SIPHON_STACK_STATE is not set: run in the stack's tools container")
-	}
-	t.Parallel()
-	for _, carrier := range []engine.SSHClient{engine.SSHProgram, engine.SSHBuiltin} {
-		t.Run(string(carrier), func(t *testing.T) {
-			src := newDatabase(t, srcHost, conformance.Name(t, "src"), "shop", "large")
-			dst := newDatabase(t, dstHost, conformance.Name(t, "dst"))
-			root, err := os.MkdirTemp("/tmp", "pg-")
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = os.RemoveAll(root) })
-			rt := newRuntime(t)
-			client := newClientWith(t, rt, connect.Direct(rt, transport.New(rt, transport.Options{TempDir: root})))
-
-			remote := server("localhost", conformance.Name(t, "far"))
-			remote.Name = "remote-pg"
-			remote.Via = engine.SSHRoute{Host: "siphon-remote", ConfigFile: filepath.Join(state, "ssh", "config"), Client: carrier}
-			remoteServer := remote
-			remoteServer.Database = ""
-			drop := func() {
-				_, err := client.Query(context.Background(), siphon.QueryRequest{
-					On: remoteServer, SQL: "DROP DATABASE IF EXISTS " + remote.Database + " WITH (FORCE)"})
-				require.NoError(t, err)
-			}
-			drop()
-			t.Cleanup(drop)
-
-			// Into a database made behind the SSH host, then back out of it,
-			// the large table in chunks each way.
-			read := engine.PerTable{ChunkRows: 50_000}
-			result := transfer(t, client, siphon.TransferRequest{
-				From: src, To: siphon.ToDatabase{Target: remote, CreateDatabase: true}, Read: read, Jobs: 4,
-			})
-			require.Contains(t, codes(result.Notices), siphon.NoticeCreatedDatabase)
-			result = transfer(t, client, siphon.TransferRequest{From: remote, To: siphon.ToDatabase{Target: dst}, Read: read, Jobs: 4})
-			chunks := 0
-			for _, step := range result.Steps {
-				if step.Covers.Table == "events" && step.Chunk > 0 {
-					chunks++
-				}
-			}
-			require.Greater(t, chunks, 1)
-			requireSame(t, src, dst, "customers", "orders", "order_items", "events")
-
-			entries, err := os.ReadDir(root)
-			require.NoError(t, err)
-			require.Empty(t, entries, "socket directories left behind")
-		})
-	}
-}
-
-// sessionConnector stands in for the agent: each link is a socket whose
-// connections it has logged in to the server itself, with a password the
-// target does not hold. Its links are Preauthenticated, as the agent's.
-type sessionConnector struct {
-	mu    sync.Mutex
-	needs []engine.Need
-}
-
-func (c *sessionConnector) Connect(_ context.Context, t engine.Target, need engine.Need) (engine.Link, error) {
-	c.mu.Lock()
-	c.needs = append(c.needs, need)
-	c.mu.Unlock()
-	dir, err := os.MkdirTemp("/tmp", "pgs-")
-	if err != nil {
-		return nil, err
-	}
-	name := need.ToolSocket
-	if name == "" {
-		name = "session"
-	}
-	path := filepath.Join(dir, name)
-	ln, err := net.Listen("unix", path)
-	if err != nil {
-		_ = os.RemoveAll(dir)
-		return nil, err
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	address := net.JoinHostPort(t.Address.Host, "5432")
-	go func() {
-		defer close(done)
-		login.Serve(ctx, ln, login.Postgres, login.Server{
-			Dial: func(ctx context.Context) (net.Conn, error) {
-				var d net.Dialer
-				return d.DialContext(ctx, "tcp", address)
-			},
-			User: stackUser, Password: []byte(stackPassword), Database: need.Database,
-		}, nil)
-	}()
-	l := &sessionLink{path: path, close: func() error {
-		cancel()
-		<-done
-		return os.RemoveAll(dir)
-	}}
-	if need.Tools {
-		l.tools = engine.ToolAccess{Socket: path, Database: need.Database, Login: l.Login(), Tools: t.Tools}
-	}
-	return l, nil
-}
-
-type sessionLink struct {
-	path  string
-	tools engine.ToolAccess
-	once  sync.Once
-	close func() error
-	err   error
-}
-
-func (l *sessionLink) Dial(ctx context.Context) (net.Conn, error) {
-	var d net.Dialer
-	return d.DialContext(ctx, "unix", l.path)
-}
-func (l *sessionLink) Login() engine.Login      { return engine.Login{Preauthenticated: true} }
-func (l *sessionLink) Tools() engine.ToolAccess { return l.tools }
-func (l *sessionLink) Diagnostic() string       { return "" }
-func (l *sessionLink) Close() error {
-	l.once.Do(func() { l.err = l.close() })
-	return l.err
-}
-
-func TestTransfer_ThroughAnAgentSession(t *testing.T) {
-	t.Parallel()
-	src := newDatabase(t, srcHost, conformance.Name(t, "src"), "shop", "objects")
-	dst := newDatabase(t, dstHost, conformance.Name(t, "dst"))
-	missing := conformance.Name(t, "new")
-	dropDatabase(t, dstHost, missing)
-	t.Cleanup(func() { dropDatabase(t, dstHost, missing) })
-	connector := &sessionConnector{}
-	client := newClientWith(t, newRuntime(t), connector)
-	agentTarget := func(t engine.Target) engine.Target {
-		t.Credential = engine.Secret{Entry: t.Address.Host}
-		return t
-	}
-
-	inspection, err := client.Inspect(testContext(t, time.Minute), agentTarget(src))
-	require.NoError(t, err)
-	require.Len(t, inspection.Inventory.Tables, 4)
-
-	req := siphon.TransferRequest{From: agentTarget(src), To: siphon.ToDatabase{Target: agentTarget(dst)}, Jobs: 4,
-		Read: engine.PerTable{ChunkRows: 200}}
-	job, err := client.PrepareTransfer(testContext(t, time.Minute), req)
-	require.NoError(t, err)
-	for _, step := range job.Steps {
-		// Nothing to log in with: no password file is named.
-		require.NotContains(t, strings.Join(step.Dump.Env, " "), "PGPASSFILE", step.Phase)
-	}
-	require.NoError(t, job.Close())
-	transfer(t, client, req)
-	requireSame(t, src, dst, shopAndMore[:4]...)
-
-	// A database made on the server through a session for the server.
-	created := agentTarget(server(dstHost, missing))
-	transfer(t, client, siphon.TransferRequest{From: agentTarget(src), To: siphon.ToDatabase{Target: created, CreateDatabase: true}})
-	requireSame(t, src, server(dstHost, missing), shopAndMore[:4]...)
-
-	// The tools were served sockets by the name PostgreSQL's clients look
-	// for.
-	connector.mu.Lock()
-	defer connector.mu.Unlock()
-	served := 0
-	for _, need := range connector.needs {
-		if need.Tools {
-			require.Equal(t, ".s.PGSQL.5432", need.ToolSocket)
-			served++
-		}
-	}
-	require.Positive(t, served)
-}
-
 func TestSession_CreateDatabaseSaysWhatItDidNotKeep(t *testing.T) {
 	t.Parallel()
-	name := conformance.Name(t, "new")
-	dropDatabase(t, dstHost, name)
-	t.Cleanup(func() { dropDatabase(t, dstHost, name) })
-	rt := newRuntime(t)
-	ctx := testContext(t, time.Minute)
-	link, err := connect.Direct(rt, nil).Connect(ctx, server(dstHost, ""), engine.Need{})
+	name := pgDst.Reserve(t, "new")
+	ctx := stacktest.Context(t)
+	session, err := open(t, pgDst.Target(""))
 	require.NoError(t, err)
-	defer func() { _ = link.Close() }()
-	session, err := postgres.New().Open(ctx, link, "")
-	require.NoError(t, err)
-	defer func() { _ = session.Close() }()
 
 	notices, err := session.CreateDatabase(ctx, engine.Database{Name: name, Charset: "LATIN1", Collation: "no_such_collation"})
 	require.NoError(t, err)
-	require.ElementsMatch(t, []string{postgres.NoticeCharsetNotKept, postgres.NoticeCollationNotKept}, codes(notices))
+	require.ElementsMatch(t, []string{engine.NoticeCharsetNotKept, engine.NoticeCollationNotKept}, stacktest.Codes(notices))
 	databases, err := session.Databases(ctx)
 	require.NoError(t, err)
 	var names []string
@@ -702,4 +513,176 @@ func TestSession_CreateDatabaseSaysWhatItDidNotKeep(t *testing.T) {
 	require.NoError(t, session.DropDatabase(ctx, name))
 	require.ErrorContains(t, session.DropDatabase(ctx, name), "does not exist")
 	require.ErrorContains(t, session.DropDatabase(ctx, "postgres"), "not a database to drop")
+}
+
+// A result cut short is stopped at the server, and the session goes on.
+func TestSession_ReadsNoMoreThanAsked(t *testing.T) {
+	t.Parallel()
+	session, err := open(t, newDatabase(t, pgSrc, "db"))
+	require.NoError(t, err)
+	ctx := stacktest.Context(t)
+	start := time.Now()
+	for range 5 {
+		// Not generate_series in FROM, which is all made before the first row.
+		result, err := session.Query(ctx, "SELECT generate_series(1, 2000000000)", engine.QueryOptions{ReadOnly: true, MaxRows: 2})
+		require.NoError(t, err)
+		require.True(t, result.Truncated)
+		require.Equal(t, [][]string{{"1"}, {"2"}}, result.Rows)
+	}
+	require.Less(t, time.Since(start), 20*time.Second)
+	result, err := session.Query(ctx, "SHOW transaction_read_only", engine.QueryOptions{})
+	require.NoError(t, err)
+	require.Equal(t, [][]string{{"off"}}, result.Rows)
+}
+
+func TestOpen_AMissingDatabase(t *testing.T) {
+	t.Parallel()
+	_, err := open(t, pgDst.Target("t_no_such_database"))
+	require.ErrorIs(t, err, engine.ErrNoSuchDatabase)
+}
+
+// Two databases of one server, and one database by two names of its host.
+func TestSession_SameDatabase(t *testing.T) {
+	t.Parallel()
+	one := newDatabase(t, pgSrc, "one")
+	addresses, err := net.DefaultResolver.LookupHost(stacktest.Context(t), pgSrc.Host)
+	require.NoError(t, err)
+	byAddress := one
+	byAddress.Address.Host = addresses[0]
+	elsewhere := pgDst.Target(pgDst.Database(t, "one"))
+	session, err := open(t, one)
+	require.NoError(t, err)
+	for _, tt := range []struct {
+		target engine.Target
+		same   bool
+	}{{one, true}, {byAddress, true}, {newDatabase(t, pgSrc, "other"), false}, {elsewhere, false}} {
+		other, err := open(t, tt.target)
+		require.NoError(t, err)
+		same, err := session.SameDatabase(stacktest.Context(t), other)
+		require.NoError(t, err)
+		require.Equal(t, tt.same, same, tt.target.Address)
+	}
+}
+
+// With ContinueOnError, a step that covers everything takes all that follows
+// with it: rows must not go into the tables a failed drop left there.
+func TestTransfer_ContinueOnError(t *testing.T) {
+	t.Parallel()
+	src, dst := newDatabase(t, pgSrc, "src", "shop"), newDatabase(t, pgDst, "dst")
+	client := newClient(t)
+	transfer(t, client, siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst}})
+	ctx := stacktest.Context(t)
+	again := siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst}, ContinueOnError: true}
+	statuses := func(result *siphon.TransferResult) map[engine.Phase]map[engine.Status]int {
+		out := map[engine.Phase]map[engine.Status]int{}
+		for _, step := range result.Steps {
+			if out[step.Phase] == nil {
+				out[step.Phase] = map[engine.Status]int{}
+			}
+			out[step.Phase][step.Status]++
+		}
+		return out
+	}
+
+	// A table without its key, which would take the same rows twice, and
+	// a view that keeps it from being dropped.
+	_, err := connection(t, dst).Exec(ctx, "ALTER TABLE order_items DROP CONSTRAINT order_items_pkey; CREATE VIEW mine AS SELECT * FROM order_items")
+	require.NoError(t, err)
+	partial := again
+	partial.Selection = siphon.Objects{Tables: []string{"order_items"}}
+	result, err := stacktest.Transfer(t, client, partial)
+	require.ErrorIs(t, err, siphon.ErrTransferFailed)
+	require.Equal(t, map[engine.Phase]map[engine.Status]int{
+		postgres.PhaseDrop: {engine.StatusFailed: 1}, postgres.PhasePreData: {engine.StatusSkipped: 1},
+		postgres.PhaseData: {engine.StatusSkipped: 1}, postgres.PhasePostData: {engine.StatusSkipped: 1},
+	}, statuses(result))
+	require.EqualValues(t, 1200, number(t, dst, "SELECT count(*) FROM order_items"))
+
+	// Rows that cannot be read cost their table, and the others move.
+	_, err = connection(t, dst).Exec(ctx, "DROP VIEW mine")
+	require.NoError(t, err)
+	again.Rows = siphon.Rows{Where: map[string]string{"customers": "1 / (id - id) = 1"}}
+	result, err = stacktest.Transfer(t, client, again)
+	require.ErrorIs(t, err, siphon.ErrTransferFailed)
+	require.Equal(t, map[engine.Status]int{engine.StatusFailed: 1, engine.StatusDone: 3}, statuses(result)[postgres.PhaseData])
+	require.Zero(t, number(t, dst, "SELECT count(*) FROM customers"))
+	requireSame(t, src, dst, "products", "orders", "order_items")
+}
+
+// A partition only the destination has goes with the table it is part of,
+// so its rows are in the recovery backup.
+func TestTransfer_RecoveryBackupOfPartitions(t *testing.T) {
+	t.Parallel()
+	src, dst := newDatabase(t, pgSrc, "src"), newDatabase(t, pgDst, "dst")
+	ctx := stacktest.Context(t)
+	_, err := connection(t, src).Exec(ctx, "CREATE TABLE visits (day int, who text); INSERT INTO visits VALUES (1, 'new')")
+	require.NoError(t, err)
+	_, err = connection(t, dst).Exec(ctx, `CREATE TABLE visits (day int, who text) PARTITION BY RANGE (day);
+		CREATE TABLE visits_1 PARTITION OF visits FOR VALUES FROM (0) TO (10); INSERT INTO visits VALUES (1, 'old')`)
+	require.NoError(t, err)
+	client := newClient(t)
+	result := transfer(t, client, siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst}, RecoveryDir: filepath.Join(t.TempDir(), "recovery")})
+	require.Equal(t, [][]string{{"1", "new"}}, rows(t, connection(t, dst), "visits"))
+
+	was := newDatabase(t, pgDst, "was")
+	job, err := client.PrepareRestore(ctx, siphon.RestoreRequest{Dir: result.Recovery.Dir, To: was})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, job.Close()) }()
+	_, err = job.Run(ctx, nil)
+	require.NoError(t, err)
+	require.Equal(t, [][]string{{"1", "old"}}, rows(t, connection(t, was), "visits"))
+}
+
+// Rows are written the same whatever the source's database sets for whoever
+// logs in, and a sequence goes on from where it was whether a column owns it
+// or not.
+func TestTransfer_ValuesAndSequences(t *testing.T) {
+	t.Parallel()
+	src, dst := newDatabase(t, pgSrc, "src"), newDatabase(t, pgDst, "dst")
+	ctx := stacktest.Context(t)
+	_, err := connection(t, src).Exec(ctx, `
+		CREATE SCHEMA "Other";
+		CREATE TABLE "Other".apart (id int PRIMARY KEY);
+		CREATE TYPE size AS ENUM ('small', 'large');
+		CREATE SEQUENCE tickets START 100;
+		CREATE TABLE odd (
+			id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, ticket bigint DEFAULT nextval('tickets'),
+			at timestamptz, day date, span interval, ratio double precision, raw bytea, doc xml, rel regclass, tags text[],
+			twice bigint GENERATED ALWAYS AS (ticket * 2) STORED);
+		INSERT INTO odd (at, day, span, ratio, raw, doc, rel, tags) VALUES
+			('2026-03-04 05:06:07.123456+09', '2026-03-04', '1 year 2 days -03:04:05', 0.1::float8 + 0.2, '\x005cff', 'two <b>nodes</b>', '"Other".apart', '{a,NULL,"b\\c"}'),
+			('infinity', '0044-03-15 BC', '-1 day', 'NaN', '', NULL, 'odd', '{}'),
+			(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+		CREATE TABLE nothing ();
+		INSERT INTO nothing DEFAULT VALUES;
+		CREATE TABLE sizes (size size, n int) PARTITION BY HASH (size);
+		CREATE TABLE sizes_0 PARTITION OF sizes FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+		CREATE TABLE sizes_1 PARTITION OF sizes FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+		INSERT INTO sizes VALUES ('small', 1), ('large', 2);
+		SELECT lo_from_bytea(0, 'large');`)
+	require.NoError(t, err)
+	name := stacktest.PostgresIdent(src.Database)
+	_, err = connection(t, src).Exec(ctx, `
+		ALTER DATABASE `+name+` SET datestyle = 'SQL, DMY';
+		ALTER DATABASE `+name+` SET intervalstyle = 'sql_standard';
+		ALTER DATABASE `+name+` SET extra_float_digits = -5;
+		ALTER DATABASE `+name+` SET timezone = 'Asia/Tokyo';
+		ALTER DATABASE `+name+` SET search_path = "Other", public`)
+	require.NoError(t, err)
+	client := newClient(t)
+
+	result := transfer(t, client, siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst}})
+	require.Contains(t, stacktest.Codes(result.Notices), postgres.NoticeLargeObjects)
+	const same = `SELECT id, ticket, at AT TIME ZONE 'UTC', day, span, ratio = 0.1::float8 + 0.2, raw, doc, rel::text, tags, twice FROM public.odd ORDER BY id`
+	read := func(target engine.Target) [][]string {
+		conn := connection(t, target)
+		_, err := conn.Exec(ctx, "SET datestyle = ISO; SET intervalstyle = postgres; SET search_path = ''")
+		require.NoError(t, err)
+		return rows(t, conn, "("+strings.TrimSuffix(same, " ORDER BY id")+") o")
+	}
+	require.Equal(t, read(src), read(dst))
+	require.EqualValues(t, 1, number(t, dst, "SELECT count(*) FROM nothing"))
+	require.EqualValues(t, 3, number(t, dst, "SELECT sum(n) FROM sizes"))
+	require.EqualValues(t, 4, number(t, dst, "SELECT nextval('odd_id_seq')"))
+	require.EqualValues(t, 103, number(t, dst, "SELECT nextval('tickets')"))
 }
