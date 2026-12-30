@@ -325,3 +325,28 @@ func TestTransfer_SnapshotOfSomeTriggers(t *testing.T) {
 	// No table was made again or written to.
 	require.Equal(t, checksums(t, src.Root(t), srcDB, shopTables...), checksums(t, dst.Root(t), dstDB, shopTables...))
 }
+
+// A view's dump drops a table of its name, rows and all, so the table is in
+// the recovery backup.
+func TestTransfer_RecoveryBackupOfATableAViewReplaces(t *testing.T) {
+	t.Parallel()
+	srcDB, dstDB, wasDB := src.Database(t, "src"), dst.Database(t, "dst"), dst.Database(t, "was")
+	open := func(srv stacktest.Maria, name string) *sql.DB {
+		return srv.Open(t, stacktest.User, stacktest.Password, name)
+	}
+	stacktest.Exec(t, open(src, srcDB), "CREATE TABLE t (id INT PRIMARY KEY)", "CREATE VIEW totals AS SELECT COUNT(*) AS n FROM t")
+	stacktest.Exec(t, open(dst, dstDB), "CREATE TABLE totals (id INT PRIMARY KEY)", "INSERT INTO totals VALUES (7)")
+	client := newClient(t)
+	result, err := stacktest.Transfer(t, client, siphon.TransferRequest{
+		From: src.Target(srcDB), To: siphon.ToDatabase{Target: dst.Target(dstDB)}, RecoveryDir: filepath.Join(t.TempDir(), "recovery"),
+	})
+	stacktest.RequireDone(t, result, err)
+	require.Equal(t, []string{"0"}, stacktest.MariaColumn(t, open(dst, dstDB), "SELECT n FROM totals"))
+
+	job, err := client.PrepareRestore(stacktest.Context(t), siphon.RestoreRequest{Dir: result.Recovery.Dir, To: dst.Target(wasDB)})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, job.Close()) }()
+	_, err = job.Run(stacktest.Context(t), nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{"7"}, stacktest.MariaColumn(t, open(dst, wasDB), "SELECT id FROM totals"))
+}
