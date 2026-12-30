@@ -44,7 +44,8 @@ type RestoreRequest struct {
 	Selection Selection
 	// Force restores into a database that is not empty. What the backup
 	// holds replaces what is there of the same name. Without it such a
-	// database is ErrNotEmpty.
+	// database is ErrNotEmpty. A table is not replaced while it has a
+	// partition or child there that the restore does not bring back.
 	Force bool
 	// Jobs is how many steps load at once. Zero chooses.
 	Jobs int
@@ -168,10 +169,8 @@ func (c *Client) prepareRestore(ctx context.Context, req RestoreRequest) (_ *Res
 	if j.dst, err = c.openDestination(ctx, j.sc, e, to, req.CreateDatabase); err != nil {
 		return nil, err
 	}
-	if !req.Force {
-		if err := j.dst.requireEmpty(); err != nil {
-			return nil, err
-		}
+	if err := j.requireRoom(); err != nil {
+		return nil, err
 	}
 	j.Pending = j.dst.pending()
 	if manifest.Partial {
@@ -192,6 +191,24 @@ func unitSteps(units []archive.Unit, caps engine.Caps) []engine.Step {
 		}
 	}
 	return steps
+}
+
+// requireRoom refuses a destination the restore would take something from that
+// it was not told to replace: anything, unless it is forced.
+func (j *RestoreJob) requireRoom() error {
+	if !j.req.Force {
+		return j.dst.requireEmpty()
+	}
+	var tables []engine.Object
+	for _, unit := range j.units {
+		switch unit.Covers.Kind {
+		case engine.CoverAll:
+			return j.dst.requireHeld(j.manifest.Tables)
+		case engine.CoverTable:
+			tables = append(tables, unit.Covers.Table)
+		}
+	}
+	return j.dst.requireHeld(tables)
 }
 
 // requireEmpty refuses a destination that holds anything.
@@ -244,8 +261,8 @@ func partialText(m *archive.Manifest) string {
 }
 
 // Run carries out the restore: it checks every file of the backup against
-// the manifest again (ErrCorrupt), and unless Force that the destination is
-// still empty (ErrNotEmpty), since either may have changed after preparing,
+// the manifest again (ErrCorrupt), and that the destination is still one it may
+// load into (ErrNotEmpty, unless Force), since either may have changed after preparing,
 // then does what is pending, then loads each unit with the
 // engine's load. When steps fail it returns the result and an error
 // wrapping ErrRestoreFailed and a *Failure.
@@ -266,12 +283,12 @@ func (j *RestoreJob) run(ctx context.Context, onEvent func(engine.Event)) (*Rest
 	if err := archive.Verify(ctx, rt, j.req.Dir, j.manifest); err != nil {
 		return nil, err
 	}
-	if !j.req.Force && !j.dst.missing {
+	if !j.dst.missing {
 		// Something may have been put there after preparing, too.
 		if err := j.dst.look(ctx); err != nil {
 			return nil, err
 		}
-		if err := j.dst.requireEmpty(); err != nil {
+		if err := j.requireRoom(); err != nil {
 			return nil, err
 		}
 	}

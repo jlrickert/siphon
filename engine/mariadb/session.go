@@ -139,6 +139,10 @@ func checkReads(statement string) error {
 	if !reading[sqlclass.Keyword(statement)] {
 		return fmt.Errorf("mariadb: %w: a read-only query is a SELECT, WITH, VALUES, TABLE, SHOW, EXPLAIN or DESCRIBE statement", engine.ErrReadOnly)
 	}
+	if strings.Contains(statement, "/*!") || strings.Contains(statement, "/*M!") {
+		// What the server reads in it is not what it seems to say here.
+		return fmt.Errorf("mariadb: %w: a read-only query may not hold a comment the server runs (/*! */)", engine.ErrReadOnly)
+	}
 	if writesFile.MatchString(statement) {
 		return fmt.Errorf("mariadb: %w: a read-only query may not write a file on the server (OUTFILE, DUMPFILE)", engine.ErrReadOnly)
 	}

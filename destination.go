@@ -171,22 +171,53 @@ func (d *destination) requireTables(spec engine.Spec) error {
 // children: they go with it, and what was left out of the move is lost. held
 // is what the source holds; what only the destination has is replaced with
 // the table it is part of.
+//
+// A move of rows alone empties a table without those the source knows are part
+// of it, so only one that is not part of it there is refused.
 func (d *destination) requireWhole(spec engine.Spec, held *engine.Inventory) error {
 	moved := map[engine.Object]bool{}
 	for _, work := range spec.Tables {
 		moved[work.Table.Object] = true
 	}
-	left := map[engine.Object]bool{}
+	left := map[engine.Object][]engine.Object{}
 	for _, table := range held.Tables {
-		left[table.Object] = !moved[table.Object]
+		if !moved[table.Object] {
+			left[table.Object] = append([]engine.Object{}, table.Parents...)
+		}
 	}
 	for _, table := range d.inventory.Tables {
-		if !left[table.Object] {
+		parents, isLeft := left[table.Object]
+		if !isLeft {
 			continue
 		}
-		if at := slices.IndexFunc(table.Parents, func(parent engine.Object) bool { return moved[parent] }); at >= 0 {
-			return fmt.Errorf("%w: %s is left out, but at %s it is part of %s, which is replaced; leave that out too, or move only rows",
-				ErrInvalidRequest, table.Object, d.target.Label(), table.Parents[at])
+		for _, parent := range table.Parents {
+			switch known := slices.Contains(parents, parent); {
+			case !moved[parent], known && !spec.Content.Structure():
+			case known:
+				return fmt.Errorf("%w: %s is left out, but it is part of %s, which is replaced; leave that out too, or move only rows",
+					ErrInvalidRequest, table.Object, parent)
+			default:
+				return fmt.Errorf("%w: %s is left out, but at %s it is part of %s, which is replaced; leave that out too",
+					ErrInvalidRequest, table.Object, d.target.Label(), parent)
+			}
+		}
+	}
+	return nil
+}
+
+// requireHeld refuses to replace a table with a backup's when the destination
+// has partitions or children of it that are not restored with it: they would go
+// with it, and nothing holds a copy.
+func (d *destination) requireHeld(restored []engine.Object) error {
+	for _, table := range d.inventory.Tables {
+		if slices.Contains(restored, table.Object) {
+			continue
+		}
+		for _, parent := range table.Parents {
+			if slices.Contains(restored, parent) {
+				return fmt.Errorf("%w: %s at %s is part of %s, which is replaced, and the restore does not bring it back; detach or drop it first",
+					ErrInvalidRequest, table.Object, d.target.Label(), parent)
+			}
 		}
 	}
 	return nil

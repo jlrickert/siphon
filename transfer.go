@@ -245,7 +245,12 @@ func (j *Job) prepareDatabase(ctx context.Context, to ToDatabase) (err error) {
 		j.like = describeDatabase(ctx, src.session, src.target.Database)
 	}
 	if !j.req.Content.Structure() {
-		return j.dst.requireTables(src.spec)
+		if err := j.dst.requireTables(src.spec); err != nil {
+			return err
+		}
+	}
+	if j.req.Content == engine.ContentDataAppend {
+		return nil
 	}
 	return j.dst.requireWhole(src.spec, src.inventory)
 }

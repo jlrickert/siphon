@@ -32,7 +32,9 @@ func IsWriteQuery(sql string) bool {
 
 // Keyword is a statement's first word in upper case, past white space,
 // comments and opening parentheses. It is empty for a statement that starts
-// with anything else, also with a comment MariaDB runs what is in (/*! */).
+// with anything else, and with a comment that one server ends elsewhere than
+// another, or runs what is in: one with another inside (PostgreSQL nests them),
+// one to the end of a line with a carriage return in it, and MariaDB's /*! */.
 func Keyword(sql string) string {
 	sql = stripLeadingComments(sql)
 	for strings.HasPrefix(sql, "(") {
@@ -52,18 +54,18 @@ func stripLeadingComments(s string) string {
 		s = strings.TrimSpace(s)
 		if strings.HasPrefix(s, "--") {
 			// Single-line comment: skip to end of line.
-			if idx := strings.IndexByte(s, '\n'); idx >= 0 {
-				s = s[idx+1:]
-			} else {
+			idx := strings.IndexByte(s, '\n')
+			if idx < 0 || strings.Contains(strings.TrimSuffix(s[:idx], "\r"), "\r") {
 				return ""
 			}
+			s = s[idx+1:]
 		} else if strings.HasPrefix(s, "/*") && !strings.HasPrefix(s, "/*!") && !strings.HasPrefix(s, "/*M!") {
 			// Block comment: skip to closing */.
-			if idx := strings.Index(s, "*/"); idx >= 0 {
-				s = s[idx+2:]
-			} else {
+			idx := strings.Index(s, "*/")
+			if idx < 0 || strings.Contains(s[2:idx], "/*") {
 				return ""
 			}
+			s = s[idx+2:]
 		} else {
 			return s
 		}

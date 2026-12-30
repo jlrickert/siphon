@@ -506,6 +506,31 @@ func TestResolveSpec_ExcludesNothing(t *testing.T) {
 	}
 }
 
+func TestRequireWhole(t *testing.T) {
+	t.Parallel()
+	ev, part := engine.Table{Object: object("ev")}, engine.Table{Object: object("ev_1")}
+	attached := part
+	attached.Parents = []engine.Object{ev.Object}
+	d := &destination{inventory: &engine.Inventory{Tables: []engine.Table{ev, attached}}}
+	move := func(content engine.Content, held ...engine.Table) error {
+		spec := engine.Spec{Content: content, Tables: []engine.TableWork{{Table: ev}}}
+		return d.requireWhole(spec, &engine.Inventory{Tables: append(held, ev)})
+	}
+	require.ErrorContains(t, move(engine.ContentAll, attached), "or move only rows")
+	require.NoError(t, move(engine.ContentDataReplace, attached), "it is emptied without it")
+	// Nothing at the source says that it is part of the table there.
+	for _, content := range []engine.Content{engine.ContentAll, engine.ContentDataReplace} {
+		err := move(content, part)
+		require.ErrorIs(t, err, ErrInvalidRequest)
+		require.NotContains(t, err.Error(), "only rows")
+	}
+	require.NoError(t, move(engine.ContentAll), "one that only the destination has is replaced with it")
+
+	require.ErrorIs(t, d.requireHeld([]engine.Object{ev.Object}), ErrInvalidRequest)
+	require.NoError(t, d.requireHeld([]engine.Object{ev.Object, part.Object}))
+	require.NoError(t, d.requireHeld([]engine.Object{part.Object}))
+}
+
 func TestResolveSpec_PartitionsComeWithTheirTable(t *testing.T) {
 	t.Parallel()
 	columns := []engine.Column{{Name: "at"}}
@@ -531,6 +556,12 @@ func TestResolveSpec_PartitionsComeWithTheirTable(t *testing.T) {
 	require.Equal(t, map[string]engine.RowFilter{"ev": none, "ev_1": none, "ev_1a": none},
 		filters(Objects{Tables: []string{"ev"}, Exclude: []string{"ev_2"}}, Rows{}))
 	require.Equal(t, map[string]engine.RowFilter{"ev_1": none, "ev_1a": none}, filters(Objects{Tables: []string{"ev_1"}}, Rows{}))
+	// They stay out with it too, unless they are chosen themselves.
+	require.Equal(t, map[string]engine.RowFilter{"x": none}, filters(Objects{Exclude: []string{"ev"}}, Rows{}))
+	require.Equal(t, map[string]engine.RowFilter{"ev": none, "ev_2": none},
+		filters(Objects{Tables: []string{"ev"}, Exclude: []string{"ev_1"}}, Rows{}))
+	require.Equal(t, map[string]engine.RowFilter{"ev_1": none, "ev_1a": none},
+		filters(Objects{Tables: []string{"ev_1*"}, Exclude: []string{"ev"}}, Rows{}))
 
 	// What is said of a table is said of its rows, wherever they are.
 	paid, few := engine.RowFilter{Where: "paid"}, engine.RowFilter{Where: "few", Limit: 3}

@@ -17,14 +17,17 @@ import (
 // the rows so they do not fire while rows load, and views come last
 // because they may call routines.
 const (
-	PhaseClear    engine.Phase = "clear"
-	PhaseSchema   engine.Phase = "schema"
-	PhaseFirst    engine.Phase = "data-first"
-	PhaseData     engine.Phase = "data"
-	PhaseTriggers engine.Phase = "triggers"
-	PhaseRoutines engine.Phase = "routines"
-	PhaseEvents   engine.Phase = "events"
-	PhaseViews    engine.Phase = "views"
+	PhaseClear  engine.Phase = "clear"
+	PhaseSchema engine.Phase = "schema"
+	PhaseFirst  engine.Phase = "data-first"
+	PhaseData   engine.Phase = "data"
+	// PhaseSequences sets the sequences, once every row has been read: one
+	// read earlier could give out again what a row already has.
+	PhaseSequences engine.Phase = "sequences"
+	PhaseTriggers  engine.Phase = "triggers"
+	PhaseRoutines  engine.Phase = "routines"
+	PhaseEvents    engine.Phase = "events"
+	PhaseViews     engine.Phase = "views"
 	// PhaseSnapshot is the one phase of a move read as a snapshot.
 	PhaseSnapshot engine.Phase = "snapshot"
 )
@@ -225,10 +228,21 @@ func tableCover(table engine.Table) engine.Coverage {
 // clearSQL empties tables before rows that replace theirs are loaded. A
 // table that keeps its history cannot be truncated. One with a counter is
 // given the source's, which may be ahead of the rows, as the last ones were
-// deleted: a value it gave out is not given out again.
+// deleted: a value it gave out is not given out again. That takes a privilege
+// emptying does not, and emptying cannot be undone, so every counter is set
+// once before anything is emptied: a login that may not fails with its rows
+// still there.
 func (p *plan) clearSQL(tables ...engine.TableWork) string {
 	var sb strings.Builder
 	sb.WriteString("SET FOREIGN_KEY_CHECKS=0;\n")
+	counter := func(name string) {
+		if next := p.facts.Counters[name]; next > 1 && !p.facts.Versioned[name] {
+			sb.WriteString("ALTER TABLE " + quoteIdent(name) + " AUTO_INCREMENT=" + strconv.FormatUint(next, 10) + ";\n")
+		}
+	}
+	for _, work := range tables {
+		counter(work.Table.Name)
+	}
 	for _, work := range tables {
 		name := work.Table.Name
 		switch {
@@ -237,9 +251,7 @@ func (p *plan) clearSQL(tables ...engine.TableWork) string {
 			sb.WriteString("DELETE FROM " + quoteIdent(name) + ";\n")
 		default:
 			sb.WriteString("TRUNCATE TABLE " + quoteIdent(name) + ";\n")
-			if next := p.facts.Counters[name]; next > 1 {
-				sb.WriteString("ALTER TABLE " + quoteIdent(name) + " AUTO_INCREMENT=" + strconv.FormatUint(next, 10) + ";\n")
-			}
+			counter(name)
 		}
 	}
 	return sb.String()
@@ -251,7 +263,7 @@ func (p *plan) sequenceValues() {
 	for _, work := range p.spec.Tables {
 		if p.facts.Sequences[work.Table.Name] {
 			p.add(engine.Step{
-				Phase: PhaseData, Covers: tableCover(work.Table), Parallel: true, Rewrite: eachLine(keepSetval),
+				Phase: PhaseSequences, Covers: tableCover(work.Table), Parallel: true, Last: true, Rewrite: eachLine(keepSetval),
 				Dump: p.dump([]string{"--no-data", "--skip-triggers"}, work.Table.Name),
 			})
 		}

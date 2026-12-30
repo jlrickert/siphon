@@ -4,6 +4,7 @@ package mariadb_test
 
 import (
 	"database/sql"
+	"path/filepath"
 	"testing"
 
 	"github.com/jlrickert/siphon"
@@ -41,7 +42,8 @@ func TestSession_ReadOnlyQueryCannotWrite(t *testing.T) {
 		"/*!BEGIN NOT ATOMIC COMMIT; SET SESSION TRANSACTION READ WRITE; INSERT INTO a VALUES (5); COMMIT; END*/",
 		"/*M! BEGIN NOT ATOMIC */ SELECT 1; /*! COMMIT; INSERT INTO a VALUES (6); END */",
 		"CALL p()", "EXECUTE IMMEDIATE 'CALL p()'", "SET SESSION TRANSACTION READ WRITE",
-		"SELECT 1 INTO /*! OUTFILE */ '/tmp/siphon'",
+		"SELECT 1 INTO /*! OUTFILE */ '/tmp/siphon'", "SELECT 1 INTO /*!50000OUTFILE '/tmp/siphon'*/", "SELECT 1 INTO /*M!100000DUMPFILE '/tmp/siphon'*/",
+		"SELECT 1 INTO/**/OUTFILE '/tmp/siphon'",
 	} {
 		_, err := client.Query(stacktest.Context(t), siphon.QueryRequest{On: on.Target, SQL: statement, ReadOnly: true})
 		require.ErrorIs(t, err, siphon.ErrReadOnly, statement)
@@ -70,6 +72,31 @@ func TestTransfer_SequencesAndCounters(t *testing.T) {
 		require.Greater(t, queryInt(t, on.db, "SELECT max(id) FROM a"), int64(5000))
 		require.EqualValues(t, 501, queryInt(t, on.db, "SELECT max(id) FROM counted"))
 	}
+	t.Run("backup", func(t *testing.T) {
+		t.Parallel()
+		// Rows are written while it reads: the sequence is read after them.
+		from, to := newSide(t, src, "src", filled...), newSide(t, dst, "dst")
+		dir := filepath.Join(t.TempDir(), "backup")
+		backup, err := client.PrepareBackup(stacktest.Context(t), siphon.BackupRequest{From: from.Target, Dir: dir, Jobs: 4})
+		require.NoError(t, err)
+		defer func() { _ = backup.Close() }()
+		rows, sequence := false, false
+		_, err = backup.Run(stacktest.Context(t), func(e engine.Event) {
+			rows = rows || e.Kind == engine.EventFinished && e.Phase == mariadb.PhaseData && e.Covers.Table.Name == "a"
+			if e.Kind == engine.EventStarted && e.Phase == mariadb.PhaseSequences {
+				sequence = true
+				require.True(t, rows, "the sequence is read before the rows are")
+			}
+		})
+		require.NoError(t, err)
+		require.True(t, sequence)
+		restore, err := client.PrepareRestore(stacktest.Context(t), siphon.RestoreRequest{Dir: dir, To: to.Target})
+		require.NoError(t, err)
+		defer func() { _ = restore.Close() }()
+		_, err = restore.Run(stacktest.Context(t), nil)
+		require.NoError(t, err)
+		check(t, to)
+	})
 	for name, read := range map[string]engine.Read{"tables": engine.PerTable{}, "snapshot": engine.Snapshot{}} {
 		t.Run("all/"+name, func(t *testing.T) {
 			t.Parallel()
@@ -94,6 +121,30 @@ func TestTransfer_SequencesAndCounters(t *testing.T) {
 			stacktest.Exec(t, to.db, insert...)
 			require.Greater(t, queryInt(t, to.db, "SELECT max(id) FROM a"), int64(90000))
 		})
+	}
+}
+
+// A login that may empty a table and not set its counter fails with the rows
+// still there.
+func TestTransfer_ATableIsNotEmptiedInVain(t *testing.T) {
+	t.Parallel()
+	const table = "CREATE TABLE counted (id int AUTO_INCREMENT PRIMARY KEY)"
+	from := newSide(t, src, "src", table, "INSERT INTO counted VALUES (1), (2)")
+	to := newSide(t, dst, "dst", table, "INSERT INTO counted VALUES (7), (8), (9)")
+	const user = "t_no_alter"
+	root := dst.Root(t)
+	stacktest.Exec(t, root, "CREATE OR REPLACE USER "+user+"@'%' IDENTIFIED BY 'made-up'",
+		"GRANT SELECT, INSERT, DELETE, DROP ON "+stacktest.MariaIdent(to.Database)+".* TO "+user+"@'%'")
+	t.Cleanup(func() { _, _ = root.Exec("DROP USER IF EXISTS " + user + "@'%'") })
+	as := to.Target
+	as.User, as.Credential = user, engine.Password{Value: "made-up"}
+	for _, read := range []engine.Read{engine.PerTable{}, engine.Snapshot{}} {
+		_, err := stacktest.Transfer(t, newClient(t), siphon.TransferRequest{
+			From: from.Target, To: siphon.ToDatabase{Target: as}, Content: engine.ContentDataReplace, Read: read,
+		})
+		require.ErrorIs(t, err, siphon.ErrTransferFailed)
+		require.ErrorContains(t, err, "ALTER command denied")
+		require.EqualValues(t, 3, queryInt(t, to.db, "SELECT count(*) FROM counted"))
 	}
 }
 

@@ -544,9 +544,9 @@ func TestDump_Sequences(t *testing.T) {
 		}
 		return names
 	}
-	require.Equal(t, []string{"schema z", "schema orders", "data orders", "data z"}, names(spec))
+	require.Equal(t, []string{"schema z", "schema orders", "data orders", "sequences z"}, names(spec))
 	spec.Content = engine.ContentDataReplace
-	require.Equal(t, []string{"clear orders", "data orders", "data z"}, names(spec))
-	require.Equal(t, "SET FOREIGN_KEY_CHECKS=0;\nTRUNCATE TABLE `orders`;\nALTER TABLE `orders` AUTO_INCREMENT=12;\n",
+	require.Equal(t, []string{"clear orders", "data orders", "sequences z"}, names(spec))
+	require.Equal(t, "SET FOREIGN_KEY_CHECKS=0;\nALTER TABLE `orders` AUTO_INCREMENT=12;\nTRUNCATE TABLE `orders`;\nALTER TABLE `orders` AUTO_INCREMENT=12;\n",
 		planFor(t, spec, facts).Steps[0].Prologue)
 }

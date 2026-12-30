@@ -61,6 +61,8 @@ func TestKeyword(t *testing.T) {
 	for sql, want := range map[string]string{
 		"select 1": "SELECT", "SELECT(1)": "SELECT", " ( (select 1) union select 2)": "SELECT", "(/* x */ -- y\n values (1))": "VALUES",
 		"desc\tt": "DESC", "commit;": "COMMIT", "/*!SELECT 1*/": "", "/*M! BEGIN */ SELECT 1": "", "": "", "1": "", "do_it": "DO_IT",
+		// Servers do not agree where these end.
+		"/* /* */ SELECT 1 */ COPY x": "", "-- a\rCOPY x /*\nSELECT 1 */": "", "-- a\r\nSELECT 1": "SELECT", "/* a */ /* b */ select 1": "SELECT",
 	} {
 		require.Equal(t, want, Keyword(sql), sql)
 	}

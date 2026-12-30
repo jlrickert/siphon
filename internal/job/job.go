@@ -113,8 +113,9 @@ type Options struct {
 	// Jobs is how many steps that may run beside each other do. Less than one
 	// is one.
 	Jobs int
-	// AnyOrder runs every step beside the others, for steps that only read
-	// their source and each have a sink of their own: a backup's.
+	// AnyOrder runs every step beside the others, and those that are Last
+	// beside each other after them, for steps that only read their source and
+	// each have a sink of their own: a backup's.
 	AnyOrder bool
 	// ContinueOnError carries on with the steps that can still succeed
 	// after one fails: later steps covering the same table are skipped, and
@@ -190,14 +191,29 @@ func Run(ctx context.Context, rt *toolkit.Runtime, opts Options) (*Result, error
 }
 
 // groups splits steps into what runs together: a run of consecutive steps
-// of one phase each marked Parallel, or a single step; or all of them.
+// of one phase each marked Parallel, or a single step. In any order it is those
+// that are not Last, then those that are.
 func groups(steps []engine.Step, anyOrder bool) [][]int {
 	var out [][]int
+	if anyOrder {
+		var first, last []int
+		for i, step := range steps {
+			if step.Last {
+				last = append(last, i)
+			} else {
+				first = append(first, i)
+			}
+		}
+		for _, group := range [][]int{first, last} {
+			if len(group) > 0 {
+				out = append(out, group)
+			}
+		}
+		return out
+	}
 	for i := 0; i < len(steps); {
 		j := i + 1
-		if anyOrder {
-			j = len(steps)
-		} else if steps[i].Parallel {
+		if steps[i].Parallel {
 			for j < len(steps) && steps[j].Parallel && steps[j].Phase == steps[i].Phase {
 				j++
 			}

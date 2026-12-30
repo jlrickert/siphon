@@ -597,7 +597,7 @@ func (p *plan) sequences() {
 		if len(statements) > sequencesPerStep {
 			chunk++
 		}
-		p.add(engine.Step{Phase: PhaseSequences, Covers: all, Chunk: chunk, Dump: p.query(part...)})
+		p.add(engine.Step{Phase: PhaseSequences, Covers: all, Chunk: chunk, Last: true, Dump: p.query(part...)})
 	}
 }
 

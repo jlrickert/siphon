@@ -227,6 +227,10 @@ func TestDump_Refusals(t *testing.T) {
 
 func TestDump_Filters(t *testing.T) {
 	t.Parallel()
+	for _, where := range []string{"$a(')) OR 1; --') = 1", "@a = 1", ":a = 1", "#a = 1", "[a'] = 1"} {
+		_, err := planner{}.Dump(engine.Spec{Tables: []engine.TableWork{{Table: orders, Filter: engine.RowFilter{Where: where}}}}, known, source)
+		require.ErrorIs(t, err, engine.ErrInvalidFilter, where)
+	}
 	since := time.Date(2025, 12, 1, 0, 0, 0, 0, time.UTC)
 	p := dump(t, engine.Spec{
 		Tables:  []engine.TableWork{{Table: orders, Filter: engine.RowFilter{TimeColumn: "created_at", Since: since, Limit: 100}}},

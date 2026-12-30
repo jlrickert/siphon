@@ -83,6 +83,44 @@ func TestTransfer_PartitionsOfAChosenTable(t *testing.T) {
 		req.To = siphon.ToDatabase{Target: newDatabase(t, pgDst, "empty")}
 		transfer(t, client, req)
 	})
+	t.Run("without the table", func(t *testing.T) {
+		t.Parallel()
+		src, dst := pair(t, partitioned, older)
+		transfer(t, client, siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst}, Selection: siphon.Objects{Exclude: []string{"ev"}}})
+		require.Equal(t, []int64{3, 3, 3}, counts(t, dst))
+	})
+	t.Run("rows without a partition detached at the source", func(t *testing.T) {
+		t.Parallel()
+		src, dst := pair(t, partitioned+"ALTER TABLE ev DETACH PARTITION ev_2;", older)
+		_, err := client.PrepareTransfer(stacktest.Context(t), siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst},
+			Content: engine.ContentDataReplace, Selection: siphon.Objects{Tables: []string{"ev"}}})
+		require.ErrorIs(t, err, siphon.ErrInvalidRequest)
+		require.ErrorContains(t, err, "ev_2 is left out")
+	})
+	t.Run("a forced restore without a partition", func(t *testing.T) {
+		t.Parallel()
+		src, dst := pair(t, partitioned, partitioned)
+		dir := filepath.Join(t.TempDir(), "backup")
+		backup, err := client.PrepareBackup(stacktest.Context(t), siphon.BackupRequest{From: src, Dir: dir, Selection: siphon.Objects{Exclude: []string{"ev_2"}}})
+		require.NoError(t, err)
+		defer func() { _ = backup.Close() }()
+		_, err = backup.Run(stacktest.Context(t), nil)
+		require.NoError(t, err)
+		req := siphon.RestoreRequest{Dir: dir, To: dst, Force: true}
+		_, err = client.PrepareRestore(stacktest.Context(t), req)
+		require.ErrorIs(t, err, siphon.ErrInvalidRequest)
+		require.ErrorContains(t, err, "ev_2")
+
+		execute(t, dst, "ALTER TABLE ev DETACH PARTITION ev_2")
+		restore, err := client.PrepareRestore(stacktest.Context(t), req)
+		require.NoError(t, err)
+		defer func() { _ = restore.Close() }()
+		// It may be attached again before the restore runs.
+		execute(t, dst, "ALTER TABLE ev ATTACH PARTITION ev_2 FOR VALUES FROM (10) TO (20)")
+		_, err = restore.Run(stacktest.Context(t), nil)
+		require.ErrorContains(t, err, "ev_2")
+		require.EqualValues(t, 20, number(t, dst, "SELECT count(*) FROM ev"))
+	})
 	t.Run("a condition", func(t *testing.T) {
 		t.Parallel()
 		src, dst := pair(t, partitioned, "")
@@ -218,6 +256,23 @@ func TestTransfer_Sequences(t *testing.T) {
 
 // The sequence of a table that is left out stays out with it, unless a table
 // that moves uses it.
+func TestBackup_SequencesAreReadLast(t *testing.T) {
+	t.Parallel()
+	src := newDatabase(t, pgSrc, "src")
+	execute(t, src, "CREATE TABLE a (id bigserial PRIMARY KEY); INSERT INTO a DEFAULT VALUES; CREATE TABLE b (id bigserial PRIMARY KEY)")
+	backup, err := newClient(t).PrepareBackup(stacktest.Context(t), siphon.BackupRequest{From: src, Dir: filepath.Join(t.TempDir(), "backup"), Jobs: 4})
+	require.NoError(t, err)
+	defer func() { _ = backup.Close() }()
+	finished := 0
+	_, err = backup.Run(stacktest.Context(t), func(e engine.Event) {
+		if e.Kind == engine.EventStarted && e.Phase == postgres.PhaseSequences {
+			require.Equal(t, e.Total-1, finished)
+		}
+		finished = e.Finished
+	})
+	require.NoError(t, err)
+}
+
 func TestTransfer_SequencesOfTablesLeftOut(t *testing.T) {
 	t.Parallel()
 	client := newClient(t)
@@ -252,6 +307,28 @@ func TestTransfer_AConditionStaysOne(t *testing.T) {
 	req.Rows = siphon.Rows{Where: map[string]string{"a": `("v" = 'it''s (' AND id IN (SELECT 1))`}}
 	transfer(t, newClient(t), req)
 	require.EqualValues(t, 1, number(t, dst, "SELECT count(*) FROM a"))
+}
+
+// The stack's user is a superuser, whom a read-only transaction does not keep
+// from running programs on the server.
+func TestSession_ReadOnlyQueryRunsNoProgram(t *testing.T) {
+	t.Parallel()
+	src := newDatabase(t, pgSrc, "src")
+	client := newClient(t)
+	const program = "COPY (SELECT 1) TO PROGRAM 'cat >/dev/null'"
+	for _, sql := range []string{
+		"DO $$ BEGIN " + program + "; END $$", "/* /* */ SELECT 1 */ " + program, "-- x\r" + program + " --\nSELECT 1", "CALL p()", "SET x = 1", "",
+	} {
+		_, err := client.Query(stacktest.Context(t), siphon.QueryRequest{On: src, SQL: sql, ReadOnly: true})
+		require.Error(t, err, sql)
+		if sql != "" {
+			require.ErrorIs(t, err, siphon.ErrReadOnly, sql)
+		}
+	}
+	for _, sql := range []string{"SELECT 1", "(VALUES (1))", "TABLE pg_class", "SHOW TimeZone", "EXPLAIN SELECT 1", "WITH x AS (SELECT 1) SELECT * FROM x"} {
+		_, err := client.Query(stacktest.Context(t), siphon.QueryRequest{On: src, SQL: sql, ReadOnly: true})
+		require.NoError(t, err, sql)
+	}
 }
 
 func TestSession_QueryRefusesCopy(t *testing.T) {

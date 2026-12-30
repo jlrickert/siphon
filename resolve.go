@@ -28,14 +28,19 @@ func resolveSpec(inv *engine.Inventory, sel Selection, rows Rows, content engine
 	exclude, _ := compilePatterns(objects.Exclude)
 	scoped := len(include) > 0
 	// A table's rows are also those of its partitions and children (parents
-	// is empty for what has none), so they come with it.
+	// is empty for what has none), so they come with it and stay out with it.
+	// One that is itself included comes even when what it is part of is
+	// excluded.
 	chosen := func(object engine.Object, parents ...engine.Object) bool {
-		// Evaluate both, so every pattern that matches is marked used.
-		in := matchAny(include, object) || !scoped
+		// Evaluate everything, so every pattern that matches is marked used.
+		in, out := matchAny(include, object), matchAny(exclude, object)
+		for _, parent := range parents {
+			out = matchAny(exclude, parent) && !matchAny(include, object) || out
+		}
+		in = in || !scoped
 		for _, parent := range parents {
 			in = matchAny(include, parent) || in
 		}
-		out := matchAny(exclude, object)
 		return in && !out
 	}
 
@@ -105,8 +110,12 @@ func resolveOnly(spec *engine.Spec, inv *engine.Inventory, only Only, caps engin
 		}
 	}
 	if kinds[KindTriggers] {
+		out := map[engine.Object]bool{}
+		for _, table := range inv.Tables {
+			out[table.Object] = slices.ContainsFunc(table.Parents, func(parent engine.Object) bool { return matchAny(exclude, parent) })
+		}
 		for _, trigger := range inv.Triggers {
-			if !matchAny(exclude, trigger.Table) {
+			if !matchAny(exclude, trigger.Table) && !out[trigger.Table] {
 				spec.Triggers = append(spec.Triggers, trigger)
 			}
 		}

@@ -11,7 +11,8 @@ import (
 // Steps run in order. Consecutive steps of the same phase that are each
 // marked Parallel may run at the same time; every other step runs alone.
 // Only loading has an order: a backup, which loads nothing, reads the steps
-// of a plan in any order, several at once.
+// of a plan in any order, several at once, and those that are Last after the
+// others.
 type DumpPlan struct {
 	Steps []Step
 	// Files are small private files the commands name with FileRef, such as
@@ -44,6 +45,9 @@ type Step struct {
 
 	// Parallel lets the step run beside its neighbours of the same phase.
 	Parallel bool
+	// Last is a step that must read the source after every step that is not:
+	// a sequence's value, which may not be behind the rows that were read.
+	Last bool
 	// Estimate is the bytes the step is expected to move, for progress.
 	Estimate int64
 }

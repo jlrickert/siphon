@@ -90,6 +90,13 @@ func (s *session) sameDatabase(ctx context.Context, o *session) (same bool, err 
 	return !free, nil
 }
 
+// reading are the first words of the statements a read-only query may be. Those
+// that are programs (DO, CALL) are not among them: a READ ONLY transaction does
+// not keep a superuser's from writing files or running programs on the server.
+// Nor does it a superuser's functions in a SELECT, which nothing here can tell
+// apart: a login that must only read has to be no superuser.
+var reading = map[string]bool{"SELECT": true, "WITH": true, "VALUES": true, "TABLE": true, "SHOW": true, "EXPLAIN": true}
+
 // Query runs one statement and returns what it gave as the server writes
 // it in text.
 //
@@ -109,6 +116,9 @@ func (s *session) Query(ctx context.Context, statement string, opts engine.Query
 	pg := s.conn.PgConn()
 	if !opts.ReadOnly {
 		return runStatement(ctx, pg, statement, opts)
+	}
+	if !reading[sqlclass.Keyword(statement)] {
+		return nil, fmt.Errorf("postgresql: %w: a read-only query is a SELECT, WITH, VALUES, TABLE, SHOW or EXPLAIN statement", engine.ErrReadOnly)
 	}
 	if pg.TxStatus() != 'I' {
 		return nil, fmt.Errorf("postgresql: %w", errInTransaction)

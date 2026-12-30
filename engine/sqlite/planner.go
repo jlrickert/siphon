@@ -370,8 +370,9 @@ var filterSyntax = enginekit.FilterSyntax{
 	IsInteger:   isInteger,
 	TimeLiteral: func(t time.Time) string { return "'" + t.UTC().Format("2006-01-02 15:04:05") + "'" },
 	Quotes:      "'\"`",
-	// It quotes a name too, up to a ].
-	Refused: "[",
+	// A [ quotes a name too, up to a ], and the others start a parameter,
+	// whose name can hold quotes and parentheses: $a(').
+	Refused: "[$@:#",
 }
 
 // isInteger reports whether a declared column type has integer affinity,
