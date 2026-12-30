@@ -1,0 +1,157 @@
+package siphon
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"slices"
+
+	"github.com/jlrickert/siphon/engine"
+	"github.com/jlrickert/siphon/internal/job"
+	"github.com/jlrickert/siphon/internal/scope"
+)
+
+// destination is a database about to be written to, looked at without
+// writing anything.
+type destination struct {
+	target engine.Target
+	engine engine.Engine
+	// link reaches the database, also while it does not exist: the client
+	// programs load through it once it does.
+	link engine.Link
+	// session is on the database; nil while it is missing.
+	session engine.Session
+	// server is a session on the server without the database, there only to
+	// make the database when it is missing.
+	server engine.Session
+	// inventory is what the database holds; empty while it is missing.
+	inventory *engine.Inventory
+	// missing: the database does not exist yet, and create makes it.
+	missing bool
+
+	loader *engine.Loader
+	tools  *toolbox
+}
+
+// openDestination looks at the database t names, to be written to, and plans
+// the load into it. The database is opened at once, over the only
+// connection an existing one needs. One that does not exist is
+// ErrNoSuchDatabase, unless make is set and the engine can make it: create
+// then does, when the move runs. An engine whose databases are files makes a
+// missing one whether or not make is set, as the file is the database the
+// target names.
+func (c *Client) openDestination(ctx context.Context, sc *scope.Scope, e engine.Engine, t engine.Target, make bool) (*destination, error) {
+	caps := e.Caps()
+	d := &destination{target: t, engine: e, inventory: &engine.Inventory{}, tools: c.newToolbox(t)}
+	if !caps.Servers {
+		// Opening a file that is not there would make it.
+		if _, err := c.rt.Stat(t.Address.Path, true); errors.Is(err, fs.ErrNotExist) {
+			d.missing = true
+		} else if err != nil {
+			return nil, err
+		}
+	}
+	var err error
+	if d.link, err = sc.Link(ctx, c.connector, t, needTools(e, t)); err != nil {
+		return nil, err
+	}
+	if !d.missing {
+		d.session, err = c.session(ctx, sc, e, d.link, t.Database)
+		if d.missing = caps.Servers && errors.Is(err, ErrNoSuchDatabase); err != nil && !d.missing {
+			return nil, err
+		}
+	}
+	switch {
+	case !d.missing:
+		if d.inventory, err = d.session.Inventory(ctx, engine.InventoryOptions{}); err != nil {
+			return nil, err
+		}
+	case !caps.CreateDatabase:
+		return nil, fmt.Errorf("%w: %s has no database %s", ErrNoSuchDatabase, t.Label(), databaseName(t))
+	case caps.Servers && !make:
+		return nil, fmt.Errorf("%w: %s has no database %s (it can be created)", ErrNoSuchDatabase, t.Label(), databaseName(t))
+	case caps.Servers:
+		if d.server, _, err = c.open(ctx, sc, e, t, engine.Need{}); err != nil {
+			return nil, err
+		}
+	}
+	if d.loader, err = e.Planner().Loader(d.link.Tools()); err != nil {
+		return nil, err
+	}
+	d.tools.find(d.loader.Call)
+	return d, nil
+}
+
+// notices are what planning the load had to say.
+func (d *destination) notices() []engine.Notice {
+	return append(slices.Clone(d.loader.Notices), d.tools.notices...)
+}
+
+// pending is what must be done before anything loads.
+func (d *destination) pending() []Action {
+	if !d.missing {
+		return nil
+	}
+	name := databaseName(d.target)
+	return []Action{{
+		Kind: ActionCreateDatabase, Subject: name,
+		Text: fmt.Sprintf("database %s does not exist on %s and will be created", name, d.target.Label()),
+	}}
+}
+
+// sink is where a plan's steps load into the database.
+func (d *destination) sink() job.Load {
+	return job.Load{Call: d.loader.Call, Path: d.tools.paths[d.loader.Call.Tool]}
+}
+
+// create makes the database when it is missing, like the database like
+// describes where the engine can. It returns that it did, and what the
+// engine could not keep.
+func (d *destination) create(ctx context.Context, c *Client, sc *scope.Scope, like engine.Database) ([]engine.Notice, error) {
+	if !d.missing {
+		return nil, nil
+	}
+	name := databaseName(d.target)
+	notices := []engine.Notice{{
+		Code: NoticeCreatedDatabase, Subject: name, Text: fmt.Sprintf("created database %s on %s", name, d.target.Label()),
+	}}
+	var err error
+	if d.server != nil {
+		var lost []engine.Notice
+		like.Name = d.target.Database
+		lost, err = d.server.CreateDatabase(ctx, like)
+		notices = append(notices, lost...)
+	} else {
+		// A file engine makes its file when a session opens it.
+		d.session, err = c.session(ctx, sc, d.engine, d.link, d.target.Database)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("creating %s: %w", name, err)
+	}
+	d.missing = false
+	return notices, nil
+}
+
+// requireTables refuses a move of rows into a destination that lacks a
+// table it would fill.
+func (d *destination) requireTables(spec engine.Spec) error {
+	var missing []string
+	for _, work := range spec.Tables {
+		if !slices.ContainsFunc(d.inventory.Tables, func(t engine.Table) bool { return t.Object == work.Table.Object }) {
+			missing = append(missing, work.Table.String())
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("%w: only rows move, and %s has no table %v to put them in", ErrNoSuchObject, d.target.Label(), missing)
+	}
+	return nil
+}
+
+// databaseName names t's database in messages.
+func databaseName(t engine.Target) string {
+	if t.Database != "" {
+		return t.Database
+	}
+	return t.Address.Path
+}

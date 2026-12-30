@@ -46,12 +46,16 @@ what is in the tree.
 
 | Path | Holds |
 | --- | --- |
+| `*.go` | The library, package `siphon`: `Client` with ping, inspect, query, transfer, backup and restore. |
 | `engine/` | The contracts between the library and an engine: targets and links, sessions and planners, the move model. No behaviour. |
+| `archive/` | The backup format: a directory of compressed files, one per step, and a manifest; and all compression. |
 | `connect/` | The connector that goes to a target itself, and runs its password command. |
 | `internal/enginekit/` | What the engines share: row filters as SQL, key ranges, running a statement. |
 | `internal/{job,proc}/` | Running a plan's steps, and the client programs they name. |
 | `internal/{pool,scope}/` | A bounded worker pool; closing what an operation opened, in reverse. |
+| `internal/{topo,sqlclass}/` | A deterministic topological sort; whether SQL plainly writes. |
 | `internal/fakeengine/` | A whole engine for unit tests, server and file kinds, whose dump and load tools are real processes. |
+| `internal/conformance/` | What every engine must do, run against each: on the fake engine as unit tests, on the real ones in the stack. |
 | `cmd/siphon/` | The binary: builds the runtime and calls `cli.Run`. |
 | `internal/cli/` | The commands. |
 | `internal/outdated/` | The program behind `mise run outdated`. |
@@ -79,4 +83,9 @@ elsewhere never fails a build.
   `github.com/stretchr/testify/require`.
 - A command is tested through `cli.Run`, with standard output and standard
   error apart.
+- What every engine shares is a case in `internal/conformance`, not a test of
+  one engine. Its databases are named after the test and its package.
+- A package whose tests run the fake engine's tools has a `TestMain` that calls
+  `fakeengine.RunToolIfAsked()` first, and gives the client
+  `fakeengine.LookPath`.
 - Tests that need the stack carry `//go:build integration`.

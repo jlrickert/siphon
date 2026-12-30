@@ -1,0 +1,243 @@
+package siphon
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+
+	"github.com/jlrickert/siphon/engine"
+)
+
+// resolveSpec turns a selection and row options into the objects of a
+// Spec, against what the source holds. caps are the source engine's.
+func resolveSpec(inv *engine.Inventory, sel Selection, rows Rows, content engine.Content, caps engine.Caps) (engine.Spec, []engine.Notice, error) {
+	spec := engine.Spec{Content: content}
+	if err := checkSelection(sel, content, rows); err != nil {
+		return spec, nil, err
+	}
+	switch s := sel.(type) {
+	case Only:
+		return spec, nil, resolveOnly(&spec, inv, s, caps)
+	case exactly:
+		resolveExactly(&spec, inv, s, caps)
+		return spec, nil, nil
+	}
+	objects, _ := sel.(Objects)
+	include, _ := compilePatterns(objects.Tables)
+	exclude, _ := compilePatterns(objects.Exclude)
+	scoped := len(include) > 0
+	chosen := func(object engine.Object) bool {
+		// Evaluate both, so every pattern that matches is marked used.
+		in := matchAny(include, object) || !scoped
+		out := matchAny(exclude, object)
+		return in && !out
+	}
+
+	selected := map[engine.Object]bool{}
+	for _, table := range inv.Tables {
+		if chosen(table.Object) {
+			spec.Tables = append(spec.Tables, engine.TableWork{Table: table})
+			selected[table.Object] = true
+		}
+	}
+	// Definitions other than tables only move with structure.
+	if content.Structure() {
+		for _, view := range inv.Views {
+			switch {
+			case objects.Views == IncludeNo:
+			case objects.Views == IncludeYes && !matchAny(exclude, view):
+				spec.Views = append(spec.Views, view)
+			case objects.Views == IncludeAuto && chosen(view):
+				spec.Views = append(spec.Views, view)
+			}
+		}
+		if objects.Triggers != IncludeNo {
+			// A trigger may be on a view (INSTEAD OF), and follows it too.
+			on := maps.Clone(selected)
+			for _, view := range spec.Views {
+				on[view] = true
+			}
+			for _, trigger := range inv.Triggers {
+				if on[trigger.Table] {
+					spec.Triggers = append(spec.Triggers, trigger)
+				}
+			}
+		}
+		if objects.Routines == IncludeYes || (objects.Routines == IncludeAuto && !scoped) {
+			spec.Routines = inv.Routines
+			spec.Others = caps.Others
+		}
+		if objects.Events == IncludeYes || (objects.Events == IncludeAuto && !scoped) {
+			spec.Events = inv.Events
+		}
+	}
+	for _, m := range include {
+		if !m.used {
+			if m.literal {
+				return spec, nil, fmt.Errorf("%w: the source has no table or view named %q", ErrNoSuchObject, m.pattern)
+			}
+			return spec, nil, fmt.Errorf("%w: pattern %s matches nothing in the source", ErrNoSuchObject, m.pattern)
+		}
+	}
+	notices, err := resolveRows(&spec, rows)
+	return spec, notices, err
+}
+
+// resolveOnly fills spec for a selection that takes kinds of object and no
+// tables.
+func resolveOnly(spec *engine.Spec, inv *engine.Inventory, only Only, caps engine.Caps) error {
+	kinds := map[ObjectKind]bool{}
+	for _, kind := range only.Kinds {
+		kinds[kind] = true
+	}
+	exclude, _ := compilePatterns(only.Exclude)
+	if kinds[KindViews] {
+		for _, view := range inv.Views {
+			if !matchAny(exclude, view) {
+				spec.Views = append(spec.Views, view)
+			}
+		}
+	}
+	if kinds[KindTriggers] {
+		for _, trigger := range inv.Triggers {
+			if !matchAny(exclude, trigger.Table) {
+				spec.Triggers = append(spec.Triggers, trigger)
+			}
+		}
+	}
+	if kinds[KindRoutines] {
+		spec.Routines = inv.Routines
+		spec.Others = caps.Others
+	}
+	if kinds[KindEvents] {
+		spec.Events = inv.Events
+	}
+	if len(spec.Views)+len(spec.Triggers)+len(spec.Routines)+len(spec.Events) == 0 && !spec.Others {
+		names := make([]string, len(only.Kinds))
+		for i, kind := range only.Kinds {
+			names[i] = string(kind)
+		}
+		return fmt.Errorf("%w: the source has none of: %s", ErrNoSuchObject, strings.Join(names, ", "))
+	}
+	return nil
+}
+
+// resolveRows gives each table of spec the filter rows amount to for it. The
+// notices say where a filter could not do what was asked.
+func resolveRows(spec *engine.Spec, rows Rows) ([]engine.Notice, error) {
+	if rows.IsZero() {
+		return nil, nil
+	}
+	selected := map[string]bool{}
+	for _, work := range spec.Tables {
+		selected[work.Table.String()] = true
+	}
+	for _, perTable := range []struct {
+		what   string
+		tables []string
+	}{{"a condition", sortedKeys(rows.Where)}, {"a time column", sortedKeys(rows.TimeColumns)},
+		{"a row limit", sortedKeys(rows.Limits)}, {"a time window", sortedKeys(rows.Windows)}} {
+		for _, name := range perTable.tables {
+			if !selected[name] {
+				return nil, fmt.Errorf("%w: %s is given for %q, which is not a selected table", ErrInvalidRequest, perTable.what, name)
+			}
+		}
+	}
+
+	var filtered, whole, unordered []string
+	for i := range spec.Tables {
+		work := &spec.Tables[i]
+		table := work.Table
+		name := table.String()
+		filter := engine.RowFilter{Where: rows.Where[name], Limit: rows.Limit}
+		if limit, own := rows.Limits[name]; own {
+			filter.Limit = limit
+		}
+		window, ownWindow := rows.Windows[name]
+		if !ownWindow {
+			window = rows.window()
+		}
+
+		if column, explicit := rows.TimeColumns[name]; explicit {
+			if _, ok := table.Column(column); !ok {
+				return nil, fmt.Errorf("%w: table %s has no column %q to use as its time column", ErrInvalidRequest, name, column)
+			}
+			filter.TimeColumn = column
+		} else if _, ok := table.Column(rows.TimeColumn); ok && rows.TimeColumn != "" {
+			filter.TimeColumn = rows.TimeColumn
+		}
+		switch {
+		case window.IsZero():
+		case filter.TimeColumn != "":
+			filter.Since, filter.Until = window.Since, window.Until
+		case ownWindow:
+			return nil, fmt.Errorf("%w: a time window is given for table %s, which has no time column", ErrInvalidRequest, name)
+		default:
+			whole = append(whole, name)
+		}
+		if filter.Limit > 0 && filter.TimeColumn == "" && len(table.PrimaryKey) == 0 {
+			unordered = append(unordered, name)
+		}
+		// A time column with nothing to apply it to filters nothing.
+		if filter.Where == "" && filter.Limit == 0 && filter.Since.IsZero() && filter.Until.IsZero() {
+			continue
+		}
+		work.Filter = filter
+		filtered = append(filtered, name)
+	}
+
+	var notices []engine.Notice
+	slices.Sort(whole)
+	if len(whole) > 0 {
+		notices = append(notices, engine.Notice{Code: NoticeNoTimeColumn, Subject: strings.Join(whole, ", "),
+			Text: "no time column, so every row is taken from: " + strings.Join(whole, ", ")})
+	}
+	if len(unordered) > 0 {
+		notices = append(notices, engine.Notice{Code: NoticeLimitUnordered, Subject: strings.Join(unordered, ", "),
+			Text: "no primary key or time column, so which rows the limit keeps is arbitrary for: " + strings.Join(unordered, ", ")})
+	}
+	if len(filtered) > 0 {
+		notices = append(notices, engine.Notice{Code: NoticeRowsFiltered, Subject: strings.Join(filtered, ", "),
+			Text: "rows are filtered, so foreign keys may point at rows that were not taken, in: " + strings.Join(filtered, ", ")})
+	}
+	return notices, nil
+}
+
+// exactly is a selection of particular objects, made inside the library for a
+// recovery backup. No caller can give one.
+type exactly struct {
+	tables, views    map[engine.Object]bool
+	routines, events bool
+}
+
+func (exactly) selection() {}
+
+func (e exactly) empty() bool {
+	return len(e.tables) == 0 && len(e.views) == 0 && !e.routines && !e.events
+}
+
+// resolveExactly fills spec with what e names of inv.
+func resolveExactly(spec *engine.Spec, inv *engine.Inventory, e exactly, caps engine.Caps) {
+	for _, table := range inv.Tables {
+		if e.tables[table.Object] {
+			spec.Tables = append(spec.Tables, engine.TableWork{Table: table})
+		}
+	}
+	for _, view := range inv.Views {
+		if e.views[view] {
+			spec.Views = append(spec.Views, view)
+		}
+	}
+	for _, trigger := range inv.Triggers {
+		if e.tables[trigger.Table] || e.views[trigger.Table] {
+			spec.Triggers = append(spec.Triggers, trigger)
+		}
+	}
+	if e.routines {
+		spec.Routines, spec.Others = inv.Routines, caps.Others
+	}
+	if e.events {
+		spec.Events = inv.Events
+	}
+}
