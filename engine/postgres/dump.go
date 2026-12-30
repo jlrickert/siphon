@@ -36,6 +36,22 @@ func removal(statement string) bool {
 	return strings.HasPrefix(statement, "DROP ") || (strings.HasPrefix(statement, "ALTER ") && strings.Contains(statement, " DROP "))
 }
 
+// guardRemoval has the server decide whether a constraint can be removed by
+// itself. --clean also removes the keys of a partition, which are part of its
+// partitioned table's and cannot be; those go with the partition, which is
+// removed after them.
+func guardRemoval(line string) string {
+	statement := strings.TrimRight(line, "\r\n")
+	if !strings.HasPrefix(statement, "ALTER TABLE ") || !strings.HasSuffix(statement, ";") {
+		return line
+	}
+	_, clause, ok := readTable(strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(statement, "ALTER TABLE "), "IF EXISTS "), "ONLY "))
+	if !ok || !strings.HasPrefix(clause, " DROP CONSTRAINT ") {
+		return line
+	}
+	return block(statement, "  WHEN invalid_table_definition THEN NULL;\n")
+}
+
 // standIn starts a statement --clean writes among its removals for a view
 // that needs a primary key (it groups by one): a view of the same columns
 // that needs nothing, so the key can be dropped before the view is.
@@ -150,7 +166,9 @@ func rewriteDump(r io.Reader, w io.Writer, mode int) error {
 				restrict = strings.TrimPrefix(text, `\restrict `)
 			case cleans && strings.HasPrefix(text, standIn):
 				line, err = readStandIn(reader, line)
-			case inPreamble && preamble(text), cleans && removal(text):
+			case inPreamble && preamble(text):
+			case cleans && removal(text):
+				line = guardRemoval(line)
 			case mode == removalsFirst && !strings.HasPrefix(text, "CREATE ") && !strings.HasPrefix(text, "COPY "):
 			case mode == dropsOnly:
 				if restrict != "" {

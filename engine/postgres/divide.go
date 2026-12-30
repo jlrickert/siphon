@@ -221,7 +221,7 @@ type division struct {
 	made map[engine.Object][]*piece
 	// partKeys are the keys and indexes of partitions that are part of
 	// their partitioned table's. pg_dump removes such a key by itself, which
-	// the server refuses.
+	// the server refuses; a backup from before guardRemoval has that.
 	partKeys map[engine.Object]bool
 }
 

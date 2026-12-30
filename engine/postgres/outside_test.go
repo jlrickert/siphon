@@ -117,13 +117,13 @@ func TestPlan_KeysToTablesLeftOut(t *testing.T) {
 	require.Contains(t, p.Notices[0].Text, "orders to customers, audit.Log. Entries to customers")
 	for _, step := range p.Steps[:len(p.Steps)-1] {
 		if step.Rewrite != nil {
-			require.NotContains(t, rewritten(t, step.Rewrite, dumped), "DO $siphon$", "only the step that adds keys")
+			require.NotContains(t, rewritten(t, step.Rewrite, dumped), "WHEN "+cannotPointAt, "only the step that adds keys")
 		}
 	}
 
 	spec.Read = engine.Snapshot{}
 	p = dumpPlan(t, spec, facts)
-	requireRewrite(t, want, p.Steps[0].Rewrite)
+	requireRewrite(t, guarding(fixRemovals, facts.Outside), p.Steps[0].Rewrite)
 	require.Equal(t, []string{NoticeKeysOutside}, codes(p.Notices))
 
 	spec.Read = nil

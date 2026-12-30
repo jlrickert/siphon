@@ -174,3 +174,56 @@ func restoreParts(t *testing.T, from, to stacktest.Postgres) {
 		require.Equal(t, []string{"audit.Odd; Type: TABLE", "ev", "ev_1", "ev_2", "kid", "orders", "par"}, asked)
 	})
 }
+
+// A partition's keys are part of its partitioned table's, and cannot be
+// removed by themselves: everything is replaced all the same, also in a
+// database whose tables have changed since.
+func TestReplace_KeysOfPartitions(t *testing.T) {
+	t.Parallel()
+	const tables = `
+		CREATE TABLE owners (id int PRIMARY KEY);
+		CREATE TABLE ev (id int, y int, "o ""w" int REFERENCES owners, PRIMARY KEY (id, y), CONSTRAINT "once;
+only" UNIQUE (y, id)) PARTITION BY RANGE (y);
+		CREATE INDEX ev_owner ON ev ("o ""w");
+		CREATE TABLE ev_1 PARTITION OF ev FOR VALUES FROM (0) TO (10);
+		CREATE TABLE ev_2 PARTITION OF ev FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (id);
+		CREATE TABLE ev_2a PARTITION OF ev_2 FOR VALUES FROM (0) TO (100);
+		CREATE TABLE seen (id int, y int, FOREIGN KEY (id, y) REFERENCES ev);
+		INSERT INTO owners VALUES (1);
+		INSERT INTO ev SELECT g, g, 1 FROM generate_series(0, 19) g;
+		INSERT INTO seen VALUES (3, 3), (12, 12);`
+	const changed = `
+		DELETE FROM seen; DELETE FROM ev WHERE y < 15; ALTER TABLE ev DROP COLUMN "o ""w";`
+	const parts = `
+		DROP TABLE seen; DROP TABLE ev_2; ALTER TABLE ev DETACH PARTITION ev_1; ALTER TABLE ev_1 DROP CONSTRAINT ev_1_pkey, DROP "o ""w";`
+	names := []string{"owners", "ev", "ev_1", "ev_2a", "seen"}
+	client := newClient(t)
+	for name, read := range map[string]engine.Read{"table by table": nil, "snapshot": engine.Snapshot{}} {
+		for release, on := range map[string]stacktest.Postgres{"newer": pgSrc, "older": pgDst} {
+			t.Run(name+", on the "+release+" release", func(t *testing.T) {
+				t.Parallel()
+				src := newDatabase(t, on, "src")
+				execute(t, src, tables)
+				dir := filepath.Join(t.TempDir(), "backup")
+				job, err := client.PrepareBackup(stacktest.Context(t), siphon.BackupRequest{From: src, Dir: dir, Read: read})
+				require.NoError(t, err)
+				defer func() { require.NoError(t, job.Close()) }()
+				_, err = job.Run(stacktest.Context(t), nil)
+				require.NoError(t, err)
+
+				dst := newDatabase(t, on, "dst")
+				execute(t, dst, tables)
+				for _, change := range []string{"", changed, parts, "DROP TABLE seen, ev, owners;"} {
+					execute(t, dst, change)
+					restorePart(t, client, dir, dst, nil)
+					requireSame(t, src, dst, names...)
+					require.EqualValues(t, 4, number(t, dst, "SELECT count(*) FROM pg_constraint WHERE contype = 'p' AND conrelid::regclass::text LIKE 'ev%'"))
+
+					execute(t, dst, change)
+					transfer(t, client, siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst}, Read: read})
+					requireSame(t, src, dst, names...)
+				}
+			})
+		}
+	}
+}

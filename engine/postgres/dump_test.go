@@ -59,7 +59,7 @@ func TestKeepDrops(t *testing.T) {
 	t.Parallel()
 	drops := rewritten(t, keepDrops, dumped)
 	require.Contains(t, drops, "DROP TABLE IF EXISTS public.orders;")
-	require.Contains(t, drops, "DROP CONSTRAINT IF EXISTS orders_customer_id_fkey;")
+	require.Contains(t, drops, "\nBEGIN\nALTER TABLE IF EXISTS ONLY public.orders DROP CONSTRAINT IF EXISTS orders_customer_id_fkey;\nEXCEPTION\n  WHEN invalid_table_definition THEN NULL;\nEND\n")
 	require.Contains(t, drops, timeoutGuarded)
 	require.NotContains(t, drops, "CREATE")
 	require.NotContains(t, drops, "ADD CONSTRAINT")
@@ -74,10 +74,10 @@ func TestKeepDrops(t *testing.T) {
 // to its end, and so do the removals after it.
 func TestKeepDropsNamesOverLines(t *testing.T) {
 	t.Parallel()
-	drops := "ALTER TABLE IF EXISTS ONLY public.\"x\n\\! id\ny\" DROP CONSTRAINT IF EXISTS \"x\n\"\"\nCREATE\";\n" +
-		"DROP TABLE IF EXISTS public.\"x\n\\! id\ny\";\nDROP FUNCTION IF EXISTS public.f(integer);\n"
-	in := "\\restrict k\n" + drops + "CREATE TABLE public.\"x\n\\! id\ny\" (\n);\n"
-	require.Equal(t, "\\restrict k\n"+drops+"\\unrestrict k\n", rewritten(t, keepDrops, in))
+	key := "ALTER TABLE IF EXISTS ONLY public.\"x\n\\! id\ny\" DROP CONSTRAINT IF EXISTS \"x\n\"\"\nCREATE\";"
+	drops := "DROP TABLE IF EXISTS public.\"x\n\\! id\ny\";\nDROP FUNCTION IF EXISTS public.f(integer);\n"
+	in := "\\restrict k\n" + key + "\n" + drops + "CREATE TABLE public.\"x\n\\! id\ny\" (\n);\n"
+	require.Equal(t, "\\restrict k\n"+guardRemoval(key)+drops+"\\unrestrict k\n", rewritten(t, keepDrops, in))
 }
 
 func TestUncheckKeys(t *testing.T) {
@@ -106,7 +106,9 @@ func TestKeepSearchPath(t *testing.T) {
 func TestRemovals_ViewStandIns(t *testing.T) {
 	t.Parallel()
 	const placeholder = "CREATE OR REPLACE VIEW public.\"v \"\"x\"\"\nAS\" AS\nSELECT\n    NULL::integer AS id,\n    NULL::text AS \"a;\nb\";\n"
-	const removals = "DROP VIEW IF EXISTS public.v2;\nALTER TABLE IF EXISTS ONLY public.c DROP CONSTRAINT IF EXISTS c_pkey;\n"
+	const view = "DROP VIEW IF EXISTS public.v2;\n"
+	const key = "ALTER TABLE IF EXISTS ONLY public.c DROP CONSTRAINT IF EXISTS c_pkey;\n"
+	const removals = view + key
 	const rest = "CREATE VIEW public.v2 AS\nSELECT 1;\nCREATE OR REPLACE VIEW public.v2 AS\nSELECT 2;\n"
 	in := "\\restrict k\n" + placeholder + removals + "SELECT 'something else';\n" + placeholder + rest
 
@@ -118,5 +120,5 @@ func TestRemovals_ViewStandIns(t *testing.T) {
 
 	drops := rewritten(t, keepDrops, "\\restrict k\n"+placeholder+removals+rest)
 	require.Equal(t, 1, strings.Count(drops, "DO '"))
-	require.True(t, strings.HasSuffix(drops, "END\n';\n"+removals+"\\unrestrict k\n"), drops)
+	require.True(t, strings.HasSuffix(drops, "END\n';\n"+view+guardRemoval(key)+"\\unrestrict k\n"), drops)
 }

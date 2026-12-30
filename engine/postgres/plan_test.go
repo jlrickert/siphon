@@ -409,7 +409,7 @@ func TestPlan_Snapshot(t *testing.T) {
 	require.Equal(t, []string{"snapshot"}, names(p))
 	step := p.Steps[0]
 	require.Equal(t, engine.CoverAll, step.Covers.Kind)
-	requireRewrite(t, fixHeader, step.Rewrite)
+	requireRewrite(t, fixRemovals, step.Rewrite)
 	require.Equal(t, int64(4096+9000), step.Estimate)
 	require.Equal(t, append(srcConnection, "--no-owner", "--no-privileges", "--clean", "--if-exists"), step.Dump.Args)
 
