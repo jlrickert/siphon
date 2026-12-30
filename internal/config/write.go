@@ -4,20 +4,24 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"path/filepath"
 
-	"github.com/jlrickert/cli-toolkit/toolkit"
 	"go.yaml.in/yaml/v4"
 )
 
 // MarshalConfig writes cfg as YAML, as siphon writes its files.
 func MarshalConfig(cfg *Config) ([]byte, error) { return encode(cfg, nil) }
 
-// writeConfig writes a configuration file: a new one readable by its owner
-// only, an existing one keeping its mode.
-func writeConfig(rt *toolkit.Runtime, path string, data []byte) error {
+// Write writes a configuration file: a new one readable by its owner only, an
+// existing one keeping its mode. ConfigWith says whether what it is given can
+// be loaded.
+func (s *Service) Write(path string, data []byte) error {
+	rt := s.Runtime
 	mode := os.FileMode(0o600)
 	if info, err := rt.Stat(path, true); err == nil {
 		mode = info.Mode().Perm()
+	} else if err := rt.Mkdir(filepath.Dir(path), 0o755, true); err != nil {
+		return fmt.Errorf("writing config %s: %w", path, err)
 	}
 	if err := rt.WriteFile(path, data, mode); err != nil {
 		return fmt.Errorf("writing config %s: %w", path, err)

@@ -63,17 +63,21 @@ what is in the tree.
 | `internal/conformance/` | What every engine must do, run against each: on the fake engine as unit tests, on the real ones in the stack. |
 | `internal/stacktest/` | What tests on the stack share: its servers, and databases of a test's own on them. |
 | `cmd/siphon/` | The binary: builds the runtime and calls `cli.Run`. |
-| `internal/cli/` | The commands. |
+| `internal/cli/` | The commands: each binds its flags to an operation's request, calls it and prints the result. |
+| `internal/ops/` | What the commands do: a request and a result type each, over the library and the configuration. |
 | `internal/config/` | The configuration file: its tiers, checks, edits, and what a reference to a database resolves to. |
+| `internal/configschema/` | Makes `schemas/siphon-config.json` from the types that read the file (`go generate ./internal/configschema`, after changing them). |
+| `internal/opstest/` | What the tests of `ops` and `cli` share: a configuration in a sandbox, and the fake engines as MariaDB and SQLite. |
 | `internal/outdated/` | The program behind `mise run outdated`. |
-| `stack/`, `fixtures/<engine>/` | The development stack ([stack/README.md](stack/README.md)) and its data. |
+| `stack/`, `fixtures/<engine>/` | The development stack ([stack/README.md](stack/README.md)) and its data. `stack/e2e/` tests the commands on it, and that no password is left in the open. |
+| `.siphon/config.yaml` | The stack's connections, by their names on its own network. |
 
 ## Commands
 
 ```sh
 mise run check             # verify, and outdated: before every commit; needs the network
 mise run verify            # build, lint (vet, golangci-lint, gofmt), unit tests with the race detector
-go test ./internal/cli/ -run TestRun_Version -v   # one test
+go test ./internal/cli/ -run TestVersion -v   # one test
 mise run stack && mise run seed   # start the development stack, load its data
 mise run test:integration  # integration tests, in the tools container
 stack/stack.sh run go test -race -tags integration -count=1 ./PACKAGE/...  # one package's

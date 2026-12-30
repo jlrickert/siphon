@@ -201,7 +201,7 @@ func (d *destination) requireEmpty() error {
 	if tables+others == 0 {
 		return nil
 	}
-	return fmt.Errorf("%w: %s already holds %d tables and %d other objects; a restore replaces those the backup also holds, and is forced to",
+	return fmt.Errorf("%w: %s already holds %d tables and %d other objects; only a forced restore goes ahead, and it replaces those the backup also holds",
 		ErrNotEmpty, d.target.Label(), tables, others)
 }
 

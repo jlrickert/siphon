@@ -1,0 +1,78 @@
+# yaml-language-server: $schema=../schemas/siphon-config.json
+#
+# Connections for the development stack (`mise run stack`). The hosts are
+# services on the stack's own network, which publishes no ports, so these
+# resolve only inside its tools container (`mise run siphon -- ...`,
+# `mise run shell`). The paths are the stack's state volume as that
+# container mounts it (/state). The passwords are the stack's throwaway
+# ones. Put your own connections in ~/.config/siphon/config.yaml or
+# .siphon/config.local.yaml (not committed).
+#
+# The sources hold the seeded shop (`mise run seed`), which the integration
+# tests read, so they are read-only here.
+backup_dir: /state/backups
+connections:
+  src:
+    engine: mariadb
+    host: maria-src
+    user: siphon
+    password: siphonpass
+    database: shop
+    readonly: true
+  dst:
+    engine: mariadb
+    host: maria-dst
+    user: siphon
+    password: siphonpass
+    database: shop
+  pg-src:
+    engine: postgresql
+    host: pg-src
+    user: siphon
+    password: siphonpass
+    database: shop
+    readonly: true
+  pg-dst:
+    engine: postgresql
+    host: pg-dst
+    user: siphon
+    password: siphonpass
+    database: shop
+
+  # The destination servers themselves: without a database, a reference
+  # names one (dst-server:scratch), and a destination takes the source's.
+  dst-server:
+    url: mariadb://siphon@maria-dst:3306
+    password: siphonpass
+  pg-dst-server:
+    url: postgres://siphon@pg-dst:5432
+    password: siphonpass
+
+  # Reachable only through the forwarding-only SSH hop: host and port are
+  # the database as that hop sees it, and siphon-remote is named in the ssh
+  # configuration the stack writes into its state volume.
+  remote:
+    engine: mariadb
+    host: localhost
+    user: siphon
+    password: siphonpass
+    database: shop
+    readonly: true
+    ssh:
+      host: siphon-remote
+      config_file: /state/ssh/config
+  remote-pg:
+    engine: postgresql
+    host: localhost
+    user: siphon
+    password: siphonpass
+    database: shop
+    readonly: true
+    ssh:
+      host: siphon-remote
+      config_file: /state/ssh/config
+
+  # A SQLite file in the state volume, seeded with the rest.
+  lite:
+    engine: sqlite
+    path: /state/sqlite/shop.db

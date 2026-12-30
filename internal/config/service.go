@@ -232,7 +232,7 @@ func (s *Service) EditTier(tier Tier, edit func(*Config) error) (string, error) 
 	if _, err := s.ConfigWith(path, out); err != nil {
 		return "", err
 	}
-	if err := writeConfig(s.Runtime, path, out); err != nil {
+	if err := s.Write(path, out); err != nil {
 		return "", err
 	}
 	return path, nil

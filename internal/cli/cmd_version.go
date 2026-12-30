@@ -15,10 +15,10 @@ func newVersionCmd(app *App) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if showLicense {
-				_, err := fmt.Fprint(cmd.OutOrStdout(), app.Build.License)
+				_, err := fmt.Fprint(cmd.OutOrStdout(), app.build.License)
 				return err
 			}
-			_, err := fmt.Fprintf(cmd.OutOrStdout(), "siphon %s\n", app.Build.Version)
+			_, err := fmt.Fprintf(cmd.OutOrStdout(), "siphon %s\n", app.build.Version)
 			return err
 		},
 	}
