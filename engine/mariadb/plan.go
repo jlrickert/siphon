@@ -1,8 +1,10 @@
 package mariadb
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +33,15 @@ const (
 // without routines and call stored functions, which must already be at the
 // destination.
 const NoticeFunctionsMissing = "functions-missing"
+
+// The codes of notices about what a dump does not carry.
+const (
+	// NoticeFloatRounded: the dump tool writes a FLOAT with six digits.
+	NoticeFloatRounded = "float-rounded"
+	// NoticeHistoryLeft: of a system-versioned table only the current rows
+	// move.
+	NoticeHistoryLeft = "history-left"
+)
 
 // The plan files the passwords of the tools go in.
 const (
@@ -134,12 +145,14 @@ func (planner) ReduceError(stderr string) string {
 
 // plan is the making of one dump plan.
 type plan struct {
-	spec    engine.Spec
-	facts   Facts
-	out     *engine.DumpPlan
-	conn    []string
-	db      string
-	rewrite engine.Rewrite
+	spec  engine.Spec
+	facts Facts
+	out   *engine.DumpPlan
+	conn  []string
+	db    string
+	// definers and sequences change what defines views, triggers, routines
+	// and events, and what defines tables. Nil changes nothing.
+	definers, sequences lineRewrite
 }
 
 // Dump plans reading spec from the source src reaches. facts are what the
@@ -153,12 +166,24 @@ func (planner) Dump(spec engine.Spec, facts engine.Facts, src engine.ToolAccess)
 	if err != nil {
 		return nil, err
 	}
+	if err := enginekit.CheckFilters(spec, filterSyntax); err != nil {
+		return nil, err
+	}
+	// A column can take its values from a sequence, which has to be there
+	// first.
+	spec.Tables = slices.Clone(spec.Tables)
+	slices.SortStableFunc(spec.Tables, func(a, b engine.TableWork) int {
+		return cmp.Compare(known.order(a.Table), known.order(b.Table))
+	})
 	p := &plan{spec: spec, facts: known, out: &engine.DumpPlan{Files: map[string]string{}}, db: src.Database}
 	if p.conn, err = connection(src, sourceOptionFile, p.out.Files); err != nil {
 		return nil, err
 	}
 	if !spec.KeepDefiner {
-		p.rewrite = stripDefiner
+		p.definers = stripDefiner
+	}
+	if known.NamesSequences {
+		p.sequences = localSequences(src.Database)
 	}
 	switch read := spec.Read.(type) {
 	case engine.Snapshot:
@@ -197,14 +222,40 @@ func tableCover(table engine.Table) engine.Coverage {
 	return engine.Coverage{Kind: engine.CoverTable, Table: table.Object}
 }
 
-// clearSQL empties tables before rows that replace theirs are loaded.
-func clearSQL(tables ...string) string {
+// clearSQL empties tables before rows that replace theirs are loaded. A
+// table that keeps its history cannot be truncated. One with a counter is
+// given the source's, which may be ahead of the rows, as the last ones were
+// deleted: a value it gave out is not given out again.
+func (p *plan) clearSQL(tables ...engine.TableWork) string {
 	var sb strings.Builder
 	sb.WriteString("SET FOREIGN_KEY_CHECKS=0;\n")
-	for _, table := range tables {
-		sb.WriteString("TRUNCATE TABLE " + quoteIdent(table) + ";\n")
+	for _, work := range tables {
+		name := work.Table.Name
+		switch {
+		case p.facts.Sequences[name]:
+		case p.facts.Versioned[name]:
+			sb.WriteString("DELETE FROM " + quoteIdent(name) + ";\n")
+		default:
+			sb.WriteString("TRUNCATE TABLE " + quoteIdent(name) + ";\n")
+			if next := p.facts.Counters[name]; next > 1 {
+				sb.WriteString("ALTER TABLE " + quoteIdent(name) + " AUTO_INCREMENT=" + strconv.FormatUint(next, 10) + ";\n")
+			}
+		}
 	}
 	return sb.String()
+}
+
+// sequenceValues plans giving the destination's sequences the source's
+// values, which move with no rows. A sequence is never set back.
+func (p *plan) sequenceValues() {
+	for _, work := range p.spec.Tables {
+		if p.facts.Sequences[work.Table.Name] {
+			p.add(engine.Step{
+				Phase: PhaseData, Covers: tableCover(work.Table), Parallel: true, Rewrite: eachLine(keepSetval),
+				Dump: p.dump([]string{"--no-data", "--skip-triggers"}, work.Table.Name),
+			})
+		}
+	}
 }
 
 // perTable plans a move as steps of their own per phase and table.
@@ -212,13 +263,15 @@ func (p *plan) perTable(read engine.PerTable) error {
 	spec := p.spec
 	if spec.Content == engine.ContentDataReplace {
 		for _, work := range spec.Tables {
-			p.add(engine.Step{Phase: PhaseClear, Covers: tableCover(work.Table), Prologue: clearSQL(work.Table.Name)})
+			if !p.facts.Sequences[work.Table.Name] {
+				p.add(engine.Step{Phase: PhaseClear, Covers: tableCover(work.Table), Prologue: p.clearSQL(work)})
+			}
 		}
 	}
 	if spec.Content.Structure() {
 		for _, work := range spec.Tables {
 			p.add(engine.Step{
-				Phase: PhaseSchema, Covers: tableCover(work.Table),
+				Phase: PhaseSchema, Covers: tableCover(work.Table), Rewrite: eachLine(p.sequences),
 				Dump: p.dump([]string{"--no-data", "--skip-triggers", "--create-options", "--add-drop-table"}, work.Table.Name),
 			})
 		}
@@ -232,6 +285,9 @@ func (p *plan) perTable(read engine.PerTable) error {
 		// different tables do not meet, and load beside each other.
 		var first, rest []engine.Step
 		for _, work := range spec.Tables {
+			if p.facts.Sequences[work.Table.Name] {
+				continue
+			}
 			for _, step := range p.data(read, work) {
 				if step.Chunk == 1 {
 					step.Phase = PhaseFirst
@@ -242,13 +298,14 @@ func (p *plan) perTable(read engine.PerTable) error {
 			}
 		}
 		p.out.Steps = append(append(p.out.Steps, first...), rest...)
+		p.sequenceValues()
 	}
 
 	// One step per table with triggers, however many it has: the dump tool
 	// writes a table's triggers all together.
 	for _, table := range enginekit.TriggerTables(spec.Triggers) {
 		p.add(engine.Step{
-			Phase: PhaseTriggers, Covers: engine.Coverage{Kind: engine.CoverTriggers, Table: table}, Rewrite: p.rewrite,
+			Phase: PhaseTriggers, Covers: engine.Coverage{Kind: engine.CoverTriggers, Table: table}, Rewrite: eachLine(p.definers),
 			Dump: p.dump([]string{"--no-create-info", "--no-data", "--triggers", "--add-drop-trigger"}, table.Name),
 		})
 	}
@@ -258,13 +315,13 @@ func (p *plan) perTable(read engine.PerTable) error {
 	// named nothing else is written: views are part of the create-info.
 	if len(spec.Routines) > 0 {
 		p.add(engine.Step{
-			Phase: PhaseRoutines, Covers: engine.Coverage{Kind: engine.CoverRoutines}, Rewrite: p.rewrite,
+			Phase: PhaseRoutines, Covers: engine.Coverage{Kind: engine.CoverRoutines}, Rewrite: eachLine(p.definers),
 			Dump: p.dump([]string{"--routines", "--no-create-info", "--no-data", "--skip-triggers", "--add-drop-table"}),
 		})
 	}
 	if len(spec.Events) > 0 {
 		p.add(engine.Step{
-			Phase: PhaseEvents, Covers: engine.Coverage{Kind: engine.CoverEvents}, Rewrite: p.rewrite,
+			Phase: PhaseEvents, Covers: engine.Coverage{Kind: engine.CoverEvents}, Rewrite: eachLine(p.definers),
 			Dump: p.dump([]string{"--events", "--no-create-info", "--no-data", "--skip-triggers", "--add-drop-table"}),
 		})
 	}
@@ -272,7 +329,7 @@ func (p *plan) perTable(read engine.PerTable) error {
 	// so views that use each other load in any order.
 	if len(spec.Views) > 0 {
 		p.add(engine.Step{
-			Phase: PhaseViews, Covers: engine.Coverage{Kind: engine.CoverViews}, Rewrite: p.rewrite,
+			Phase: PhaseViews, Covers: engine.Coverage{Kind: engine.CoverViews}, Rewrite: eachLine(p.definers),
 			Dump:    p.dump([]string{"--no-data", "--skip-triggers", "--add-drop-table"}, objectNames(spec.Views)...),
 			Cleanup: dropStandIns(spec.Views),
 		})
@@ -293,7 +350,7 @@ func (p *plan) data(read engine.PerTable, work engine.TableWork) []engine.Step {
 	options = append(options, "--no-create-info", "--skip-triggers")
 
 	var ranges []string
-	if key, ok := enginekit.ChunkKey(p.spec, work, isInteger); ok {
+	if key, ok := chunkKey(p.spec, work); ok {
 		if r, found := p.facts.Ranges[table.String()]; found {
 			ranges = enginekit.SplitRange(quoteIdent(key), r.Low, r.High, table.Rows, read.ChunkRows)
 		}
@@ -378,17 +435,16 @@ func (p *plan) snapshot() error {
 	}
 
 	step := engine.Step{
-		Phase: PhaseSnapshot, Covers: engine.Coverage{Kind: engine.CoverAll}, Rewrite: p.rewrite,
+		Phase: PhaseSnapshot, Covers: engine.Coverage{Kind: engine.CoverAll}, Rewrite: eachLine(p.sequences, p.definers),
 		Dump: p.dump(options, objects...), Estimate: bytes, Cleanup: dropStandIns(spec.Views),
 	}
 	if spec.Content == engine.ContentDataReplace {
-		names := make([]string, len(spec.Tables))
-		for i, work := range spec.Tables {
-			names[i] = work.Table.Name
-		}
-		step.Prologue = clearSQL(names...)
+		step.Prologue = p.clearSQL(spec.Tables...)
 	}
 	p.add(step)
+	if !spec.Content.Structure() {
+		p.sequenceValues()
+	}
 	return nil
 }
 
@@ -401,6 +457,25 @@ func (p *plan) notices() {
 				Code: engine.NoticeNotChunked, Subject: work.Table.String(),
 				Text: fmt.Sprintf("%s is not split into chunks and moves in one piece: %s", work.Table.String(), why),
 			})
+		}
+	}
+	if spec.Content.Data() {
+		var floats, versioned []string
+		for _, work := range spec.Tables {
+			if slices.ContainsFunc(work.Table.Columns, func(c engine.Column) bool { return isFloat(c.Type) }) {
+				floats = append(floats, work.Table.Name)
+			}
+			if p.facts.Versioned[work.Table.Name] {
+				versioned = append(versioned, work.Table.Name)
+			}
+		}
+		if list := strings.Join(floats, ", "); list != "" {
+			p.out.Notices = append(p.out.Notices, engine.Notice{Code: NoticeFloatRounded, Subject: list,
+				Text: "the dump tool writes FLOAT values with six digits, so longer ones are rounded in: " + list})
+		}
+		if list := strings.Join(versioned, ", "); list != "" {
+			p.out.Notices = append(p.out.Notices, engine.Notice{Code: NoticeHistoryLeft, Subject: list,
+				Text: "only the current rows of system-versioned tables move, and not their history: " + list})
 		}
 	}
 	if len(spec.Routines) == 0 && len(p.facts.ViewFunctions) > 0 {
@@ -475,6 +550,9 @@ var filterSyntax = enginekit.FilterSyntax{
 	QuoteIdent:  quoteIdent,
 	IsInteger:   isInteger,
 	TimeLiteral: func(t time.Time) string { return "'" + t.UTC().Format("2006-01-02 15:04:05") + "'" },
+	Quotes:      "'\"`",
+	// It starts a comment.
+	Refused: "#",
 }
 
 func objectNames(objects []engine.Object) []string {

@@ -22,8 +22,9 @@
 //     which moves, after the selection is resolved and before anything is
 //     planned or a destination opened. A unit of a backup that names no table
 //     counts as all of them.
-//   - That a query is read-only rests on the server. internal/sqlclass only
-//     turns away what plainly writes before connecting.
+//   - That a query is read-only rests on its engine: on the server's own
+//     read-only mode, and on refusing statements that could leave it.
+//     internal/sqlclass only turns away what plainly writes before connecting.
 //   - Client programs are found through Options.LookPath and a target's
 //     Tools. One that is missing is a notice when preparing and
 //     ErrToolNotFound when running.

@@ -13,6 +13,12 @@ var ErrUnsupported = errors.New("not supported by this engine")
 // of one its user may not use.
 var ErrNoSuchDatabase = errors.New("database does not exist")
 
+// ErrReadOnly: something would be written where nothing may be.
+var ErrReadOnly = errors.New("read-only")
+
+// ErrInvalidFilter: a condition given for rows is not one condition.
+var ErrInvalidFilter = errors.New("invalid row filter")
+
 // Engine is one database engine. The library is given its engines
 // (siphon.Options.Engines); there is no registry.
 type Engine interface {

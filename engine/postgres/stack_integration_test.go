@@ -324,39 +324,16 @@ it''s for';
 	})
 }
 
+// A condition that writes as it is read: the session is read-only.
 func TestTransfer_ARowFilterCannotWriteTheSource(t *testing.T) {
 	t.Parallel()
-	src := newDatabase(t, pgSrc, "src", "shop")
-	client := newClient(t)
-	items := number(t, src, "SELECT count(*) FROM order_items")
-
-	for name, c := range map[string]struct{ where, refusal string }{
-		// Statements of its own after the rows, ending the read-only
-		// transaction and switching the session back first: the rows go in
-		// the extended protocol, which refuses several.
-		"statements": {
-			where: "1=1)) TO STDOUT; COMMIT; SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE; " +
-				"COMMIT; DELETE FROM order_items; COPY (SELECT 1 WHERE (1=1",
-			refusal: "cannot insert multiple commands",
-		},
-		// One statement that writes as it reads: the session is read-only.
-		"function": {where: "nextval('orders_id_seq') > 0", refusal: "read-only transaction"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			dst := newDatabase(t, pgDst, "dst")
-			ctx := stacktest.Context(t)
-			job, err := client.PrepareTransfer(ctx, siphon.TransferRequest{
-				From: src, To: siphon.ToDatabase{Target: dst},
-				Rows: siphon.Rows{Where: map[string]string{"orders": c.where}},
-			})
-			require.NoError(t, err)
-			defer func() { require.NoError(t, job.Close()) }()
-			_, err = job.Run(ctx, nil)
-			require.ErrorContains(t, err, c.refusal)
-			require.Equal(t, items, number(t, src, "SELECT count(*) FROM order_items"))
-			require.EqualValues(t, 400, number(t, src, "SELECT last_value FROM orders_id_seq"))
-		})
-	}
+	src, dst := newDatabase(t, pgSrc, "src", "shop"), newDatabase(t, pgDst, "dst")
+	_, err := stacktest.Transfer(t, newClient(t), siphon.TransferRequest{
+		From: src, To: siphon.ToDatabase{Target: dst},
+		Rows: siphon.Rows{Where: map[string]string{"orders": "nextval('orders_id_seq') > 0"}},
+	})
+	require.ErrorContains(t, err, "read-only transaction")
+	require.EqualValues(t, 400, number(t, src, "SELECT last_value FROM orders_id_seq"))
 }
 
 func TestTransfer_ObjectsAndAwkwardData(t *testing.T) {
@@ -442,7 +419,8 @@ func TestTransfer_RowsAloneSayTriggersFire(t *testing.T) {
 		require.False(t, step.Parallel)
 	}
 	require.Equal(t, postgres.PhaseClear, job.Steps[0].Phase)
-	require.Len(t, job.Steps, 5)
+	require.Len(t, job.Steps, 6)
+	require.Equal(t, postgres.PhaseSequences, job.Steps[5].Phase)
 	// Each table after those it refers to.
 	require.Less(t, at["customers"], at["orders"])
 	require.Less(t, at["orders"], at["order_items"])
@@ -594,7 +572,8 @@ func TestTransfer_ContinueOnError(t *testing.T) {
 	require.ErrorIs(t, err, siphon.ErrTransferFailed)
 	require.Equal(t, map[engine.Phase]map[engine.Status]int{
 		postgres.PhaseDrop: {engine.StatusFailed: 1}, postgres.PhasePreData: {engine.StatusSkipped: 1},
-		postgres.PhaseData: {engine.StatusSkipped: 1}, postgres.PhasePostData: {engine.StatusSkipped: 1},
+		postgres.PhaseData: {engine.StatusSkipped: 1}, postgres.PhaseSequences: {engine.StatusSkipped: 1},
+		postgres.PhasePostData: {engine.StatusSkipped: 1},
 	}, statuses(result))
 	require.EqualValues(t, 1200, number(t, dst, "SELECT count(*) FROM order_items"))
 

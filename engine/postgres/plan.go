@@ -26,10 +26,11 @@ const (
 	PhaseClear   engine.Phase = "clear"
 	PhasePreData engine.Phase = "pre-data"
 	PhaseData    engine.Phase = "data"
-	// PhaseSequences sets the sequences no column owns.
+	// PhaseSequences sets the sequences, once every row has been read: one
+	// read earlier could be behind rows that were still to come.
 	PhaseSequences engine.Phase = "sequences"
 	PhasePostData  engine.Phase = "post-data"
-	// PhaseSnapshot is the one step of a snapshot.
+	// PhaseSnapshot is the one dump of a snapshot.
 	PhaseSnapshot engine.Phase = "snapshot"
 )
 
@@ -52,6 +53,7 @@ const (
 	NoticeLargeObjects   = "large-objects"
 	NoticeTriggersKept   = "triggers-kept"
 	NoticeForeignKeyLoop = "foreign-key-cycle"
+	NoticeExtensionRows  = "extension-rows"
 )
 
 // planner is pure: what it needs to know of the source beyond the spec is in
@@ -64,7 +66,11 @@ func (planner) Dump(spec engine.Spec, facts engine.Facts, src engine.ToolAccess)
 	if err != nil {
 		return nil, err
 	}
+	if err := enginekit.CheckFilters(spec, filterSyntax); err != nil {
+		return nil, err
+	}
 	p := &plan{spec: spec, facts: f, out: &engine.DumpPlan{Files: map[string]string{}}}
+	p.keepExtensionRows()
 	if p.srcArgs, p.srcEnv, err = connection(src, srcPassFile, p.out.Files); err != nil {
 		return nil, err
 	}
@@ -350,12 +356,48 @@ func (p *plan) filtersRows() bool {
 	return false
 }
 
+// keepExtensionRows takes the tables of extensions out of a move that
+// replaces rows. An extension fills its tables itself, and a dump has only
+// the rows it says are the user's: emptied, they would stay without the
+// others.
+func (p *plan) keepExtensionRows() {
+	if p.spec.Content != engine.ContentDataReplace {
+		return
+	}
+	var kept []string
+	p.spec.Tables = slices.DeleteFunc(slices.Clone(p.spec.Tables), func(work engine.TableWork) bool {
+		name := work.Table.String()
+		if !slices.Contains(p.facts.Extension, name) {
+			return false
+		}
+		kept = append(kept, name)
+		return true
+	})
+	if len(kept) > 0 {
+		list := strings.Join(kept, ", ")
+		p.notice(NoticeExtensionRows, list, "these tables belong to extensions, which fill them; the destination keeps the rows it has in: %s", list)
+	}
+}
+
 // clearSQL empties the move's tables in one statement, as tables tied by
-// foreign keys have to be.
+// foreign keys have to be. It is empty when there is none to empty.
+//
+// A table is emptied with its partitions and children, also those only the
+// destination has. One with some that were left out (Split) is not: those of
+// them that move are emptied on their own.
 func (p *plan) clearSQL() string {
-	names := make([]string, len(p.spec.Tables))
-	for i, work := range p.spec.Tables {
-		names[i] = qualified(work.Table.Object)
+	var names []string
+	for _, work := range p.spec.Tables {
+		name := qualified(work.Table.Object)
+		switch partitioned, split := p.facts.Split[work.Table.String()]; {
+		case !split:
+			names = append(names, name)
+		case !partitioned:
+			names = append(names, "ONLY "+name)
+		}
+	}
+	if len(names) == 0 {
+		return ""
 	}
 	return "TRUNCATE TABLE " + strings.Join(names, ", ") + ";\n"
 }
@@ -395,7 +437,9 @@ func (p *plan) phases() error {
 
 	if data && len(spec.Tables) > 0 {
 		if spec.Content == engine.ContentDataReplace {
-			p.add(engine.Step{Phase: PhaseClear, Covers: all, Prologue: p.clearSQL()})
+			if clear := p.clearSQL(); clear != "" {
+				p.add(engine.Step{Phase: PhaseClear, Covers: all, Prologue: clear})
+			}
 		}
 		tables := spec.Tables
 		if !structure {
@@ -407,8 +451,8 @@ func (p *plan) phases() error {
 			p.dataSteps(work)
 		}
 	}
-	if len(p.facts.Loose) > 0 {
-		p.add(engine.Step{Phase: PhaseSequences, Covers: all, Dump: p.query(setSequences(p.facts.Loose)...)})
+	if data {
+		p.sequences()
 	}
 
 	if structure && some {
@@ -435,19 +479,20 @@ func (p *plan) dataSteps(work engine.TableWork) {
 	table := work.Table
 	step := engine.Step{Phase: PhaseData, Covers: tableCover(table), Parallel: p.spec.Content.Structure(), Estimate: table.Bytes}
 	if !p.facts.readsByQuery(work) {
-		step.Rewrite, step.Dump = p.rowsRewrite(), p.dump("--data-only", "--table="+qualified(table.Object))
+		step.Rewrite, step.Dump = p.rowsRewrite(), p.dump(append([]string{"--data-only", "--table=" + qualified(table.Object)},
+			withoutValues(p.facts.Sequences[work.Table.String()])...)...)
 		p.add(step)
 		return
 	}
 	ranges := p.chunkRanges(work)
 	if len(ranges) == 0 {
-		step.Dump = p.copyQuery(table, work.Filter, "", true)
+		step.Dump = p.copyQuery(table, work.Filter, "")
 		p.add(step)
 		return
 	}
 	step.Estimate /= int64(len(ranges))
 	for i, bounds := range ranges {
-		step.Chunk, step.Dump = i+1, p.copyQuery(table, work.Filter, bounds, i == 0)
+		step.Chunk, step.Dump = i+1, p.copyQuery(table, work.Filter, bounds)
 		p.add(step)
 	}
 }
@@ -479,10 +524,8 @@ func (p *plan) chunkRanges(work engine.TableWork) []string {
 }
 
 // copyQuery returns the call that writes some rows of a table as a COPY the
-// destination loads: the statement, the rows, and the end marker. With
-// sequences it then sets the table's sequences to the source's values, as
-// pg_dump does for a table it dumps whole.
-func (p *plan) copyQuery(table engine.Table, filter engine.RowFilter, bounds string, sequences bool) engine.ToolCall {
+// destination loads: the statement, the rows, and the end marker.
+func (p *plan) copyQuery(table engine.Table, filter engine.RowFilter, bounds string) engine.ToolCall {
 	name := qualified(table.Object)
 	generated := p.facts.Generated[table.String()]
 	columns := make([]string, 0, len(table.Columns))
@@ -512,22 +555,81 @@ func (p *plan) copyQuery(table engine.Table, filter engine.RowFilter, bounds str
 	} else {
 		statements = append(statements, qualifiedNames)
 	}
-	statements = append(statements, "COPY ("+rows+") TO STDOUT", `SELECT chr(92) || '.'`)
-	if sequences {
-		statements = append(statements, setSequences(p.facts.Sequences[table.String()])...)
-	}
-	return p.query(statements...)
+	return p.query(append(statements, "COPY ("+rows+") TO STDOUT", `SELECT chr(92) || '.'`)...)
 }
 
-// setSequences returns the queries that write statements giving sequences the
-// values they have.
-func setSequences(sequences []engine.Object) []string {
-	statements := make([]string, len(sequences))
+// withoutValues are the pg_dump arguments that leave sequences' values out of
+// a dump of rows, which would set them whatever the destination's are.
+func withoutValues(sequences []engine.Object) []string {
+	args := make([]string, len(sequences))
 	for i, sequence := range sequences {
-		name := qualified(sequence)
-		statements[i] = "SELECT format('SELECT pg_catalog.setval(%L, %s, %L);', " + quoteLiteral(name) + ", last_value, is_called) FROM " + name
+		args[i] = "--exclude-table-data=" + qualified(sequence)
 	}
-	return statements
+	return args
+}
+
+// sequencesPerStep keeps a step's command line to a length every system
+// takes.
+const sequencesPerStep = 500
+
+// sequences plans giving the destination's sequences the source's values: a
+// sequence the move creates exactly that, and one that was there never one
+// it is past, as other rows may have been given what it would then give out
+// again.
+func (p *plan) sequences() {
+	owned := []engine.Object{}
+	for _, work := range p.spec.Tables {
+		owned = append(owned, p.facts.Sequences[work.Table.String()]...)
+	}
+	var statements []string
+	for _, sequence := range append(owned, p.facts.Loose...) {
+		if p.spec.Content.Structure() {
+			statements = append(statements, setSequence(sequence))
+		} else {
+			statements = append(statements, advanceSequence(sequence))
+		}
+	}
+	for _, sequence := range p.facts.Shared {
+		statements = append(statements, advanceSequence(sequence))
+	}
+	chunk := 0
+	for part := range slices.Chunk(statements, sequencesPerStep) {
+		if len(statements) > sequencesPerStep {
+			chunk++
+		}
+		p.add(engine.Step{Phase: PhaseSequences, Covers: all, Chunk: chunk, Dump: p.query(part...)})
+	}
+}
+
+// setSequence returns the query that writes a statement giving a sequence the
+// value it has.
+func setSequence(sequence engine.Object) string {
+	name := qualified(sequence)
+	return "SELECT format('SELECT pg_catalog.setval(%L, %s, %L);', " + quoteLiteral(name) + ", last_value, is_called) FROM " + name
+}
+
+// advanceSequence is setSequence for a sequence that may be ahead of the
+// source's, and then stays where it is, or missing.
+func advanceSequence(sequence engine.Object) string {
+	name := qualified(sequence)
+	literal := quoteLiteral(name)
+	body := `
+DECLARE
+  behind boolean;
+BEGIN
+  IF pg_catalog.to_regclass(` + literal + `) IS NULL THEN
+    RETURN;
+  END IF;
+  SELECT CASE WHEN q.seqincrement > 0 THEN s.last_value < @value@ ELSE s.last_value > @value@ END
+      OR (s.last_value = @value@ AND NOT s.is_called)
+    INTO behind FROM ` + name + ` s, pg_catalog.pg_sequence q WHERE q.seqrelid = pg_catalog.to_regclass(` + literal + `);
+  IF behind THEN
+    PERFORM pg_catalog.setval(` + literal + `, @value@, '@called@');
+  END IF;
+END
+`
+	statement := quoteLiteral("DO " + quoteLiteral(body) + ";")
+	return "SELECT replace(replace(" + statement + ", '@value@', last_value::text), '@called@', is_called::text) FROM " + name
 }
 
 // selectTail writes a row filter, and a chunk's bounds, as what follows the
@@ -544,6 +646,9 @@ var filterSyntax = enginekit.FilterSyntax{
 	QuoteIdent:  quoteIdent,
 	IsInteger:   isInteger,
 	TimeLiteral: func(t time.Time) string { return "'" + t.UTC().Format("2006-01-02 15:04:05.999999") + "+00'" },
+	Quotes:      `'"`,
+	// It starts a string of its own kind: $$ or $tag$.
+	Refused: "$",
 }
 
 // inKeyOrder sorts tables so that each comes after the tables its foreign
@@ -600,8 +705,13 @@ func (p *plan) snapshot() error {
 	}
 	rewrite := p.rowsRewrite()
 	if spec.Content.Structure() {
-		rewrite = guarding(rewrite, p.facts.Outside)
+		rewrite = guarding(fixRemovals, p.facts.Outside)
 		p.warnOutside()
+	}
+	if !spec.Content.Structure() {
+		for _, work := range spec.Tables {
+			options = append(options, withoutValues(p.facts.Sequences[work.Table.String()])...)
+		}
 	}
 	step := engine.Step{
 		Phase: PhaseSnapshot, Covers: all, Rewrite: rewrite, Estimate: bytes,
@@ -611,6 +721,9 @@ func (p *plan) snapshot() error {
 		step.Prologue = p.clearSQL()
 	}
 	p.add(step)
+	if !spec.Content.Structure() {
+		p.sequences()
+	}
 	return nil
 }
 

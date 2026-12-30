@@ -247,7 +247,7 @@ func (j *Job) prepareDatabase(ctx context.Context, to ToDatabase) (err error) {
 	if !j.req.Content.Structure() {
 		return j.dst.requireTables(src.spec)
 	}
-	return nil
+	return j.dst.requireWhole(src.spec, src.inventory)
 }
 
 // checkTransfer refuses a request that cannot be carried out, before

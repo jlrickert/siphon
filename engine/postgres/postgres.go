@@ -18,11 +18,18 @@
 //     functions they need. Triggers go with their tables.
 //   - Rows are read by psql's COPY: every pg_dump reads the whole catalog first,
 //     and it can neither filter rows nor split a table. The session is read-only
-//     on the server and sets what pg_dump sets for itself (rowSettings), and a
-//     COPY that holds a raw Where goes in the extended protocol, so a Where
-//     cannot add statements that switch the session back and write. The rows
-//     of a few tables stay pg_dump's (Facts.Dumped), and the sequences no
-//     column owns get their values in a step of their own.
+//     on the server and sets what pg_dump sets for itself (rowSettings). A raw
+//     Where must be one condition (enginekit.CheckFilters), and its COPY goes in
+//     the extended protocol, so it cannot add statements that switch the session
+//     back and write. The rows of a few tables stay pg_dump's (Facts.Extension,
+//     Facts.Hashed).
+//   - Sequences get their values once every row has been read, so none is behind
+//     its rows. One that was at the destination before is never set back.
+//   - A table is emptied with its partitions and children, unless some of them
+//     were left out (Facts.Split). The tables of extensions are not emptied.
+//   - Among its removals pg_dump --clean replaces a view that needs a primary key
+//     with one that does not. Every rewrite of such a dump has the destination
+//     make that from the view it has (readStandIn), if it has one.
 //   - With rows filtered, foreign keys are added NOT VALID. A key to a table
 //     that does not move is added in a block that lets the destination decide:
 //     it must not fail the step that holds the primary keys and indexes too.

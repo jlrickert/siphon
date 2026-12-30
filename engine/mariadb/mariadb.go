@@ -29,10 +29,19 @@
 //     all find it empty deadlock.
 //   - stripDefiner touches only lines that start with CREATE or a versioned
 //     comment: the word also occurs in data and in routine bodies.
+//   - Sequences are listed as tables. They are made before the tables that use
+//     them, whose definitions lose the source database's name (localSequences),
+//     and their values move apart from any rows and never back.
+//   - Rows that are appended are not split: chunks are committed one by one.
+//   - A read-only query is one of a few kinds of statement (checkReads): the
+//     server's read-only transaction can be ended by a statement that is a
+//     program of its own.
 //   - A connection made read-only for a query is set back, or dropped, before
 //     it is pooled.
 //   - CreateDatabase does not look the names of character sets and collations
 //     up first: 11.x lists utf8mb4_uca1400_ai_ci in no COLLATIONS row.
+//   - Known losses, both the dump tool's, and both said in a notice: a FLOAT is
+//     written with six digits, and a system-versioned table loses its history.
 package mariadb
 
 import (

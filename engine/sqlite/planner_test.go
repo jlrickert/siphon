@@ -19,7 +19,7 @@ var (
 	}
 	odd = engine.Table{Object: engine.Object{Name: `it's "odd"`}}
 
-	known = Facts{Indexed: map[string]bool{"orders": true}, Sequenced: map[string]bool{}, Triggered: map[string]bool{}, Virtual: map[string]bool{}}
+	known = Facts{Indexed: map[string]bool{"orders": true}, Sequenced: map[string]bool{}, Virtual: map[string]bool{}}
 )
 
 func dump(t *testing.T, spec engine.Spec, facts engine.Facts) *engine.DumpPlan {
@@ -138,7 +138,6 @@ func TestDump_Facts(t *testing.T) {
 func TestDump_Notices(t *testing.T) {
 	t.Parallel()
 	facts := known
-	facts.Triggered = map[string]bool{"orders": true}
 	facts.Virtual = map[string]bool{"docs": true}
 	tables := []engine.TableWork{
 		{Table: orders}, {Table: engine.Table{Object: engine.Object{Name: "docs"}}},
@@ -146,16 +145,9 @@ func TestDump_Notices(t *testing.T) {
 	}
 
 	p := dump(t, engine.Spec{Tables: tables, Content: engine.ContentDataAppend}, facts)
-	require.Len(t, p.Notices, 2)
-	require.Equal(t, engine.NoticeTriggersFire, p.Notices[0].Code)
-	require.Equal(t, "orders", p.Notices[0].Subject)
-	require.Equal(t, NoticeVirtualTables, p.Notices[1].Code)
-	require.Equal(t, "docs, docs_data", p.Notices[1].Subject)
-
-	// With structure the triggers come after the rows.
-	p = dump(t, engine.Spec{Tables: tables}, facts)
 	require.Len(t, p.Notices, 1)
 	require.Equal(t, NoticeVirtualTables, p.Notices[0].Code)
+	require.Equal(t, "docs, docs_data", p.Notices[0].Subject)
 }
 
 func TestDump_DataOnly(t *testing.T) {
@@ -249,7 +241,8 @@ func TestLoader(t *testing.T) {
 	l, err := planner{}.Loader(engine.ToolAccess{Path: "/data/dst.db"})
 	require.NoError(t, err)
 	require.Equal(t, engine.ToolCall{Tool: "sqlite3", Args: []string{
-		"-init", "{file:sqlite3-init}", "-safe", "-batch", "-bail", "-cmd", ".timeout 10000", "/data/dst.db",
+		"-init", "{file:sqlite3-init}", "-safe", "-batch", "-bail", "-cmd", ".timeout 10000",
+		"-cmd", ".dbconfig enable_trigger off", "/data/dst.db",
 	}}, l.Call)
 	require.Equal(t, map[string]string{"sqlite3-init": ""}, l.Files)
 	require.Empty(t, l.Notices)

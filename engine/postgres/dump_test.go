@@ -100,3 +100,23 @@ func TestKeepSearchPath(t *testing.T) {
 	require.Contains(t, rewritten(t, fixHeader, rows), "COPY public.x (id) FROM stdin;\n1")
 	require.Equal(t, 2, strings.Count(rewritten(t, fixHeader, rows), emptySearchPath))
 }
+
+// pg_dump --clean first replaces a view that needs a primary key with one
+// that does not.
+func TestRemovals_ViewStandIns(t *testing.T) {
+	t.Parallel()
+	const placeholder = "CREATE OR REPLACE VIEW public.\"v \"\"x\"\"\nAS\" AS\nSELECT\n    NULL::integer AS id,\n    NULL::text AS \"a;\nb\";\n"
+	const removals = "DROP VIEW IF EXISTS public.v2;\nALTER TABLE IF EXISTS ONLY public.c DROP CONSTRAINT IF EXISTS c_pkey;\n"
+	const rest = "CREATE VIEW public.v2 AS\nSELECT 1;\nCREATE OR REPLACE VIEW public.v2 AS\nSELECT 2;\n"
+	in := "\\restrict k\n" + placeholder + removals + "SELECT 'something else';\n" + placeholder + rest
+
+	whole := rewritten(t, fixRemovals, in)
+	require.Equal(t, 2, strings.Count(whole, "DO '"))
+	require.Contains(t, whole, `to_regclass(''"public"."v ""x""`+"\n"+`AS"'')`)
+	require.NotContains(t, whole, "NULL::integer")
+	require.True(t, strings.HasSuffix(whole, rest), "what the dump makes stays as it is")
+
+	drops := rewritten(t, keepDrops, "\\restrict k\n"+placeholder+removals+rest)
+	require.Equal(t, 1, strings.Count(drops, "DO '"))
+	require.True(t, strings.HasSuffix(drops, "END\n';\n"+removals+"\\unrestrict k\n"), drops)
+}

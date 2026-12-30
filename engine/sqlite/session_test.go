@@ -126,7 +126,6 @@ func TestFacts(t *testing.T) {
 	require.Equal(t, Facts{
 		Indexed:   map[string]bool{"items": true},
 		Sequenced: map[string]bool{"customers": true},
-		Triggered: map[string]bool{"items": true},
 		Virtual:   map[string]bool{},
 	}, facts)
 

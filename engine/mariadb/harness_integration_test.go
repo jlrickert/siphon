@@ -52,3 +52,11 @@ func checksums(t *testing.T, db *sql.DB, database string, tables ...string) map[
 	}
 	return sums
 }
+
+// transfer runs req and requires every step done.
+func transfer(t *testing.T, client *siphon.Client, req siphon.TransferRequest) *siphon.TransferResult {
+	t.Helper()
+	result, err := stacktest.Transfer(t, client, req)
+	stacktest.RequireDone(t, result, err)
+	return result
+}

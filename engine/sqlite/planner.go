@@ -67,7 +67,9 @@ func (planner) ReduceError(stderr string) string {
 // Loader is the shell on the destination file, reading SQL from its input.
 // -bail stops at the first error, so the transaction each step is wrapped
 // in never commits half of it; -safe refuses what a dump never needs
-// (ATTACH, .shell, files read or written).
+// (ATTACH, .shell, files read or written). The triggers of the destination
+// are off, so they fire neither for rows moved into its tables nor for those
+// cleared from them.
 func (planner) Loader(dst engine.ToolAccess) (*engine.Loader, error) {
 	if dst.Path == "" {
 		return nil, errors.New("sqlite: the destination is not a database file")
@@ -75,7 +77,7 @@ func (planner) Loader(dst engine.ToolAccess) (*engine.Loader, error) {
 	return &engine.Loader{
 		Call: engine.ToolCall{Tool: Tool, Args: []string{
 			"-init", engine.FileRef(initFile), "-safe", "-batch", "-bail",
-			"-cmd", ".timeout " + strconv.Itoa(busyTimeout), filePath(dst.Path),
+			"-cmd", ".timeout " + strconv.Itoa(busyTimeout), "-cmd", ".dbconfig enable_trigger off", filePath(dst.Path),
 		}},
 		Files: map[string]string{initFile: ""},
 	}, nil
@@ -101,6 +103,9 @@ func (p planner) Dump(spec engine.Spec, facts engine.Facts, src engine.ToolAcces
 	}
 	f, err := enginekit.ReadFacts[Facts](engine.SQLite, facts)
 	if err != nil {
+		return nil, err
+	}
+	if err := enginekit.CheckFilters(spec, filterSyntax); err != nil {
 		return nil, err
 	}
 	b := &build{spec: spec, facts: f, src: src.Path}
@@ -321,22 +326,12 @@ func (b *build) snapshot() (engine.Step, error) {
 // notices are what a person should know about the move before it runs.
 func (b *build) notices() []engine.Notice {
 	var notices []engine.Notice
-	var triggered, virtual []string
+	var virtual []string
 	for _, work := range b.spec.Tables {
 		name := work.Table.Name
-		if !b.spec.Content.Structure() && b.facts.Triggered[name] {
-			triggered = append(triggered, name)
-		}
 		if b.facts.Virtual[name] || b.shadow(name) {
 			virtual = append(virtual, name)
 		}
-	}
-	if len(triggered) > 0 {
-		notices = append(notices, engine.Notice{
-			Code: engine.NoticeTriggersFire, Subject: strings.Join(triggered, ", "),
-			Text: "only rows move, and SQLite cannot turn triggers off: the triggers the destination has on " +
-				strings.Join(triggered, ", ") + " fire for every row loaded",
-		})
 	}
 	if len(virtual) > 0 {
 		notices = append(notices, engine.Notice{
@@ -374,6 +369,9 @@ var filterSyntax = enginekit.FilterSyntax{
 	QuoteIdent:  quoteIdent,
 	IsInteger:   isInteger,
 	TimeLiteral: func(t time.Time) string { return "'" + t.UTC().Format("2006-01-02 15:04:05") + "'" },
+	Quotes:      "'\"`",
+	// It quotes a name too, up to a ].
+	Refused: "[",
 }
 
 // isInteger reports whether a declared column type has integer affinity,

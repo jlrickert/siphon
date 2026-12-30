@@ -142,7 +142,7 @@ func TestPlan_RowsOnlyPgDumpWrites(t *testing.T) {
 	t.Parallel()
 	bare, computed := orders, items
 	bare.Columns, computed.Columns = nil, []engine.Column{{Name: "one", Type: "integer"}}
-	facts := Facts{Dumped: []string{auditLog.String()}, Generated: map[string][]string{"order_items": {"one"}}}
+	facts := Facts{Extension: []string{auditLog.String()}, Generated: map[string][]string{"order_items": {"one"}}}
 	p := dumpPlan(t, engine.Spec{Tables: []engine.TableWork{{Table: bare}, {Table: auditLog}, {Table: computed}}}, facts)
 	for i, table := range []string{`"public"."orders"`, `"audit"."Log Entries"`, `"public"."order_items"`} {
 		step := p.Steps[2+i]
@@ -296,8 +296,8 @@ func TestPlan_FilteredRowsAreReadWithAQuery(t *testing.T) {
 	require.Equal(t, LoadTool, dump.Tool)
 	require.Contains(t, dump.Env, "PGOPTIONS=-c default_transaction_read_only=on")
 	require.Equal(t, append(srcConnection, "--no-psqlrc", "--quiet", "--no-align", "--tuples-only", "--set=ON_ERROR_STOP=1"),
-		dump.Args[:len(dump.Args)-7])
-	commands := dump.Args[len(dump.Args)-7:]
+		dump.Args[:len(dump.Args)-6])
+	commands := dump.Args[len(dump.Args)-6:]
 	// The session is read-only before anything runs.
 	require.Equal(t, `--command=SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY`, commands[0])
 	require.Equal(t, "--command="+rowSettings, commands[1])
@@ -310,10 +310,10 @@ func TestPlan_FilteredRowsAreReadWithAQuery(t *testing.T) {
 		`WHERE (status = 'paid') AND "created_at" >= '2026-12-01 14:30:00+00' ORDER BY "created_at" DESC LIMIT 10) TO STDOUT`, commands[4])
 	require.Equal(t, `--command=SELECT chr(92) || '.'`, commands[5])
 	require.Equal(t, `--command=SELECT format('SELECT pg_catalog.setval(%L, %s, %L);', '"public"."orders_id_seq"', last_value, is_called) FROM "public"."orders_id_seq"`,
-		commands[6])
+		p.Steps[3].Dump.Args[len(p.Steps[3].Dump.Args)-1])
 
 	// With rows left behind, foreign keys are added without checking them.
-	post := p.Steps[3]
+	post := p.Steps[4]
 	requireRewrite(t, uncheckKeys, post.Rewrite)
 }
 
@@ -330,7 +330,7 @@ func TestPlan_ChunksComeFromTheFacts(t *testing.T) {
 	p := dumpPlan(t, spec, facts)
 	// orders has no range among the facts, so it moves whole.
 	require.Equal(t, []string{"drop", "pre-data", "data orders",
-		"data order_items#1", "data order_items#2", "data order_items#3", "data order_items#4", "post-data"}, names(p))
+		"data order_items#1", "data order_items#2", "data order_items#3", "data order_items#4", "sequences", "post-data"}, names(p))
 	var bounds []string
 	for _, step := range p.Steps[3:7] {
 		require.True(t, step.Parallel)
@@ -340,21 +340,18 @@ func TestPlan_ChunksComeFromTheFacts(t *testing.T) {
 	require.Contains(t, bounds[0], `WHERE "id" < 301)`)
 	require.Contains(t, bounds[1], `WHERE "id" >= 301 AND "id" < 601)`)
 	require.Contains(t, bounds[3], `WHERE "id" >= 901)`)
-	// The sequences are set once, by the first chunk.
-	require.Contains(t, strings.Join(p.Steps[3].Dump.Args, " "), "setval")
-	require.NotContains(t, strings.Join(p.Steps[4].Dump.Args, " "), "setval")
 	// Rows were not filtered: the keys are checked.
-	requireRewrite(t, fixHeader, p.Steps[7].Rewrite)
+	requireRewrite(t, fixHeader, p.Steps[8].Rewrite)
 
 	// A limit is the newest rows, not a range; without structure the
 	// destination's keys decide the order, one table at a time.
 	limited := spec
 	limited.Tables = []engine.TableWork{{Table: items, Filter: engine.RowFilter{Limit: 10}}}
-	require.Equal(t, []string{"drop", "pre-data", "data order_items", "post-data"}, names(dumpPlan(t, limited, facts)))
+	require.Equal(t, []string{"drop", "pre-data", "data order_items", "sequences", "post-data"}, names(dumpPlan(t, limited, facts)))
 	dataOnly := spec
 	dataOnly.Content = engine.ContentDataAppend
 	// No foreign keys between them: by name.
-	require.Equal(t, []string{"data order_items", "data orders"}, names(dumpPlan(t, dataOnly, facts)))
+	require.Equal(t, []string{"data order_items", "data orders", "sequences"}, names(dumpPlan(t, dataOnly, facts)))
 }
 
 func TestPlan_DataOnly(t *testing.T) {

@@ -269,23 +269,22 @@ func TestTransfer_Autoincrement(t *testing.T) {
 	require.Equal(t, [][]string{{"71"}}, h.query(t, dst, "SELECT max(id) FROM customers"))
 }
 
-func TestTransfer_TriggersFireOnRowsOnly(t *testing.T) {
+// Rows moved in, and those they replace, are not work for the destination's
+// triggers.
+func TestTransfer_RowsFireNoTriggers(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)
-	src, dst := h.seeded(t, "src", "shop", "objects"), h.empty(t, "dst")
-	h.transfer(t, siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst}})
-
-	job, err := h.client.PrepareTransfer(context.Background(), siphon.TransferRequest{
-		From: src, To: siphon.ToDatabase{Target: dst}, Content: engine.ContentDataReplace,
-		Selection: siphon.Objects{Tables: []string{"order_items"}},
-	})
-	require.NoError(t, err)
-	defer func() { _ = job.Close() }()
-	var codes []string
-	for _, notice := range job.Notices {
-		codes = append(codes, notice.Code)
+	src, dst := h.empty(t, "src"), h.empty(t, "dst")
+	for _, target := range []engine.Target{src, dst} {
+		h.query(t, target, "CREATE TABLE p (id integer PRIMARY KEY)")
+		h.query(t, target, "CREATE TABLE log (what text)")
+		h.query(t, target, "CREATE TRIGGER gone AFTER DELETE ON p BEGIN INSERT INTO log VALUES ('gone'); END")
+		h.query(t, target, "CREATE TRIGGER came AFTER INSERT ON p BEGIN INSERT INTO log VALUES ('came'); END")
+		h.query(t, target, "INSERT INTO p VALUES (1), (2)")
 	}
-	require.Contains(t, codes, engine.NoticeTriggersFire)
+	h.transfer(t, siphon.TransferRequest{From: src, To: siphon.ToDatabase{Target: dst}, Content: engine.ContentDataReplace,
+		Selection: siphon.Objects{Tables: []string{"p"}}})
+	require.Equal(t, [][]string{{"2"}}, h.query(t, dst, "SELECT count(*) FROM log"))
 }
 
 func TestTransfer_Large(t *testing.T) {

@@ -27,6 +27,11 @@ type Selection interface{ selection() }
 // pattern matches them, and routines and events only when asked for.
 // Triggers follow their tables and views. Whatever else an engine keeps in a
 // database (Caps.Others) goes with the routines.
+//
+// A table comes with its partitions and the tables that inherit from it,
+// unless Exclude names them. One of those left out of a table that is
+// replaced is ErrInvalidRequest where the destination has it: it would go
+// with the table.
 type Objects struct {
 	Tables  []string
 	Exclude []string
@@ -75,6 +80,10 @@ const (
 
 // Rows narrows the rows taken from the selected tables. The zero value
 // takes every row.
+//
+// What the maps give for a table goes for its partitions and children too,
+// which hold its rows, unless they name those themselves: a limit is of each
+// of them.
 type Rows struct {
 	// Limit keeps at most this many rows of each table, the newest: by the
 	// table's time column when it has one, otherwise by primary key.

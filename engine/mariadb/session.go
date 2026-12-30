@@ -7,6 +7,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 	"github.com/jlrickert/siphon/engine"
 	"github.com/jlrickert/siphon/internal/enginekit"
+	"github.com/jlrickert/siphon/internal/sqlclass"
 )
 
 // session is a pool of the Go driver's connections, every one dialed
@@ -96,6 +98,9 @@ func (s *session) Query(ctx context.Context, statement string, opts engine.Query
 		}
 		return result, nil
 	}
+	if err := checkReads(statement); err != nil {
+		return nil, err
+	}
 	if _, err := conn.ExecContext(ctx, "SET SESSION TRANSACTION READ ONLY"); err != nil {
 		return nil, fmt.Errorf("mariadb: making the session read-only: %w", err)
 	}
@@ -116,6 +121,28 @@ func (s *session) Query(ctx context.Context, statement string, opts engine.Query
 		return nil, fmt.Errorf("mariadb: %w", err)
 	}
 	return result, nil
+}
+
+// reading are the first words of the statements a read-only query may be.
+var reading = map[string]bool{
+	"SELECT": true, "WITH": true, "VALUES": true, "TABLE": true, "SHOW": true, "EXPLAIN": true, "DESCRIBE": true, "DESC": true,
+}
+
+var writesFile = regexp.MustCompile(`(?i)\b(OUTFILE|DUMPFILE)\b`)
+
+// checkReads refuses a statement for a read-only query unless it is of a kind
+// that only reads. The server's read-only transaction is not enough: one
+// statement can be a whole program (BEGIN NOT ATOMIC ..., CALL, EXECUTE
+// IMMEDIATE) that ends the transaction and starts another, and SELECT can
+// write a file on the server.
+func checkReads(statement string) error {
+	if !reading[sqlclass.Keyword(statement)] {
+		return fmt.Errorf("mariadb: %w: a read-only query is a SELECT, WITH, VALUES, TABLE, SHOW, EXPLAIN or DESCRIBE statement", engine.ErrReadOnly)
+	}
+	if writesFile.MatchString(statement) {
+		return fmt.Errorf("mariadb: %w: a read-only query may not write a file on the server (OUTFILE, DUMPFILE)", engine.ErrReadOnly)
+	}
+	return nil
 }
 
 // text renders a value the driver returned.

@@ -55,3 +55,13 @@ func TestIsWriteQuery(t *testing.T) {
 		})
 	}
 }
+
+func TestKeyword(t *testing.T) {
+	t.Parallel()
+	for sql, want := range map[string]string{
+		"select 1": "SELECT", "SELECT(1)": "SELECT", " ( (select 1) union select 2)": "SELECT", "(/* x */ -- y\n values (1))": "VALUES",
+		"desc\tt": "DESC", "commit;": "COMMIT", "/*!SELECT 1*/": "", "/*M! BEGIN */ SELECT 1": "", "": "", "1": "", "do_it": "DO_IT",
+	} {
+		require.Equal(t, want, Keyword(sql), sql)
+	}
+}

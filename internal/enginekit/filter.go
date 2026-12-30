@@ -1,6 +1,8 @@
 package enginekit
 
 import (
+	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +21,68 @@ type FilterSyntax struct {
 	// TimeLiteral writes a point in time for comparing with any other
 	// column.
 	TimeLiteral func(t time.Time) string
+	// Quotes are the characters a string or a name is quoted with.
+	Quotes string
+	// Refused are characters a condition may not hold outside quotes, as
+	// they start a comment, or a quote of another kind.
+	Refused string
+}
+
+// CheckFilters refuses a spec with a condition that would not stay in the
+// parentheses Render puts it in. A condition is SQL that whoever asks for the
+// move writes, and it goes to a client program as part of a statement, whose
+// rest it could otherwise replace.
+func CheckFilters(spec engine.Spec, syntax FilterSyntax) error {
+	for _, work := range spec.Tables {
+		if err := checkCondition(work.Filter.Where, syntax); err != nil {
+			return fmt.Errorf("%w for table %s: %w", engine.ErrInvalidFilter, work.Table.Object, err)
+		}
+	}
+	return nil
+}
+
+// checkCondition reads a condition far enough to tell what is quoted. Where
+// servers differ in how they read it, or one's settings decide, it is
+// refused.
+func checkCondition(where string, syntax FilterSyntax) error {
+	depth := 0
+	for i := 0; i < len(where); i++ {
+		c := where[i]
+		switch {
+		case strings.IndexByte(syntax.Quotes, c) >= 0:
+			end := i + 1
+			for ; end < len(where); end++ {
+				if where[end] != c {
+					continue
+				}
+				if where[end-1] == '\\' && end-1 > i {
+					return fmt.Errorf("a backslash before a quote may or may not escape it; write a quote in %c%c twice", c, c)
+				}
+				if end+1 == len(where) || where[end+1] != c {
+					break
+				}
+				end++
+			}
+			if end == len(where) {
+				return fmt.Errorf("a %c is not closed", c)
+			}
+			i = end
+		case c == '(':
+			depth++
+		case c == ')':
+			if depth--; depth < 0 {
+				return errors.New("a ) closes nothing")
+			}
+		case c == ';' || strings.IndexByte(syntax.Refused, c) >= 0:
+			return fmt.Errorf("it may not hold a %c outside quotes", c)
+		case strings.HasPrefix(where[i:], "--"), strings.HasPrefix(where[i:], "/*"):
+			return errors.New("it may not hold a comment")
+		}
+	}
+	if depth > 0 {
+		return errors.New("a ( is not closed")
+	}
+	return nil
 }
 
 // Render writes a row filter for a table as SQL: the conditions a row must

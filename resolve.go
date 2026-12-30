@@ -27,16 +27,21 @@ func resolveSpec(inv *engine.Inventory, sel Selection, rows Rows, content engine
 	include, _ := compilePatterns(objects.Tables)
 	exclude, _ := compilePatterns(objects.Exclude)
 	scoped := len(include) > 0
-	chosen := func(object engine.Object) bool {
+	// A table's rows are also those of its partitions and children (parents
+	// is empty for what has none), so they come with it.
+	chosen := func(object engine.Object, parents ...engine.Object) bool {
 		// Evaluate both, so every pattern that matches is marked used.
 		in := matchAny(include, object) || !scoped
+		for _, parent := range parents {
+			in = matchAny(include, parent) || in
+		}
 		out := matchAny(exclude, object)
 		return in && !out
 	}
 
 	selected := map[engine.Object]bool{}
 	for _, table := range inv.Tables {
-		if chosen(table.Object) {
+		if chosen(table.Object, table.Parents...) {
 			spec.Tables = append(spec.Tables, engine.TableWork{Table: table})
 			selected[table.Object] = true
 		}
@@ -150,16 +155,17 @@ func resolveRows(spec *engine.Spec, rows Rows) ([]engine.Notice, error) {
 		work := &spec.Tables[i]
 		table := work.Table
 		name := table.String()
-		filter := engine.RowFilter{Where: rows.Where[name], Limit: rows.Limit}
-		if limit, own := rows.Limits[name]; own {
+		where, _ := ofTable(rows.Where, table)
+		filter := engine.RowFilter{Where: where, Limit: rows.Limit}
+		if limit, own := ofTable(rows.Limits, table); own {
 			filter.Limit = limit
 		}
-		window, ownWindow := rows.Windows[name]
+		window, ownWindow := ofTable(rows.Windows, table)
 		if !ownWindow {
 			window = rows.window()
 		}
 
-		if column, explicit := rows.TimeColumns[name]; explicit {
+		if column, explicit := ofTable(rows.TimeColumns, table); explicit {
 			if _, ok := table.Column(column); !ok {
 				return nil, fmt.Errorf("%w: table %s has no column %q to use as its time column", ErrInvalidRequest, name, column)
 			}
@@ -202,6 +208,19 @@ func resolveRows(spec *engine.Spec, rows Rows) ([]engine.Notice, error) {
 			Text: "rows are filtered, so foreign keys may point at rows that were not taken, in: " + strings.Join(filtered, ", ")})
 	}
 	return notices, nil
+}
+
+// ofTable is what a map gives for a table by its name or, as a table's rows
+// are held by its partitions and children, else for one it is part of.
+func ofTable[T any](given map[string]T, table engine.Table) (T, bool) {
+	value, ok := given[table.String()]
+	for _, parent := range table.Parents {
+		if ok {
+			break
+		}
+		value, ok = given[parent.String()]
+	}
+	return value, ok
 }
 
 // exactly is a selection of particular objects, made inside the library for a

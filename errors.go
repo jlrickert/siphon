@@ -29,9 +29,9 @@ var (
 	// let it use.
 	ErrDatabaseNotAllowed = errors.New("database not allowed")
 	// ErrReadOnly: something would be written to a target that is
-	// read-only, or a read-only query was given a statement that plainly
-	// writes.
-	ErrReadOnly = errors.New("read-only")
+	// read-only, or a read-only query was given a statement that writes, or
+	// that its engine cannot tell does not.
+	ErrReadOnly = engine.ErrReadOnly
 	// ErrSameDatabase: the source and the destination of a move are one
 	// database.
 	ErrSameDatabase = errors.New("the source and the destination are the same database")

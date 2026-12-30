@@ -15,26 +15,30 @@ import (
 // Object.String. Each field is filled only when the spec needs it.
 type Facts struct {
 	// Excluded are the source's tables and views that a move with Others
-	// leaves out: pg_dump takes the whole database less --exclude-table for
-	// each of them.
+	// leaves out, and the sequences only they use: pg_dump takes the whole
+	// database less --exclude-table for each of them.
 	Excluded []engine.Object
 	// Ranges are the lowest and highest keys of the tables a spec may split
 	// into chunks.
 	Ranges map[string]enginekit.KeyRange
-	// Dumped are the spec's tables whose rows only pg_dump writes right: of
-	// an extension's table it knows which rows are the user's, and those of
-	// a hash partition it can load through the partitioned table, as a
-	// value's hash may differ between servers.
-	Dumped []string
+	// Extension and Hashed are the spec's tables whose rows only pg_dump
+	// writes right: of an extension's table it knows which rows are the
+	// user's, and those of a hash partition it can load through the
+	// partitioned table, as a value's hash may differ between servers.
+	Extension, Hashed []string
+	// Split are the tables of a move that replaces rows that have partitions
+	// or children which are not in it, with whether each is partitioned.
+	Split map[string]bool
 	// Generated are the columns of each table whose values the server
 	// computes, which a load cannot write.
 	Generated map[string][]string
-	// Sequences are the sequences each table owns (its serial and identity
-	// columns'), as a COPY of its rows must set them itself.
+	// Sequences are the sequences each table owns: its serial and identity
+	// columns'.
 	Sequences map[string][]engine.Object
-	// Loose are the sequences no column owns, which move with the rest of
-	// the database, and whose values no table's rows bring.
-	Loose []engine.Object
+	// Loose are the other sequences that move with the rest of the database,
+	// and Shared those that do not move, but that columns of the tables
+	// take their values from.
+	Loose, Shared []engine.Object
 	// LargeObjects is whether the database holds large objects, which are
 	// in no table, so only a snapshot of the whole database has them.
 	LargeObjects bool
@@ -57,7 +61,7 @@ type Facts struct {
 func (f Facts) readsByQuery(work engine.TableWork) bool {
 	name := work.Table.String()
 	return !work.Filter.IsZero() ||
-		(!slices.Contains(f.Dumped, name) && len(work.Table.Columns) > len(f.Generated[name]))
+		(!slices.Contains(f.Extension, name) && !slices.Contains(f.Hashed, name) && len(work.Table.Columns) > len(f.Generated[name]))
 }
 
 // chunkKey is the column a table may be split into key ranges by. A move
@@ -102,13 +106,7 @@ func (s *session) Facts(ctx context.Context, spec engine.Spec) (engine.Facts, er
 		}
 		if len(spec.Tables) > 0 {
 			var err error
-			if facts.Dumped, err = s.dumpedTables(ctx, chosen); err != nil {
-				return nil, err
-			}
 			if facts.Generated, err = s.generatedColumns(ctx, chosen); err != nil {
-				return nil, err
-			}
-			if facts.Sequences, err = s.ownedSequences(ctx, chosen); err != nil {
 				return nil, err
 			}
 		}
@@ -125,11 +123,19 @@ func (s *session) Facts(ctx context.Context, spec engine.Spec) (engine.Facts, er
 			return nil, fmt.Errorf("postgresql: looking for large objects: %w", err)
 		}
 	}
-	if spec.Others && spec.Content == engine.ContentAll {
-		var err error
-		if facts.Loose, err = s.looseSequences(ctx); err != nil {
+	if len(spec.Tables) > 0 && spec.Content.Data() {
+		if err := s.dumpedTables(ctx, chosen, &facts); err != nil {
 			return nil, err
 		}
+	}
+	if spec.Content == engine.ContentDataReplace {
+		var err error
+		if facts.Split, err = s.splitTables(ctx, chosen); err != nil {
+			return nil, err
+		}
+	}
+	if err := s.sequences(ctx, spec, chosen, &facts); err != nil {
+		return nil, err
 	}
 
 	if len(spec.Tables) > 0 {
@@ -184,33 +190,69 @@ func (s *session) Facts(ctx context.Context, spec engine.Spec) (engine.Facts, er
 	return facts, nil
 }
 
-// dumpedTables lists the tables chosen that belong to an extension or are a
-// partition by hash, however far up.
-func (s *session) dumpedTables(ctx context.Context, chosen map[string]bool) ([]string, error) {
-	var tables []string
+// dumpedTables lists the tables chosen that belong to an extension, and
+// those that are a partition by hash, however far up.
+func (s *session) dumpedTables(ctx context.Context, chosen map[string]bool, facts *Facts) error {
 	err := s.each(ctx, `
-		SELECT n.nspname, c.relname
-		FROM pg_class c
-		JOIN pg_namespace n ON n.oid = c.relnamespace
-		WHERE c.relkind IN ('r', 'p') AND `+userSchemas+` AND (
-			EXISTS (SELECT 1 FROM pg_depend d
-				WHERE d.classid = 'pg_catalog.pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
-			OR (c.relispartition AND EXISTS (SELECT 1 FROM pg_partition_ancestors(c.oid) a
-				JOIN pg_partitioned_table t ON t.partrelid = a.relid WHERE t.partstrat = 'h')))
-		ORDER BY n.nspname, c.relname`, func(rows pgx.Rows) error {
+		SELECT * FROM (
+			SELECT n.nspname, c.relname,
+				EXISTS (SELECT 1 FROM pg_depend d
+					WHERE d.classid = 'pg_catalog.pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e') AS extension,
+				c.relispartition AND EXISTS (SELECT 1 FROM pg_partition_ancestors(c.oid) a
+					JOIN pg_partitioned_table t ON t.partrelid = a.relid WHERE t.partstrat = 'h') AS hashed
+			FROM pg_class c
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE c.relkind IN ('r', 'p') AND `+userSchemas+`) t
+		WHERE extension OR hashed
+		ORDER BY nspname, relname`, func(rows pgx.Rows) error {
 		var schema, table string
-		if err := rows.Scan(&schema, &table); err != nil {
+		var extension, hashed bool
+		if err := rows.Scan(&schema, &table, &extension, &hashed); err != nil {
 			return err
 		}
-		if name := object(schema, table).String(); chosen[name] {
-			tables = append(tables, name)
+		name := object(schema, table).String()
+		if chosen[name] && extension {
+			facts.Extension = append(facts.Extension, name)
+		}
+		if chosen[name] && hashed {
+			facts.Hashed = append(facts.Hashed, name)
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("postgresql: listing tables that pg_dump reads: %w", err)
+		return fmt.Errorf("postgresql: listing tables that pg_dump reads: %w", err)
 	}
-	return tables, nil
+	return nil
+}
+
+// splitTables lists the tables chosen with partitions or children, however
+// far down, that are not, and whether each is partitioned.
+func (s *session) splitTables(ctx context.Context, chosen map[string]bool) (map[string]bool, error) {
+	split := map[string]bool{}
+	err := s.each(ctx, `
+		WITH RECURSIVE below(top, child) AS (
+			SELECT inhparent, inhrelid FROM pg_inherits
+			UNION SELECT b.top, i.inhrelid FROM below b JOIN pg_inherits i ON i.inhparent = b.child)
+		SELECT tn.nspname, t.relname, t.relkind = 'p', cn.nspname, c.relname
+		FROM below b
+		JOIN pg_class t ON t.oid = b.top AND t.relkind IN ('r', 'p')
+		JOIN pg_namespace tn ON tn.oid = t.relnamespace
+		JOIN pg_class c ON c.oid = b.child
+		JOIN pg_namespace cn ON cn.oid = c.relnamespace`, func(rows pgx.Rows) error {
+		var schema, table, childSchema, child string
+		var partitioned bool
+		if err := rows.Scan(&schema, &table, &partitioned, &childSchema, &child); err != nil {
+			return err
+		}
+		if name := object(schema, table).String(); chosen[name] && !chosen[object(childSchema, child).String()] {
+			split[name] = partitioned
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("postgresql: listing partitions: %w", err)
+	}
+	return split, nil
 }
 
 // generatedColumns lists the columns the server computes, of the tables
@@ -239,57 +281,76 @@ func (s *session) generatedColumns(ctx context.Context, chosen map[string]bool) 
 	return generated, nil
 }
 
-// ownedSequences lists the sequences the tables chosen own: those of their
-// serial columns ('a', auto) and identity columns ('i', internal).
-func (s *session) ownedSequences(ctx context.Context, chosen map[string]bool) (map[string][]engine.Object, error) {
-	sequences := map[string][]engine.Object{}
+// sequences finds which sequences a move of spec sets, and which it leaves
+// out with the tables that own them.
+func (s *session) sequences(ctx context.Context, spec engine.Spec, chosen map[string]bool, facts *Facts) error {
+	everything := spec.Others && spec.Content.Structure()
+	if !everything && len(spec.Tables) == 0 {
+		return nil
+	}
+	used := map[engine.Object]bool{}
 	err := s.each(ctx, `
 		SELECT tn.nspname, t.relname, sn.nspname, sq.relname
 		FROM pg_depend d
-		JOIN pg_class sq ON sq.oid = d.objid AND sq.relkind = 'S'
+		JOIN pg_class sq ON sq.oid = d.refobjid AND sq.relkind = 'S'
 		JOIN pg_namespace sn ON sn.oid = sq.relnamespace
-		JOIN pg_class t ON t.oid = d.refobjid
+		JOIN pg_attrdef a ON a.oid = d.objid
+		JOIN pg_class t ON t.oid = a.adrelid
 		JOIN pg_namespace tn ON tn.oid = t.relnamespace
-		WHERE d.classid = 'pg_catalog.pg_class'::regclass AND d.refclassid = 'pg_catalog.pg_class'::regclass
-		  AND d.deptype IN ('a', 'i')
-		ORDER BY tn.nspname, t.relname, sn.nspname, sq.relname`, func(rows pgx.Rows) error {
+		WHERE d.classid = 'pg_catalog.pg_attrdef'::regclass AND d.refclassid = 'pg_catalog.pg_class'::regclass`, func(rows pgx.Rows) error {
 		var tableSchema, table, schema, sequence string
 		if err := rows.Scan(&tableSchema, &table, &schema, &sequence); err != nil {
 			return err
 		}
-		name := object(tableSchema, table).String()
-		if chosen[name] {
-			sequences[name] = append(sequences[name], object(schema, sequence))
+		if chosen[object(tableSchema, table).String()] {
+			used[object(schema, sequence)] = true
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("postgresql: listing sequences: %w", err)
+		return fmt.Errorf("postgresql: listing what uses sequences: %w", err)
 	}
-	return sequences, nil
-}
-
-// looseSequences lists the sequences no column owns.
-func (s *session) looseSequences(ctx context.Context) ([]engine.Object, error) {
-	var sequences []engine.Object
-	err := s.each(ctx, `
-		SELECT n.nspname, c.relname
+	// A sequence is owned by a serial column ('a', auto) or an identity
+	// column ('i', internal), or by none.
+	err = s.each(ctx, `
+		SELECT n.nspname, c.relname, tn.nspname, t.relname
 		FROM pg_class c
 		JOIN pg_namespace n ON n.oid = c.relnamespace
-		WHERE c.relkind = 'S' AND `+userSchemas+` AND NOT EXISTS (SELECT 1 FROM pg_depend d
-			WHERE d.classid = 'pg_catalog.pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('a', 'i', 'e'))
+		LEFT JOIN pg_depend d ON d.classid = 'pg_catalog.pg_class'::regclass AND d.objid = c.oid
+			AND d.refclassid = 'pg_catalog.pg_class'::regclass AND d.deptype IN ('a', 'i')
+		LEFT JOIN pg_class t ON t.oid = d.refobjid
+		LEFT JOIN pg_namespace tn ON tn.oid = t.relnamespace
+		WHERE c.relkind = 'S' AND `+userSchemas+` AND NOT EXISTS (SELECT 1 FROM pg_depend e
+			WHERE e.classid = 'pg_catalog.pg_class'::regclass AND e.objid = c.oid AND e.deptype = 'e')
 		ORDER BY n.nspname, c.relname`, func(rows pgx.Rows) error {
 		var schema, name string
-		if err := rows.Scan(&schema, &name); err != nil {
+		var ownerSchema, owner *string
+		if err := rows.Scan(&schema, &name, &ownerSchema, &owner); err != nil {
 			return err
 		}
-		sequences = append(sequences, object(schema, name))
+		sequence, table := object(schema, name), ""
+		if owner != nil {
+			table = object(*ownerSchema, *owner).String()
+		}
+		switch {
+		case chosen[table]:
+			if facts.Sequences == nil {
+				facts.Sequences = map[string][]engine.Object{}
+			}
+			facts.Sequences[table] = append(facts.Sequences[table], sequence)
+		case everything && (table == "" || used[sequence]):
+			facts.Loose = append(facts.Loose, sequence)
+		case everything:
+			facts.Excluded = append(facts.Excluded, sequence)
+		case used[sequence]:
+			facts.Shared = append(facts.Shared, sequence)
+		}
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("postgresql: listing sequences: %w", err)
+		return fmt.Errorf("postgresql: listing sequences: %w", err)
 	}
-	return sequences, nil
+	return nil
 }
 
 // references lists, for each table chosen, the other chosen tables its

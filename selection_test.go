@@ -505,3 +505,35 @@ func TestResolveSpec_ExcludesNothing(t *testing.T) {
 		require.Equal(t, "ordrs", notices[0].Subject)
 	}
 }
+
+func TestResolveSpec_PartitionsComeWithTheirTable(t *testing.T) {
+	t.Parallel()
+	columns := []engine.Column{{Name: "at"}}
+	inv := &engine.Inventory{Tables: []engine.Table{
+		{Object: object("ev"), Columns: columns},
+		{Object: object("ev_1"), Columns: columns, Parents: []engine.Object{object("ev")}},
+		{Object: object("ev_1a"), Columns: columns, Parents: []engine.Object{object("ev_1"), object("ev")}},
+		{Object: object("ev_2"), Columns: columns, Parents: []engine.Object{object("ev")}},
+		{Object: object("x"), Columns: columns},
+	}}
+	filters := func(sel Selection, rows Rows) map[string]engine.RowFilter {
+		spec, _, err := resolveSpec(inv, sel, rows, engine.ContentAll, engine.Caps{})
+		require.NoError(t, err)
+		filters := map[string]engine.RowFilter{}
+		for _, work := range spec.Tables {
+			filters[work.Table.String()] = work.Filter
+		}
+		return filters
+	}
+	none := engine.RowFilter{}
+	require.Equal(t, map[string]engine.RowFilter{"ev": none, "ev_1": none, "ev_1a": none, "ev_2": none},
+		filters(Objects{Tables: []string{"ev"}}, Rows{}))
+	require.Equal(t, map[string]engine.RowFilter{"ev": none, "ev_1": none, "ev_1a": none},
+		filters(Objects{Tables: []string{"ev"}, Exclude: []string{"ev_2"}}, Rows{}))
+	require.Equal(t, map[string]engine.RowFilter{"ev_1": none, "ev_1a": none}, filters(Objects{Tables: []string{"ev_1"}}, Rows{}))
+
+	// What is said of a table is said of its rows, wherever they are.
+	paid, few := engine.RowFilter{Where: "paid"}, engine.RowFilter{Where: "few", Limit: 3}
+	require.Equal(t, map[string]engine.RowFilter{"ev": paid, "ev_1": few, "ev_1a": few, "ev_2": paid, "x": none},
+		filters(nil, Rows{Where: map[string]string{"ev": "paid", "ev_1": "few"}, Limits: map[string]int{"ev_1": 3}}))
+}

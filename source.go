@@ -2,6 +2,8 @@ package siphon
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"slices"
 
 	"github.com/jlrickert/siphon/engine"
@@ -80,7 +82,9 @@ func (c *Client) planSource(ctx context.Context, src *source) error {
 	if err != nil {
 		return err
 	}
-	if src.plan, err = src.engine.Planner().Dump(src.spec, facts, src.link.Tools()); err != nil {
+	if src.plan, err = src.engine.Planner().Dump(src.spec, facts, src.link.Tools()); errors.Is(err, engine.ErrInvalidFilter) {
+		return fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+	} else if err != nil {
 		return err
 	}
 	src.notices = append(src.notices, src.plan.Notices...)

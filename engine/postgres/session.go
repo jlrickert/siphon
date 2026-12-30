@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jlrickert/siphon/engine"
+	"github.com/jlrickert/siphon/internal/sqlclass"
 )
 
 // closeTimeout bounds telling the server a session ends.
@@ -98,6 +99,11 @@ func (s *session) sameDatabase(ctx context.Context, o *session) (same bool, err 
 // already (an earlier statement began one) is refused it: BEGIN would only
 // warn, and the statement run in that transaction.
 func (s *session) Query(ctx context.Context, statement string, opts engine.QueryOptions) (*engine.QueryResult, error) {
+	if sqlclass.Keyword(statement) == "COPY" {
+		// Its rows go over the connection in a form of their own, which
+		// nobody here would send or read.
+		return nil, fmt.Errorf("postgresql: COPY: %w", engine.ErrUnsupported)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	pg := s.conn.PgConn()

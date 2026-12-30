@@ -19,8 +19,8 @@
 //     ~/.sqliterc (which the shell finds through the password database, not
 //     $HOME) cannot change a dump or a load, and with -safe and .timeout.
 //   - Views come before triggers, so that a trigger on a view (INSTEAD OF)
-//     finds it, and triggers after the rows, so they do not fire while they
-//     load. A clear is a Prologue with foreign keys off, so clearing a parent
+//     finds it. A load runs with triggers off, so the destination's own do not
+//     fire for the rows that come and go. A clear is a Prologue with foreign keys off, so clearing a parent
 //     never cascades into a child left out.
 //   - Definitions are read from sqlite_master by exact name, not with .schema,
 //     whose argument is a LIKE pattern. Rows are printed with headers on, so
@@ -327,18 +327,15 @@ type Facts struct {
 	// Sequenced are the tables with a row in sqlite_sequence: an
 	// AUTOINCREMENT counter, which may be ahead of the largest key.
 	Sequenced map[string]bool
-	// Triggered are the tables that have triggers in the source. A move of
-	// rows only, into tables that likely have them too, fires them.
-	Triggered map[string]bool
 	// Virtual are the virtual tables (CREATE VIRTUAL TABLE), whose own
 	// tables (shadow tables) are tables of the inventory too.
 	Virtual map[string]bool
 }
 
-// Facts reads which tables have indexes, AUTOINCREMENT counters, triggers,
-// and which are virtual.
+// Facts reads which tables have indexes and AUTOINCREMENT counters, and which
+// are virtual.
 func (s *session) Facts(ctx context.Context, _ engine.Spec) (engine.Facts, error) {
-	facts := Facts{Indexed: map[string]bool{}, Sequenced: map[string]bool{}, Triggered: map[string]bool{}, Virtual: map[string]bool{}}
+	facts := Facts{Indexed: map[string]bool{}, Sequenced: map[string]bool{}, Virtual: map[string]bool{}}
 	collect := func(into map[string]bool, query string) error {
 		return s.each(ctx, query, func(rows *sql.Rows) error {
 			var name string
@@ -351,9 +348,6 @@ func (s *session) Facts(ctx context.Context, _ engine.Spec) (engine.Facts, error
 	}
 	if err := collect(facts.Indexed, `SELECT DISTINCT tbl_name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL`); err != nil {
 		return nil, fmt.Errorf("sqlite: listing indexes: %w", err)
-	}
-	if err := collect(facts.Triggered, `SELECT DISTINCT tbl_name FROM sqlite_master WHERE type = 'trigger'`); err != nil {
-		return nil, fmt.Errorf("sqlite: listing triggers: %w", err)
 	}
 	if err := collect(facts.Virtual, `SELECT name FROM sqlite_master WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%'`); err != nil {
 		return nil, fmt.Errorf("sqlite: listing virtual tables: %w", err)

@@ -313,7 +313,7 @@ func TestDump_Snapshot(t *testing.T) {
 	// Rows replaced: the tables are emptied first.
 	replace := engine.Spec{Read: engine.Snapshot{}, Content: engine.ContentDataReplace, Tables: []engine.TableWork{{Table: ordersTable}}}
 	step = planFor(t, replace, nil).Steps[0]
-	require.Equal(t, clearSQL("orders"), step.Prologue)
+	require.Equal(t, "SET FOREIGN_KEY_CHECKS=0;\nTRUNCATE TABLE `orders`;\n", step.Prologue)
 	require.Contains(t, step.Dump.Args, "--no-create-info")
 	require.Contains(t, step.Dump.Args, "--skip-triggers")
 
@@ -514,6 +514,39 @@ func TestStripDefiner(t *testing.T) {
 	}, "\n")
 
 	var out bytes.Buffer
-	require.NoError(t, stripDefiner(strings.NewReader(in), &out))
+	require.NoError(t, eachLine(nil, stripDefiner)(strings.NewReader(in), &out))
 	require.Equal(t, want, out.String())
+}
+
+func TestLocalSequences(t *testing.T) {
+	t.Parallel()
+	change := localSequences("it`s")
+	require.Equal(t, "  `id` bigint(20) NOT NULL DEFAULT nextval(`seq`),\n",
+		string(change([]byte("  `id` bigint(20) NOT NULL DEFAULT nextval(`it``s`.`seq`),\n"))))
+	for _, line := range []string{
+		"  `id` bigint(20) NOT NULL DEFAULT nextval(`other`.`seq`),\n",
+		"INSERT INTO `a` VALUES ('nextval(`it``s`.`seq`)');\n",
+	} {
+		require.Equal(t, line, string(change([]byte(line))))
+	}
+	require.Nil(t, eachLine(nil, nil))
+}
+
+func TestDump_Sequences(t *testing.T) {
+	t.Parallel()
+	sequence := engine.Table{Object: engine.Object{Name: "z"}}
+	spec := engine.Spec{Tables: []engine.TableWork{{Table: ordersTable}, {Table: sequence}}}
+	facts := Facts{Sequences: map[string]bool{"z": true}, Counters: map[string]uint64{"orders": 12}}
+	names := func(spec engine.Spec) []string {
+		var names []string
+		for _, step := range planFor(t, spec, facts).Steps {
+			names = append(names, engine.StepName(step.Phase, step.Covers, step.Chunk))
+		}
+		return names
+	}
+	require.Equal(t, []string{"schema z", "schema orders", "data orders", "data z"}, names(spec))
+	spec.Content = engine.ContentDataReplace
+	require.Equal(t, []string{"clear orders", "data orders", "data z"}, names(spec))
+	require.Equal(t, "SET FOREIGN_KEY_CHECKS=0;\nTRUNCATE TABLE `orders`;\nALTER TABLE `orders` AUTO_INCREMENT=12;\n",
+		planFor(t, spec, facts).Steps[0].Prologue)
 }

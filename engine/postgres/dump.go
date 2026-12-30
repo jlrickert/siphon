@@ -36,6 +36,48 @@ func removal(statement string) bool {
 	return strings.HasPrefix(statement, "DROP ") || (strings.HasPrefix(statement, "ALTER ") && strings.Contains(statement, " DROP "))
 }
 
+// standIn starts a statement --clean writes among its removals for a view
+// that needs a primary key (it groups by one): a view of the same columns
+// that needs nothing, so the key can be dropped before the view is.
+const standIn = "CREATE OR REPLACE VIEW "
+
+// readStandIn reads the rest of a statement that starts with line and
+// returns what has the same effect on any destination: one that has no such
+// view has nothing to be done, and may lack the types of its columns, and
+// one whose view has other columns takes no replacement with these.
+func readStandIn(reader *bufio.Reader, line string) (string, error) {
+	statement := line
+	var err error
+	for err == nil && (!strings.HasSuffix(strings.TrimRight(statement, "\r\n"), ";") || strings.Count(statement, `"`)%2 == 1) {
+		var more string
+		more, err = reader.ReadString('\n')
+		statement += more
+	}
+	view, _, ok := readTable(strings.TrimPrefix(statement, standIn))
+	if !ok {
+		return statement, err
+	}
+	return "DO " + quoteLiteral(`
+DECLARE
+  definition text;
+BEGIN
+  SELECT 'CREATE OR REPLACE VIEW ' || c.oid::pg_catalog.regclass || ' AS SELECT ' ||
+      pg_catalog.string_agg('NULL::' || pg_catalog.format_type(a.atttypid, a.atttypmod) ||
+        CASE WHEN a.attcollation <> t.typcollation THEN ' COLLATE ' || a.attcollation::pg_catalog.regcollation ELSE '' END ||
+        ' AS ' || pg_catalog.quote_ident(a.attname), ', ' ORDER BY a.attnum)
+    INTO definition
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+    JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+    WHERE c.oid = pg_catalog.to_regclass(`+quoteLiteral(qualified(view))+`) AND c.relkind = 'v'
+    GROUP BY c.oid;
+  IF definition IS NOT NULL THEN
+    EXECUTE definition;
+  END IF;
+END
+`) + ";\n", err
+}
+
 // readName reads on while a line of a removal ends inside a quoted name:
 // a name may hold newlines, and the statement goes on after them. A quote
 // in a name is written twice, so it leaves the count even.
@@ -70,6 +112,8 @@ const (
 	// is written only removes things. The dump's closing \unrestrict is
 	// written in place of the rest.
 	dropsOnly
+	// removalsFirst is for a dump made with --clean that is loaded whole.
+	removalsFirst
 	// uncheckedKeys adds foreign keys as NOT VALID: in force for rows written
 	// from then on, without checking the rows already there. It is for dumps
 	// with no function bodies or rows in them, where a line that looks like
@@ -89,9 +133,10 @@ func rewriteDump(r io.Reader, w io.Writer, mode int) error {
 	reader := bufio.NewReader(r)
 	restrict := ""
 	inPreamble := true
+	cleans := mode == dropsOnly || mode == removalsFirst
 	for {
 		line, err := reader.ReadString('\n')
-		if err == nil && mode == dropsOnly {
+		if err == nil && cleans {
 			line, err = readName(reader, line)
 		}
 		if line != "" {
@@ -103,7 +148,10 @@ func rewriteDump(r io.Reader, w io.Writer, mode int) error {
 				line = ""
 			case inPreamble && strings.HasPrefix(text, `\restrict `):
 				restrict = strings.TrimPrefix(text, `\restrict `)
-			case inPreamble && preamble(text), mode == dropsOnly && removal(text):
+			case cleans && strings.HasPrefix(text, standIn):
+				line, err = readStandIn(reader, line)
+			case inPreamble && preamble(text), cleans && removal(text):
+			case mode == removalsFirst && !strings.HasPrefix(text, "CREATE ") && !strings.HasPrefix(text, "COPY "):
 			case mode == dropsOnly:
 				if restrict != "" {
 					if _, err := io.WriteString(w, `\unrestrict `+restrict+"\n"); err != nil {
@@ -150,6 +198,9 @@ func keepSearchPath(r io.Reader, w io.Writer) error { return rewriteDump(r, w, r
 // keepDrops copies only the statements at the start of a dump made with
 // --clean that remove what the rest of it would create.
 func keepDrops(r io.Reader, w io.Writer) error { return rewriteDump(r, w, dropsOnly) }
+
+// fixRemovals is fixHeader for a dump made with --clean.
+func fixRemovals(r io.Reader, w io.Writer) error { return rewriteDump(r, w, removalsFirst) }
 
 // uncheckKeys copies a dump of the post-data section, adding its foreign
 // keys without checking the rows already loaded.

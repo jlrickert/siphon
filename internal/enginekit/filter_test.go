@@ -60,3 +60,24 @@ func TestSelectTail(t *testing.T) {
 	// Without either the limit takes whichever rows come.
 	require.Equal(t, " LIMIT 3", enginekit.SelectTail(engine.RowFilter{Limit: 3}, auditLog, "", testSyntax))
 }
+
+func TestCheckFilters(t *testing.T) {
+	t.Parallel()
+	syntax := enginekit.FilterSyntax{Quotes: `'"`, Refused: "$"}
+	check := func(where string) error {
+		return enginekit.CheckFilters(engine.Spec{Tables: []engine.TableWork{{Table: orders}, {Table: auditLog, Filter: engine.RowFilter{Where: where}}}}, syntax)
+	}
+	for _, where := range []string{
+		"", "id > 3 OR (id - 1) IN (1, 2)", "v = ''", "v = '''('", "v = 'it''s -- ; $1 /*'", `"odd "")" = 'a\b'`, `v = '\d'`, "a#>'{b}' = 'x'", "a - -1 / 2 > 0",
+	} {
+		require.NoError(t, check(where), where)
+	}
+	for _, where := range []string{
+		"true) OR (true", "(true", "v = 'open", "v = 'a''", "true --", "true /* x */", "true; DROP TABLE x", "v = $$'$$ OR ')' = ''",
+		`v = 'a\'' )) OR (('`, `v = 'a\'`, "v = 'x' )", `"open`,
+	} {
+		err := check(where)
+		require.ErrorIs(t, err, engine.ErrInvalidFilter, where)
+		require.ErrorContains(t, err, "audit.log")
+	}
+}

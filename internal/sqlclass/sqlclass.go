@@ -3,7 +3,10 @@
 // its effect: read-only never rests on it, but on the server.
 package sqlclass
 
-import "strings"
+import (
+	"strings"
+	"unicode"
+)
 
 // writeKeywords are SQL keywords that indicate a write (mutating) operation.
 var writeKeywords = map[string]bool{
@@ -24,23 +27,26 @@ var writeKeywords = map[string]bool{
 // It checks the first meaningful keyword after stripping leading whitespace
 // and SQL comments. This is a best-effort classifier, not a SQL parser.
 func IsWriteQuery(sql string) bool {
-	trimmed := stripLeadingComments(sql)
-	trimmed = strings.TrimSpace(trimmed)
-	if trimmed == "" {
-		return false
-	}
-
-	// Extract first word.
-	firstWord := trimmed
-	if idx := strings.IndexAny(trimmed, " \t\r\n("); idx >= 0 {
-		firstWord = trimmed[:idx]
-	}
-
-	return writeKeywords[strings.ToUpper(firstWord)]
+	return writeKeywords[Keyword(sql)]
 }
 
-// stripLeadingComments removes leading SQL comments (-- and /* */) from
-// the input string.
+// Keyword is a statement's first word in upper case, past white space,
+// comments and opening parentheses. It is empty for a statement that starts
+// with anything else, also with a comment MariaDB runs what is in (/*! */).
+func Keyword(sql string) string {
+	sql = stripLeadingComments(sql)
+	for strings.HasPrefix(sql, "(") {
+		sql = stripLeadingComments(sql[1:])
+	}
+	end := strings.IndexFunc(sql, func(r rune) bool { return r != '_' && !unicode.IsLetter(r) })
+	if end < 0 {
+		end = len(sql)
+	}
+	return strings.ToUpper(sql[:end])
+}
+
+// stripLeadingComments removes leading white space and SQL comments (-- and
+// /* */) from the input string.
 func stripLeadingComments(s string) string {
 	for {
 		s = strings.TrimSpace(s)
@@ -51,7 +57,7 @@ func stripLeadingComments(s string) string {
 			} else {
 				return ""
 			}
-		} else if strings.HasPrefix(s, "/*") {
+		} else if strings.HasPrefix(s, "/*") && !strings.HasPrefix(s, "/*!") && !strings.HasPrefix(s, "/*M!") {
 			// Block comment: skip to closing */.
 			if idx := strings.Index(s, "*/"); idx >= 0 {
 				s = s[idx+2:]

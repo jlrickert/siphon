@@ -37,11 +37,10 @@ type QueryResult struct {
 
 // Query runs one statement and returns its rows as text.
 //
-// Read-only is the server's doing: the statement runs in a transaction or
-// on a connection that cannot write, so it does not matter what the
-// statement is dressed as. A statement that plainly writes is also turned
-// away before connecting, with an error wrapping ErrReadOnly, which only
-// saves the connection.
+// Read-only is the engine's doing: the statement runs in a transaction or on
+// a connection that cannot write, and one that could leave it is refused with
+// an error wrapping ErrReadOnly. A statement that plainly writes is also
+// turned away before connecting, which only saves the connection.
 func (c *Client) Query(ctx context.Context, req QueryRequest) (*QueryResult, error) {
 	result, err := c.query(ctx, req)
 	return result, opError("query", req.On, err)

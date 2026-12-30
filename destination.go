@@ -167,6 +167,31 @@ func (d *destination) requireTables(spec engine.Spec) error {
 	return nil
 }
 
+// requireWhole refuses to replace a table without some of its partitions or
+// children: they go with it, and what was left out of the move is lost. held
+// is what the source holds; what only the destination has is replaced with
+// the table it is part of.
+func (d *destination) requireWhole(spec engine.Spec, held *engine.Inventory) error {
+	moved := map[engine.Object]bool{}
+	for _, work := range spec.Tables {
+		moved[work.Table.Object] = true
+	}
+	left := map[engine.Object]bool{}
+	for _, table := range held.Tables {
+		left[table.Object] = !moved[table.Object]
+	}
+	for _, table := range d.inventory.Tables {
+		if !left[table.Object] {
+			continue
+		}
+		if at := slices.IndexFunc(table.Parents, func(parent engine.Object) bool { return moved[parent] }); at >= 0 {
+			return fmt.Errorf("%w: %s is left out, but at %s it is part of %s, which is replaced; leave that out too, or move only rows",
+				ErrInvalidRequest, table.Object, d.target.Label(), table.Parents[at])
+		}
+	}
+	return nil
+}
+
 // databaseName names t's database in messages.
 func databaseName(t engine.Target) string {
 	if t.Database != "" {
