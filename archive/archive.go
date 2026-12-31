@@ -8,10 +8,12 @@
 // that did not finish, and is not a backup.
 //
 // A unit file can be larger than memory, and the runtime reads a file only
-// whole, so unit files are read as streams through rt.HostPath and the os
-// package: an exception to the rule that all I/O goes through the runtime.
-// Everything else (the manifest, making directories, writing units) goes
-// through it.
+// whole, so unit files are read as streams: through the runtime's file system
+// if it is an Opener, and otherwise through rt.HostPath and the os package,
+// an exception to the rule that all I/O goes through the runtime. Everything
+// else (the manifest, making directories, writing units) goes through it.
+// So a caller whose file system changes what it writes, by encrypting it say,
+// makes it an Opener too.
 //
 // Things to keep true:
 //
@@ -443,13 +445,22 @@ func (w *UnitWriter) Close() error {
 // Entry returns the unit's manifest entry. It is complete after Close.
 func (w *UnitWriter) Entry() Unit { return w.entry }
 
+// Opener is a runtime's file system that can also read a file as a stream.
+// Unit files are read through it where there is one.
+type Opener interface {
+	// Open opens the file at path, which is absolute, on the host, and leads
+	// through no link.
+	Open(path string) (io.ReadCloser, error)
+}
+
 // openFile opens a unit file of the backup in dir for reading, refusing one
 // that is not a regular file inside the backup's directory once links are
 // followed.
 //
 // The runtime can only read a file whole, and a unit may be larger than
-// memory, so this opens the file's host path with the os package.
-func openFile(rt *toolkit.Runtime, dir, file string) (*os.File, error) {
+// memory, so this opens the file's host path: with the runtime's file system
+// if that is an Opener, and otherwise with the os package.
+func openFile(rt *toolkit.Runtime, dir, file string) (io.ReadCloser, error) {
 	if !unitPath(file) {
 		return nil, fmt.Errorf("%w: unit file %q is not in the backup's %s directory", ErrCorrupt, file, UnitsDir)
 	}
@@ -476,6 +487,9 @@ func openFile(rt *toolkit.Runtime, dir, file string) (*os.File, error) {
 	}
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("%w: unit file %s is not a regular file", ErrCorrupt, file)
+	}
+	if fsys, ok := rt.FS().(Opener); ok {
+		return fsys.Open(real)
 	}
 	return os.Open(real)
 }
