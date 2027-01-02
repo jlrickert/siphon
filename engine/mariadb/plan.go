@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -123,28 +124,76 @@ func (planner) Loader(dst engine.ToolAccess) (*engine.Loader, error) {
 	if err != nil {
 		return nil, err
 	}
-	args = append(args, "--binary-mode", "--local-infile=0", "--comments", "--max-allowed-packet=1G", "--", dst.Database)
-	loader.Call = engine.ToolCall{Tool: LoadTool, Aliases: loadAliases, Args: args}
+	args = append(args, "--binary-mode", "--local-infile=0", "--comments", "--max-allowed-packet=1G")
+	call := func(more ...string) engine.ToolCall {
+		return engine.ToolCall{Tool: LoadTool, Aliases: loadAliases, Args: append(slices.Clone(args), more...)}
+	}
+	loader.Call = call("--", dst.Database)
+	// A connection that is lost is not made again: the new one would not have
+	// the settings the dump began with.
+	onward := call("--force", "--skip-reconnect", "--", dst.Database)
+	loader.Onward, loader.Refused = &onward, refused
 	return loader, nil
 }
 
-// ReduceError keeps the client's error lines and drops the statement it
-// quotes before them, which may hold rows.
+var (
+	// errorStart begins an error of the client or of the server.
+	errorStart = regexp.MustCompile(`^ERROR\b.*?: `)
+	// serverErrorStart is the server's, with its number and state, which the
+	// text of a statement does not have.
+	serverErrorStart = regexp.MustCompile(`^ERROR \d+ \(\w{5}\)`)
+	// madeObject finds what a statement makes or drops, in its first lines. A
+	// view's or trigger's may be in pieces, in versioned comments, and a
+	// trigger's is as it was typed, its name not always quoted.
+	madeObject = regexp.MustCompile("^(?:/\\*!\\d+ +)?(?:CREATE|DROP)\\b[^;]*?\\b(PROCEDURE|FUNCTION|PACKAGE BODY|PACKAGE|TRIGGER|EVENT|VIEW) +(?:IF EXISTS +)?(?:" + objectName + "\\.)?(" + objectName + ")")
+)
+
+const objectName = "(?:`(?:[^`]|``)+`|\"(?:[^\"]|\"\")+\"|[\\w$]+)"
+
+// quoteRule is the line the client puts before and after a statement it
+// quotes.
+const quoteRule = "--------------"
+
+// refused reports whether the client said of any statement that it failed.
+func refused(stderr string) bool {
+	for line := range strings.SplitSeq(stderr, "\n") {
+		if errorStart.MatchString(line) || serverErrorStart.MatchString(line) {
+			return true
+		}
+	}
+	return false
+}
+
+// ReduceError keeps the client's errors and drops the statement it quotes
+// before each, which may hold rows. Of a statement that makes a routine, a
+// trigger, an event or a view it keeps the name.
 func (planner) ReduceError(stderr string) string {
 	var kept []string
+	var quote strings.Builder
+	quoting, inError := false, false
 	for line := range strings.SplitSeq(stderr, "\n") {
 		line = strings.TrimSpace(line)
-		if len(kept) > 0 || strings.HasPrefix(line, "ERROR ") {
-			if line != "" {
-				kept = append(kept, line)
+		switch {
+		case serverErrorStart.MatchString(line), !quoting && errorStart.MatchString(line):
+			if m := madeObject.FindStringSubmatch(quote.String()); m != nil {
+				line = strings.ToLower(m[1]) + " " + unquoteIdent(m[2]) + ": " + line
 			}
+			kept = append(kept, line)
+			quote.Reset()
+			quoting, inError = false, true
+		case line == quoteRule:
+			quoting, inError = !quoting, false
+		case quoting:
+			quote.WriteString(line + "\n")
+		case inError && line != "":
+			kept[len(kept)-1] += " " + line
 		}
 	}
 	if len(kept) == 0 {
 		// Not the client's usual form; better its two ends than nothing.
 		return enginekit.Excerpt(stderr)
 	}
-	return strings.Join(kept, " ")
+	return strings.Join(kept, "; ")
 }
 
 // plan is the making of one dump plan.

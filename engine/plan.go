@@ -94,6 +94,16 @@ const (
 	CoverAll CoverKind = "all"
 )
 
+// Separate reports whether what a step of this kind makes are things of their
+// own, which the rest of a move does without when one of them fails.
+func (k CoverKind) Separate() bool {
+	switch k {
+	case CoverTriggers, CoverViews, CoverRoutines, CoverEvents:
+		return true
+	}
+	return false
+}
+
 // ToolCall is a client program and how it is run. Where the program is found
 // is decided when the plan runs.
 type ToolCall struct {
@@ -121,6 +131,13 @@ type Loader struct {
 	// Files are as DumpPlan.Files.
 	Files   map[string]string
 	Notices []Notice
+	// Onward, when set, loads a step of views, routines, events or triggers in
+	// place of Call. It carries on after a statement the server refuses, so
+	// that one of them that cannot be made does not take the others with it.
+	// Such a program ends as if nothing were wrong: Refused tells from its error
+	// output that something was.
+	Onward  *ToolCall
+	Refused func(stderr string) bool
 	// Restrict has the command take nothing but SQL from what goes through it,
 	// for a program that obeys commands of its own too. What a backup holds
 	// goes through it, as somebody else may have written that. It is nil where

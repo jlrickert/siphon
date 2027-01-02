@@ -92,7 +92,7 @@ type Planner interface {
 	// Dump plans reading spec from the source that src reaches.
 	Dump(spec Spec, facts Facts, src ToolAccess) (*DumpPlan, error)
 	// Loader plans the command that loads a dump into the destination that
-	// dst reaches. One command serves every step.
+	// dst reaches. One command serves every step, but for Loader.Onward.
 	Loader(dst ToolAccess) (*Loader, error)
 	// ReduceError shortens a tool's error output to what a person needs. The
 	// MariaDB client quotes the statement that failed, rows included.

@@ -13,6 +13,7 @@ package proc
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -36,12 +37,20 @@ const waitDelay = 2 * time.Second
 // ErrToolNotFound is returned when a client program is not installed.
 var ErrToolNotFound = errors.New("client tool not found")
 
+// ErrRefused is the failure of a program that carried on past errors and did
+// all it could of the rest.
+var ErrRefused = errors.New("part of it was refused")
+
 // Command is a program to run. Path is its executable; Env holds what it
 // needs beyond the environment siphon runs in.
 type Command struct {
 	Path string
 	Args []string
 	Env  []string
+	// Refused is set for a program that ends as if nothing were wrong after
+	// errors, and tells from its error output that there were: as the sink of
+	// a pipe it then fails with ErrRefused.
+	Refused func(stderr string) bool
 }
 
 // Name is the program's base name, for messages.
@@ -165,7 +174,9 @@ func Run(ctx context.Context, rt *toolkit.Runtime, p Pipe) (int64, error) {
 	var sinkErr tailBuffer
 	if p.Sink != nil {
 		sink = command(ctx, rt, *p.Sink)
-		sink.Stderr = &sinkErr
+		if sink.Stderr = &sinkErr; p.Sink.Refused != nil {
+			sinkErr.limit = onwardLimit
+		}
 		var err error
 		if sinkIn, err = sink.StdinPipe(); err != nil {
 			return 0, err
@@ -206,6 +217,9 @@ func Run(ctx context.Context, rt *toolkit.Runtime, p Pipe) (int64, error) {
 	}
 	if waitErr != nil {
 		return counter.n, describe(*p.Sink, waitErr, &sinkErr)
+	}
+	if p.Sink.Refused != nil && p.Sink.Refused(sinkErr.String()) {
+		return counter.n, describe(*p.Sink, ErrRefused, &sinkErr)
 	}
 	return counter.n, nil
 }
@@ -354,22 +368,29 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 // error output into it from one goroutine and reads it only after Wait.
 type tailBuffer struct {
 	buf []byte
+	// limit is how much is kept; zero is tailLimit.
+	limit int
 }
 
-const tailLimit = 4 << 10
+const (
+	tailLimit = 4 << 10
+	// onwardLimit is for a program that carries on after an error: it says
+	// one thing after another, and all of them matter.
+	onwardLimit = 1 << 20
+)
 
 func (t *tailBuffer) Write(p []byte) (int, error) {
 	t.buf = append(t.buf, p...)
-	if len(t.buf) > 2*tailLimit {
-		t.buf = append(t.buf[:0], t.buf[len(t.buf)-tailLimit:]...)
+	if limit := cmp.Or(t.limit, tailLimit); len(t.buf) > 2*limit {
+		t.buf = append(t.buf[:0], t.buf[len(t.buf)-limit:]...)
 	}
 	return len(p), nil
 }
 
 func (t *tailBuffer) String() string {
 	b := t.buf
-	if len(b) > tailLimit {
-		b = b[len(b)-tailLimit:]
+	if limit := cmp.Or(t.limit, tailLimit); len(b) > limit {
+		b = b[len(b)-limit:]
 	}
 	return string(bytes.TrimSpace(b))
 }

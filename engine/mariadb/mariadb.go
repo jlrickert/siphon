@@ -24,6 +24,10 @@
 //     are written only with --add-drop-table. A snapshot of triggers, routines
 //     or events without tables names only the tables of its triggers: naming
 //     none dumps every table, and with --triggers every table's triggers.
+//   - Triggers, routines, events and views load with the client's --force, so
+//     that one the server refuses does not take the others with it. The client
+//     then exits with 0 whatever happened: only its error output says so
+//     (Loader.Refused).
 //   - The first chunk of a split table loads before its others: a server that
 //     finds a table empty loads it in bulk under a table lock, and chunks that
 //     all find it empty deadlock.
@@ -150,6 +154,15 @@ func driverConfig(link engine.Link, database string) *mysql.Config {
 // quoteIdent quotes a name as MariaDB writes it.
 func quoteIdent(name string) string {
 	return "`" + strings.ReplaceAll(name, "`", "``") + "`"
+}
+
+// unquoteIdent reads a name as the server quotes it.
+func unquoteIdent(name string) string {
+	if len(name) < 2 || name[0] != '`' && name[0] != '"' {
+		return name
+	}
+	quote := name[:1]
+	return strings.ReplaceAll(name[1:len(name)-1], quote+quote, quote)
 }
 
 // quoteString writes a string literal that reads the same whatever the

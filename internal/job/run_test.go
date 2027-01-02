@@ -12,6 +12,7 @@ import (
 	"github.com/jlrickert/cli-toolkit/clock"
 	"github.com/jlrickert/cli-toolkit/sandbox"
 	"github.com/jlrickert/siphon/engine"
+	"github.com/jlrickert/siphon/internal/proc"
 	"github.com/stretchr/testify/require"
 )
 
@@ -149,6 +150,42 @@ func TestRun_StepsForAWholeKindDoNotSkipEachOther(t *testing.T) {
 // A step that covers the whole selection is one every later step builds on:
 // rows loaded after the tables could not be replaced would be added to the
 // old ones.
+// A step of things of their own is loaded by the program that carries on, which
+// ends as if nothing were wrong. The step fails, and nothing else does.
+func TestRun_PartOfAStepRefused(t *testing.T) {
+	t.Parallel()
+	sb := sandbox.NewSandbox(t, nil)
+	sh := func(script string) engine.ToolCall {
+		return engine.ToolCall{Tool: "load", Args: []string{"-c", script}}
+	}
+	dir := t.TempDir()
+	onward := sh("tee -a " + filepath.Join(dir, "got") + " >/dev/null; echo 'ERROR: p' >&2")
+	steps := []engine.Step{
+		shStep("schema", table("a"), "echo a"),
+		shStep("routines", engine.Coverage{Kind: engine.CoverRoutines}, "echo r"),
+		shStep("data", table("b"), "echo b"),
+	}
+	steps[1].Cleanup = "cleaned"
+	result, err := Run(context.Background(), sb.Runtime(), Options{
+		Steps: steps, Jobs: 1, Source: Dumps{Paths: shPaths}, ReduceError: reduce,
+		Sink: Load{
+			Call: sh("cat >/dev/null"), Path: "/bin/sh", Onward: &onward,
+			Refused: func(stderr string) bool { return strings.HasPrefix(stderr, "ERROR") },
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, map[string]engine.Status{
+		"schema a": engine.StatusDone, "routines": engine.StatusFailed, "data b": engine.StatusDone,
+	}, statuses(result))
+	require.ErrorIs(t, result.Steps[1].Err, proc.ErrRefused)
+	require.EqualError(t, result.Steps[1].Err, "sh: part of it was refused: tool said: ERROR: p "+
+		"(and cleaning up after it: sh: part of it was refused: tool said: ERROR: p)")
+	require.Error(t, result.Err())
+	got, err := os.ReadFile(filepath.Join(dir, "got"))
+	require.NoError(t, err)
+	require.Equal(t, "r\ncleaned", string(got), "what it leaves is cleaned up")
+}
+
 func TestRun_NothingFollowsAFailureOfTheWholeSelection(t *testing.T) {
 	t.Parallel()
 	all := engine.Coverage{Kind: engine.CoverAll}

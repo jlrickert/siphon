@@ -36,10 +36,19 @@ type Load struct {
 	Call engine.ToolCall
 	// Path is the load program's executable.
 	Path string
+	// Onward and Refused are the loader's (engine.Loader), run by the same
+	// executable.
+	Onward  *engine.ToolCall
+	Refused func(stderr string) bool
 }
 
 // Output returns the load command.
 func (l Load) Output(_ context.Context, u Unit) (Output, error) {
+	if l.Onward != nil && u.Step.Covers.Kind.Separate() {
+		command := proc.Prepare(*l.Onward, l.Path, u.Files)
+		command.Refused = l.Refused
+		return Output{Command: &command}, nil
+	}
 	command := proc.Prepare(l.Call, l.Path, u.Files)
 	return Output{Command: &command}, nil
 }

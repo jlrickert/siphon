@@ -112,7 +112,10 @@ func (d *destination) pending() []Action {
 
 // sink is where a plan's steps load into the database.
 func (d *destination) sink() job.Load {
-	return job.Load{Call: d.loader.Call, Path: d.tools.paths[d.loader.Call.Tool]}
+	return job.Load{
+		Call: d.loader.Call, Path: d.tools.paths[d.loader.Call.Tool],
+		Onward: d.loader.Onward, Refused: d.loader.Refused,
+	}
 }
 
 // create makes the database when it is missing, like the database like

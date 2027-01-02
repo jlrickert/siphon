@@ -474,6 +474,39 @@ func TestReduceError(t *testing.T) {
 	require.Empty(t, p.ReduceError(""))
 	long := strings.Repeat("x", 2000)
 	require.Less(t, len(p.ReduceError(long)), 1000)
+
+	// What a client that carries on says: each thing by its name, and nothing
+	// of its code.
+	many := "--------------\nCREATE PROCEDURE `we``ird x`()\nBEGIN\n  SELECT 'secret';\nERROR 5: not an error\nEND\n--------------\n\n" +
+		"ERROR 1064 (42000) at line 8: You have an error near 'offset INT;\nEND' at line 3\n" +
+		"--------------\n/*!50003 CREATE*/ /*!50003 TRIGGER `ai` AFTER INSERT ON `t` FOR EACH ROW SET @a = 'secret' */\n--------------\n\n" +
+		"ERROR 1419 (HY000) at line 19: You do not have the SUPER privilege\n" +
+		"--------------\nCREATE TRIGGER shop.ai BEFORE INSERT ON t FOR EACH ROW SET @a = 'secret'\n--------------\n\n" +
+		"ERROR 1419 (HY000) at line 20: You do not have the SUPER privilege\n" +
+		"--------------\n/*!50001 CREATE ALGORITHM=UNDEFINED */\n/*!50013 SQL SECURITY DEFINER */\n/*!50001 VIEW `big` AS select 'secret' */\n--------------\n\n" +
+		"ERROR 1305 (42000) at line 30: FUNCTION f does not exist\n" +
+		"--------------\nCREATE PROCEDURE \"ansi\"()\nSELECT 'secret'\n--------------\n\nERROR 1227 (42000) at line 40: Access denied\n"
+	require.Equal(t, "procedure we`ird x: ERROR 1064 (42000) at line 8: You have an error near 'offset INT; END' at line 3; "+
+		"trigger ai: ERROR 1419 (HY000) at line 19: You do not have the SUPER privilege; "+
+		"trigger ai: ERROR 1419 (HY000) at line 20: You do not have the SUPER privilege; "+
+		"view big: ERROR 1305 (42000) at line 30: FUNCTION f does not exist; "+
+		"procedure ansi: ERROR 1227 (42000) at line 40: Access denied", p.ReduceError(many))
+	require.True(t, refused(many))
+	require.True(t, refused("ERROR: ASCII '\\0' appeared in the statement\n"))
+	require.False(t, refused("mysql: Deprecated program name. It will be removed in a future release\n"))
+	require.False(t, refused(""))
+	// What is left of a statement too long to keep does not hide the error.
+	require.Equal(t, "ERROR 1064 (42000) at line 8: near 'x'", p.ReduceError("  SELECT 'secret';\nEND\n--------------\n\nERROR 1064 (42000) at line 8: near 'x'\n"))
+}
+
+func TestLoader_Onward(t *testing.T) {
+	t.Parallel()
+	loader, err := planner{}.Loader(engine.ToolAccess{Host: "db", Database: "shop"})
+	require.NoError(t, err)
+	require.NotContains(t, loader.Call.Args, "--force")
+	require.Contains(t, loader.Onward.Args, "--force")
+	require.Contains(t, loader.Onward.Args, "--skip-reconnect")
+	require.Equal(t, loader.Call.Args[len(loader.Call.Args)-2:], loader.Onward.Args[len(loader.Onward.Args)-2:])
 }
 
 func TestDropStandIns(t *testing.T) {

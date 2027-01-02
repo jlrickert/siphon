@@ -12,6 +12,8 @@
 //   - A failed step takes with it whatever builds on it, also when the run
 //     goes on (ContinueOnError): later steps of the same table, and every
 //     later step when it covered the whole selection (engine.CoverAll).
+//   - A step of which only part was refused (engine.Loader.Onward) is failed,
+//     and stops nothing: the rest of the move does without what is missing.
 //   - A step's Cleanup is sent whenever the step did not finish, also after
 //     the caller stopped the run.
 //   - A plan's files are written just before its first step, 0600 in a new
@@ -120,7 +122,8 @@ type Options struct {
 	// ContinueOnError carries on with the steps that can still succeed
 	// after one fails: later steps covering the same table are skipped, and
 	// every later step when the one that failed covers the whole selection.
-	// Without it the first failure stops the run.
+	// Without it the first failure stops the run, unless only part of a step
+	// was refused.
 	ContinueOnError bool
 	// ReduceError shortens a program's error output before it is reported
 	// (engine.Planner.ReduceError). Nil keeps it as it is.
@@ -180,7 +183,7 @@ func Run(ctx context.Context, rt *toolkit.Runtime, opts Options) (*Result, error
 			func(i int) { r.finish(i, engine.StatusSkipped, 0, 0, ErrEarlierFailed) })
 
 		for _, i := range runnable {
-			if r.result.Steps[i].Status == engine.StatusFailed {
+			if r.result.Steps[i].Status == engine.StatusFailed && !errors.Is(r.result.Steps[i].Err, proc.ErrRefused) {
 				r.noteFailed(opts.Steps[i].Covers)
 				stopped = !opts.ContinueOnError
 			}
@@ -295,6 +298,7 @@ func (r *run) runStep(ctx context.Context, i int) error {
 		}
 		return err
 	}()
+	r.reduce(err)
 	if err != nil {
 		err = r.cleanup(ctx, step, output, err)
 	}
@@ -307,15 +311,22 @@ func (r *run) runStep(ctx context.Context, i int) error {
 		return err
 	}
 	if err != nil {
-		var toolErr *proc.ToolError
-		if errors.As(err, &toolErr) && r.opts.ReduceError != nil {
-			toolErr.Stderr = r.opts.ReduceError(toolErr.Stderr)
-		}
 		r.finish(i, engine.StatusFailed, written, elapsed, err)
+		if errors.Is(err, proc.ErrRefused) {
+			return nil
+		}
 		return err
 	}
 	r.finish(i, engine.StatusDone, written, elapsed, nil)
 	return nil
+}
+
+// reduce shortens what a program said in err, before anything quotes it.
+func (r *run) reduce(err error) {
+	var toolErr *proc.ToolError
+	if errors.As(err, &toolErr) && r.opts.ReduceError != nil {
+		toolErr.Stderr = r.opts.ReduceError(toolErr.Stderr)
+	}
 }
 
 // cleanup sends a step's Cleanup to the program it was loading into, when
@@ -328,6 +339,7 @@ func (r *run) cleanup(ctx context.Context, step engine.Step, output Output, caus
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
 	if _, err := proc.Run(ctx, r.rt, proc.Pipe{Prologue: step.Cleanup, Sink: output.Command}); err != nil {
+		r.reduce(err)
 		return fmt.Errorf("%w (and cleaning up after it: %v)", cause, err)
 	}
 	return cause
