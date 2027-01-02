@@ -116,6 +116,8 @@ type call struct {
 	client   *siphon.Client
 	// backups is the backup directory.
 	backups string
+	// identity is the file the request names for its private key.
+	identity string
 }
 
 // begin reads the configuration for a call.
@@ -128,13 +130,20 @@ func (o *Ops) begin() (*call, error) {
 	if o.opts.Interactive {
 		options = append(options, connect.Interactive)
 	}
-	client, err := siphon.New(siphon.Options{
-		Runtime: o.rt, Engines: o.opts.Engines, Connector: connect.Direct(o.rt, options...), LookPath: o.opts.LookPath,
+	c := &call{o: o, cfg: cfg, resolver: o.cfg.Resolver(cfg), backups: o.cfg.BackupRoot(cfg)}
+	c.client, err = siphon.New(siphon.Options{
+		Runtime: o.rt, Engines: o.opts.Engines, Connector: connect.Direct(o.rt, options...), LookPath: o.opts.LookPath, Identities: c.identities,
 	})
-	if err != nil {
-		return nil, err
+	return c, err
+}
+
+// beginReading is begin for what reads a backup, with the key the request gives.
+func (o *Ops) beginReading(key Unlock) (*call, error) {
+	c, err := o.begin()
+	if err == nil {
+		c.identity = key.Identity
 	}
-	return &call{o: o, cfg: cfg, resolver: o.cfg.Resolver(cfg), client: client, backups: o.cfg.BackupRoot(cfg)}, nil
+	return c, err
 }
 
 // engine returns the engine of kind k.

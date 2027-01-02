@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	"filippo.io/age"
 	"github.com/jlrickert/cli-toolkit/sandbox"
 	"github.com/jlrickert/siphon"
 	"github.com/jlrickert/siphon/archive"
@@ -768,4 +769,42 @@ func TestTransfer_RecoveryBackupOfATableAViewReplaces(t *testing.T) {
 	result, err := job.Run(ctx, nil)
 	require.NoError(t, err)
 	require.Equal(t, []engine.Object{{Name: "order_totals"}}, result.Recovery.Manifest.Tables)
+}
+
+func TestBackup_Encrypted(t *testing.T) {
+	t.Parallel()
+	id, err := age.GenerateHybridIdentity()
+	require.NoError(t, err)
+	older, err := age.GenerateX25519Identity() //nolint:staticcheck // the older kind is accepted
+	require.NoError(t, err)
+	asked := 0
+	var keys []age.Identity
+	s := newStack(t, func(o *siphon.Options) {
+		o.Identities = func(context.Context) ([]age.Identity, error) { asked++; return keys, nil }
+	})
+	s.server.Put("shop", fakeengine.Shop())
+	ctx := context.Background()
+
+	s.backup(t, siphon.BackupRequest{From: s.target("dev", "shop"), Dir: "/backups/plain"})
+	s.backup(t, siphon.BackupRequest{From: s.target("dev", "shop"), Dir: "/backups/locked", EncryptFor: []age.Recipient{id.Recipient()}})
+	_, err = s.client.VerifyBackup(ctx, "/backups/plain")
+	require.NoError(t, err)
+	require.Zero(t, asked, "nothing so far needed a private key")
+
+	// Refused before anything is connected to, and said to be locked, not corrupt.
+	for range 2 {
+		_, err = s.client.PrepareRestore(ctx, siphon.RestoreRequest{Dir: "/backups/locked", To: unreachable("x")})
+		if keys == nil {
+			require.ErrorIs(t, err, siphon.ErrNeedsKey)
+		} else {
+			require.ErrorIs(t, err, siphon.ErrWrongKey)
+		}
+		require.NotErrorIs(t, err, siphon.ErrCorrupt)
+		keys = []age.Identity{older}
+	}
+	both := []age.Recipient{id.Recipient(), older.Recipient()}
+	_, err = s.client.PrepareBackup(ctx, siphon.BackupRequest{From: unreachable("x"), Dir: "/backups/both", EncryptFor: both})
+	require.ErrorIs(t, err, siphon.ErrInvalidRequest)
+	_, err = s.client.PrepareTransfer(ctx, siphon.TransferRequest{From: unreachable("x"), To: siphon.ToDatabase{Target: unreachable("y")}, RecoveryDir: "/r", EncryptFor: both})
+	require.ErrorIs(t, err, siphon.ErrInvalidRequest)
 }

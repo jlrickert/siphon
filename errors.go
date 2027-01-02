@@ -71,6 +71,10 @@ var (
 	ErrNotBackup = archive.ErrNotBackup
 	// ErrCorrupt: a backup's files do not match its manifest.
 	ErrCorrupt = archive.ErrCorrupt
+	// ErrNeedsKey: a backup is encrypted, and the client has no private key.
+	ErrNeedsKey = archive.ErrNeedsKey
+	// ErrWrongKey: a backup is encrypted for other keys than the client has.
+	ErrWrongKey = archive.ErrWrongKey
 	// ErrToolNotFound: a client program is not installed.
 	ErrToolNotFound = proc.ErrToolNotFound
 )

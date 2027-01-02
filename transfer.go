@@ -10,6 +10,7 @@ import (
 	"slices"
 	"time"
 
+	"filippo.io/age"
 	"github.com/jlrickert/siphon/archive"
 	"github.com/jlrickert/siphon/engine"
 	"github.com/jlrickert/siphon/internal/job"
@@ -75,6 +76,9 @@ type TransferRequest struct {
 	// looked at, when there is nothing to lose: the destination holds none
 	// of them, it is missing, it is a dump file, or rows are only appended.
 	RecoveryDir string
+	// EncryptFor are the public keys that backup is encrypted for, as
+	// BackupRequest.EncryptFor. What moves is not encrypted.
+	EncryptFor []age.Recipient
 	// Guard, when set, may refuse what the selection came to.
 	Guard Guard
 }
@@ -269,6 +273,9 @@ func (c *Client) checkTransfer(req *TransferRequest) (engine.Engine, error) {
 		return nil, err
 	}
 	req.From = from
+	if err := checkRecipients(req.EncryptFor); err != nil {
+		return nil, err
+	}
 	if err := checkJobs(req.Jobs); err != nil {
 		return nil, err
 	}

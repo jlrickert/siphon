@@ -32,13 +32,17 @@ func plan(out io.Writer, r ops.Report) error {
 	return t.Flush()
 }
 
-func backupListText(out, _ io.Writer, r *ops.BackupListResult, _ error) error {
+func backupListText(out, errOut io.Writer, r *ops.BackupListResult, _ error) error {
 	if len(r.Backups) == 0 {
 		_, err := fmt.Fprintf(out, "No backups in %s.\n", r.Dir)
 		return err
 	}
 	t := newTable(out, "NAME", "CREATED", "ENGINE", "SOURCE", "DATABASE", "TABLES", "SIZE", "KIND")
 	for _, b := range r.Backups {
+		if b.State != "" {
+			t.row(b.Name, "", "", "", "", "", "", b.State)
+			continue
+		}
 		var kind []string
 		if b.Snapshot {
 			kind = append(kind, "snapshot")
@@ -46,9 +50,20 @@ func backupListText(out, _ io.Writer, r *ops.BackupListResult, _ error) error {
 		if b.Partial {
 			kind = append(kind, "partial")
 		}
+		if b.Encrypted {
+			kind = append(kind, "encrypted")
+		}
 		t.row(b.Name, b.CreatedAt.Local().Format(time.DateTime), b.Engine, b.Source, b.Database, b.Tables, sizeOf(b.Size), strings.Join(kind, ","))
 	}
-	return t.Flush()
+	if err := t.Flush(); err != nil {
+		return err
+	}
+	for _, b := range r.Backups {
+		if b.State != "" {
+			_, _ = fmt.Fprintf(errOut, "%s: %s\n", b.State, b.Problem)
+		}
+	}
+	return nil
 }
 
 // sizeOf writes a size in binary units.

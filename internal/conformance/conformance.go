@@ -31,7 +31,8 @@ import (
 
 // Harness is an engine under the suite.
 type Harness struct {
-	// Client runs the cases; it has Engine among its engines.
+	// Client runs the cases; it has Engine among its engines, and Identities
+	// for its private keys.
 	Client *siphon.Client
 	Engine engine.Engine
 	// Seeded returns a new database that holds the shop, under a name no
@@ -83,6 +84,7 @@ func Run(t *testing.T, h Harness) {
 		{"refusals", (*suite).refusals, true},
 		{"what the engine cannot do is refused before connecting", (*suite).capabilities, true},
 		{"backup and restore, whole", (*suite).backupRoundTrip, true},
+		{"an encrypted backup", (*suite).encryptedBackup, true},
 		{"restore some tables, and a partial backup", (*suite).partialRestore, true},
 		{"a snapshot backup is restored whole", (*suite).snapshotBackup, caps.Snapshot},
 		{"a tampered backup is refused before connecting", (*suite).tamperedBackup, true},

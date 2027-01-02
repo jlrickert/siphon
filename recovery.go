@@ -44,7 +44,7 @@ func (j *Job) prepareRecovery(ctx context.Context) error {
 	}
 	// The connections are the transfer's to close, so the backup's own scope
 	// stays empty.
-	req := BackupRequest{Dir: j.req.RecoveryDir, Jobs: j.req.Jobs, Compression: archive.Zstd}
+	req := BackupRequest{Dir: j.req.RecoveryDir, Jobs: j.req.Jobs, Compression: archive.Zstd, EncryptFor: j.req.EncryptFor}
 	if j.recovery, err = j.c.newBackupJob(ctx, &scope.Scope{}, src, req); err != nil {
 		return err
 	}

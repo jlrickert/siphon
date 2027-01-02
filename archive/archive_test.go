@@ -3,14 +3,11 @@ package archive
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
-	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -119,101 +116,6 @@ func TestManifestForm(t *testing.T) {
 	require.Equal(t, os.FileMode(0o700), info.Mode().Perm())
 }
 
-// maskedFS keeps files in another form than they are written and read in, as
-// one that encrypts them does.
-type maskedFS struct {
-	toolkit.FileSystem
-	opened atomic.Int32
-}
-
-func mask(p []byte) []byte {
-	out := make([]byte, len(p))
-	for i, b := range p {
-		out[i] = b ^ 0x5a
-	}
-	return out
-}
-
-type maskedReader struct{ io.ReadCloser }
-
-func (r maskedReader) Read(p []byte) (int, error) {
-	n, err := r.ReadCloser.Read(p)
-	copy(p, mask(p[:n]))
-	return n, err
-}
-
-type maskedWriter struct{ io.WriteCloser }
-
-func (w maskedWriter) Write(p []byte) (int, error) { return w.WriteCloser.Write(mask(p)) }
-
-func (f *maskedFS) Open(path string) (io.ReadCloser, error) {
-	f.opened.Add(1)
-	file, err := os.Open(path)
-	return maskedReader{file}, err
-}
-
-func (f *maskedFS) OpenFile(path string, flag int, perm os.FileMode) (io.WriteCloser, error) {
-	w, err := f.FileSystem.OpenFile(path, flag, perm)
-	return maskedWriter{w}, err
-}
-
-func (f *maskedFS) ReadFile(path string) ([]byte, error) {
-	data, err := f.FileSystem.ReadFile(path)
-	return mask(data), err
-}
-
-func (f *maskedFS) AtomicWriteFile(path string, data []byte, perm os.FileMode) error {
-	return f.FileSystem.AtomicWriteFile(path, mask(data), perm)
-}
-
-// A file system that is an Opener is what every file is written and read
-// through, and the same is refused.
-func TestOpener(t *testing.T) {
-	t.Parallel()
-	for _, compression := range []Compression{Zstd, Gzip, None} {
-		t.Run(string(compression), func(t *testing.T) {
-			t.Parallel()
-			fsys := &maskedFS{FileSystem: sandbox.NewSandbox(t, nil).Runtime().FS()}
-			rt, err := toolkit.NewTestRuntime(fsys.GetJail(), "/home/testuser", "testuser", toolkit.WithRuntimeFileSystem(fsys))
-			require.NoError(t, err)
-			writeBackup(t, rt, "b", compression, time.Now())
-
-			// On the disk they are in the other form.
-			host, err := rt.HostPath("b")
-			require.NoError(t, err)
-			stored, err := os.ReadFile(filepath.Join(host, ManifestName))
-			require.NoError(t, err)
-			require.False(t, json.Valid(stored))
-			require.True(t, json.Valid(mask(stored)))
-
-			m, err := ReadManifest(rt, "b")
-			require.NoError(t, err)
-			require.NoError(t, Verify(t.Context(), rt, "b", m))
-			var out bytes.Buffer
-			_, err = Extract(t.Context(), rt, "b", m, &out)
-			require.NoError(t, err)
-			require.Equal(t, units[0].content+units[1].content+units[2].content, out.String())
-			require.EqualValues(t, 2*len(units), fsys.opened.Load())
-
-			file := filepath.Join(host, m.Units[0].File)
-			stored, err = os.ReadFile(file)
-			require.NoError(t, err)
-			require.Equal(t, m.Units[0].SHA256, fmt.Sprintf("%x", sha256.Sum256(mask(stored))))
-			stored[len(stored)-1] ^= 0xff
-			require.NoError(t, os.WriteFile(file, stored, 0o600))
-			require.ErrorContains(t, Verify(t.Context(), rt, "b", m), m.Units[0].File+": checksum does not match")
-
-			elsewhere := filepath.Join(filepath.Dir(host), "elsewhere")
-			require.NoError(t, os.Rename(file, elsewhere))
-			require.NoError(t, os.Symlink(elsewhere, file))
-			opened := fsys.opened.Load()
-			_, err = OpenUnit(rt, "b", m, m.Units[0])
-			require.ErrorContains(t, err, "leads out of the backup")
-			require.Equal(t, opened, fsys.opened.Load(), "it is not opened")
-		})
-	}
-}
-
 func TestVerifyFindsDamage(t *testing.T) {
 	t.Parallel()
 	sb := sandbox.NewSandbox(t, nil)
@@ -320,7 +222,7 @@ func TestList(t *testing.T) {
 	sb := sandbox.NewSandbox(t, nil)
 	rt := sb.Runtime()
 
-	entries, err := List(rt, "repo")
+	entries, err := List(rt, "repo", nil)
 	require.NoError(t, err)
 	require.Empty(t, entries)
 
@@ -335,7 +237,7 @@ func TestList(t *testing.T) {
 	require.NoError(t, w.Close())
 	require.NoError(t, rt.WriteFile("repo/notes.txt", []byte("hi"), 0o600))
 
-	entries, err = List(rt, "repo")
+	entries, err = List(rt, "repo", nil)
 	require.NoError(t, err)
 	var names []string
 	for _, entry := range entries {

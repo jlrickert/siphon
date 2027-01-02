@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	"filippo.io/age"
 	"github.com/jlrickert/cli-toolkit/toolkit"
 	"github.com/jlrickert/siphon/archive"
 	"github.com/jlrickert/siphon/engine"
@@ -36,6 +37,9 @@ type BackupRequest struct {
 	KeepDefiner bool
 	// Compression of the backup's files. Empty is zstd.
 	Compression archive.Compression
+	// EncryptFor are the public keys the backup is encrypted for. The private
+	// key of any one of them opens it. Without them it is not encrypted.
+	EncryptFor []age.Recipient
 	// Jobs is how many steps read at once. Zero chooses.
 	Jobs int
 	// Guard, when set, may refuse what the selection came to.
@@ -76,6 +80,7 @@ type BackupJob struct {
 	jobs        int
 	src         *source
 	compression archive.Compression
+	recipients  []age.Recipient
 }
 
 // BackupResult is what a backup did.
@@ -134,6 +139,9 @@ func (c *Client) checkBackup(req *BackupRequest) (engine.Engine, error) {
 	if req.Compression, err = archive.ParseCompression(string(req.Compression)); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
+	if err := checkRecipients(req.EncryptFor); err != nil {
+		return nil, err
+	}
 	if err := checkJobs(req.Jobs); err != nil {
 		return nil, err
 	}
@@ -158,7 +166,7 @@ func (c *Client) newBackupJob(ctx context.Context, sc *scope.Scope, src *source,
 	return &BackupJob{
 		From: src.target.Label(), Dir: req.Dir,
 		Steps: cloneSteps(src.plan.Steps), Notices: slices.Clone(src.notices), Jobs: jobs,
-		prepared: prepared{sc: sc}, c: c, jobs: jobs, src: src, compression: req.Compression,
+		prepared: prepared{sc: sc}, c: c, jobs: jobs, src: src, compression: req.Compression, recipients: slices.Clone(req.EncryptFor),
 	}, nil
 }
 
@@ -188,7 +196,7 @@ func (j *BackupJob) run(ctx context.Context, onEvent func(engine.Event)) (*Backu
 		return nil, err
 	}
 	plan := j.src.plan
-	sink := &unitSink{rt: rt, dir: j.Dir, compression: j.compression, units: make([]archive.Unit, len(plan.Steps))}
+	sink := &unitSink{rt: rt, dir: j.Dir, compression: j.compression, recipients: j.recipients, units: make([]archive.Unit, len(plan.Steps))}
 	ran, err := j.c.runSteps(ctx, job.Options{
 		Steps: plan.Steps, Files: plan.Files, Source: job.Dumps{Paths: j.src.tools.paths}, Sink: sink,
 		Jobs: j.jobs, AnyOrder: true, ReduceError: j.src.engine.Planner().ReduceError, OnEvent: onEvent,
@@ -198,7 +206,7 @@ func (j *BackupJob) run(ctx context.Context, onEvent func(engine.Event)) (*Backu
 	}
 	if err == nil {
 		manifest := j.manifest(sink.units, start)
-		if err = archive.WriteManifest(rt, j.Dir, manifest); err == nil {
+		if err = archive.WriteManifest(rt, j.Dir, manifest, j.recipients...); err == nil {
 			result.Manifest = manifest
 		}
 	}
@@ -218,7 +226,7 @@ func (j *BackupJob) manifest(units []archive.Unit, start time.Time) *archive.Man
 		Format: archive.FormatVersion, Name: filepath.Base(j.Dir), CreatedAt: start.UTC(),
 		Engine: src.target.Kind, ServerVersion: src.version,
 		Source: src.target.Label(), Database: databaseName(src.target),
-		Compression: j.compression, Snapshot: snapshot, KeepDefiner: spec.KeepDefiner,
+		Compression: j.compression, Encrypted: len(j.recipients) > 0, Snapshot: snapshot, KeepDefiner: spec.KeepDefiner,
 		Tables: make([]engine.Object, 0, len(spec.Tables)),
 		Units:  units,
 	}
@@ -263,6 +271,7 @@ type unitSink struct {
 	rt          *toolkit.Runtime
 	dir         string
 	compression archive.Compression
+	recipients  []age.Recipient
 	units       []archive.Unit
 }
 
@@ -271,7 +280,7 @@ func (s *unitSink) Output(_ context.Context, u job.Unit) (job.Output, error) {
 	w, err := archive.CreateUnit(s.rt, s.dir, u.Index, archive.Unit{
 		Phase: u.Step.Phase, Covers: u.Step.Covers, Chunk: u.Step.Chunk,
 		Parallel: u.Step.Parallel, Cleanup: u.Step.Cleanup,
-	}, s.compression)
+	}, s.compression, s.recipients...)
 	if err != nil {
 		return job.Output{}, err
 	}
@@ -282,40 +291,73 @@ func (s *unitSink) Output(_ context.Context, u job.Unit) (job.Output, error) {
 	}}, nil
 }
 
+// readManifest reads the manifest of the backup in dir, and gives the keys
+// that open the rest of it when it is encrypted.
+func (c *Client) readManifest(ctx context.Context, dir string) (*archive.Manifest, []age.Identity, error) {
+	encrypted, err := archive.IsEncrypted(c.rt, dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	var identities []age.Identity
+	if encrypted {
+		if identities, err = c.identities(ctx); err != nil {
+			return nil, nil, fmt.Errorf("%s is encrypted: %w", dir, err)
+		}
+	}
+	manifest, err := archive.ReadManifest(c.rt, dir, identities...)
+	return manifest, identities, err
+}
+
 // VerifyBackup checks the backup in dir against its manifest and returns
 // the manifest. The error wraps ErrCorrupt when a file is missing or does
 // not match, and ErrNotBackup when dir holds no finished backup.
 func (c *Client) VerifyBackup(ctx context.Context, dir string) (*archive.Manifest, error) {
-	manifest, err := archive.ReadManifest(c.rt, dir)
+	manifest, _, err := c.verifyBackup(ctx, dir)
+	return manifest, err
+}
+
+func (c *Client) verifyBackup(ctx context.Context, dir string) (*archive.Manifest, []age.Identity, error) {
+	manifest, identities, err := c.readManifest(ctx, dir)
 	if err == nil {
 		err = archive.Verify(ctx, c.rt, dir, manifest)
 	}
 	if err != nil {
-		return manifest, &OpError{Op: "verify", Target: dir, Err: err}
+		return manifest, nil, &OpError{Op: "verify", Target: dir, Err: err}
 	}
-	return manifest, nil
+	return manifest, identities, nil
 }
 
 // ListBackups returns the finished backups directly inside root, newest
-// first. A directory that does not exist holds none.
-func (c *Client) ListBackups(_ context.Context, root string) ([]archive.Entry, error) {
-	entries, err := archive.List(c.rt, root)
+// first, and then those that cannot be read, with why (archive.Entry). A
+// directory that does not exist holds none. Keys that cannot be had leave the
+// encrypted ones unread, and are no error of the list's.
+func (c *Client) ListBackups(ctx context.Context, root string) ([]archive.Entry, error) {
+	var failed error
+	entries, err := archive.List(c.rt, root, func() (ids []age.Identity) {
+		ids, failed = c.identities(ctx)
+		return ids
+	})
 	if err != nil {
 		return nil, &OpError{Op: "list", Target: root, Err: err}
+	}
+	for i := range entries {
+		if failed != nil && errors.Is(entries[i].Err, ErrNeedsKey) {
+			entries[i].Err = fmt.Errorf("%w: %w", ErrNeedsKey, failed)
+		}
 	}
 	return entries, nil
 }
 
-// ExtractBackup writes the SQL of the backup in dir to w, decompressed, in
-// the order a restore loads it, and returns how many bytes it wrote. The
-// backup is verified first, so nothing is written from one that is
+// ExtractBackup writes the SQL of the backup in dir to w, decrypted and
+// decompressed, in the order a restore loads it, and returns how many bytes it
+// wrote. The backup is verified first, so nothing is written from one that is
 // corrupt.
 func (c *Client) ExtractBackup(ctx context.Context, dir string, w io.Writer) (int64, error) {
-	manifest, err := c.VerifyBackup(ctx, dir)
+	manifest, identities, err := c.verifyBackup(ctx, dir)
 	if err != nil {
 		return 0, err
 	}
-	n, err := archive.Extract(ctx, c.rt, dir, manifest, w)
+	n, err := archive.Extract(ctx, c.rt, dir, manifest, w, identities...)
 	if err != nil {
 		return n, &OpError{Op: "extract", Target: dir, Err: err}
 	}

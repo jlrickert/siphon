@@ -62,7 +62,10 @@ func newBackupCmd(app *App) *cobra.Command {
 			"of them with their checksums. Backups go into the backup directory\n" +
 			"(backup_dir), named <connection>-<database>-<date>-<time> unless\n" +
 			"backup_name_format says otherwise; a backup is named by that name or by its\n" +
-			"directory.",
+			"directory.\n\n" +
+			"Backups are encrypted with age for the public keys in encrypt_for, if any.\n" +
+			"Reading one takes a private key that belongs to one of those: identity_file,\n" +
+			"identity_env or identity_command in the configuration, or --identity.",
 	}
 	cmd.AddCommand(newBackupCreateCmd(app), newBackupListCmd(app), newBackupVerifyCmd(app), newBackupExtractCmd(app))
 	return cmd
@@ -88,21 +91,30 @@ func newBackupCreateCmd(app *App) *cobra.Command {
 			case failed != nil:
 				return nil
 			case !r.DryRun:
-				_, err := fmt.Fprintf(out, "Backed up %s into %s: %d files, %s, in %s.\n", r.From, r.Dir, r.Backup.Files, sizeOf(r.Backup.Size), r.Elapsed)
+				_, err := fmt.Fprintf(out, "Backed up %s into %s%s: %d files, %s, in %s.\n", r.From, r.Dir, encrypted(r.Encrypted), r.Backup.Files, sizeOf(r.Backup.Size), r.Elapsed)
 				return err
 			}
-			_, _ = fmt.Fprintf(out, "Would back up %s into %s.\n", r.From, r.Dir)
+			_, _ = fmt.Fprintf(out, "Would back up %s into %s%s.\n", r.From, r.Dir, encrypted(r.Encrypted))
 			return plan(out, r.Report)
 		},
 	})
 	return app.moves(app.connections(), nil).register(cmd)
 }
 
+func encrypted(yes bool) string {
+	if yes {
+		return ", encrypted"
+	}
+	return ""
+}
+
 func newBackupListCmd(app *App) *cobra.Command {
 	return command(app, &cobra.Command{
 		Use:   "list [DIR]",
 		Short: "List the backups in the backup directory, or in DIR",
-		Args:  cobra.MaximumNArgs(1),
+		Long: "List the backups in the backup directory, or in DIR. One that is encrypted\n" +
+			"for other keys than yours is locked, and one that cannot be read damaged.",
+		Args: cobra.MaximumNArgs(1),
 	}, call[ops.BackupListRequest, ops.BackupListResult]{
 		op: ops.OpBackupList,
 		args: func(_ *cobra.Command, args []string, req *ops.BackupListRequest) error {

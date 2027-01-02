@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"filippo.io/age"
 	"github.com/jlrickert/cli-toolkit/toolkit"
 	"github.com/jlrickert/siphon/archive"
 	"github.com/jlrickert/siphon/engine"
@@ -98,6 +99,8 @@ type RestoreJob struct {
 	jobs     int
 	manifest *archive.Manifest
 	units    []archive.Unit
+	// identities open the units of an encrypted backup.
+	identities []age.Identity
 	// divided are the tables restored of a backup whose definitions are taken
 	// apart, and definitions what is loaded of those, by the unit's index.
 	divided     map[engine.Object]bool
@@ -139,7 +142,7 @@ func (c *Client) prepareRestore(ctx context.Context, req RestoreRequest) (_ *Res
 	if err := checkJobs(req.Jobs); err != nil {
 		return nil, err
 	}
-	manifest, err := archive.ReadManifest(c.rt, req.Dir)
+	manifest, identities, err := c.readManifest(ctx, req.Dir)
 	if err != nil {
 		return nil, err
 	}
@@ -168,7 +171,7 @@ func (c *Client) prepareRestore(ctx context.Context, req RestoreRequest) (_ *Res
 	var definitions map[int][]byte
 	if divided != nil {
 		var said []engine.Notice
-		if definitions, said, err = c.divide(req.Dir, manifest, units, divided, req.Selection.(Objects), e); err != nil {
+		if definitions, said, err = c.divide(req.Dir, manifest, identities, units, divided, req.Selection.(Objects), e); err != nil {
 			return nil, err
 		}
 		notices = append(notices, said...)
@@ -179,7 +182,7 @@ func (c *Client) prepareRestore(ctx context.Context, req RestoreRequest) (_ *Res
 	jobs := jobCount(req.Jobs, e.Caps(), nil)
 	j := &RestoreJob{
 		From: req.Dir, To: to.Label(), Manifest: &shown, Jobs: jobs, Notices: notices,
-		prepared: prepared{sc: &scope.Scope{}}, c: c, req: req, jobs: jobs, manifest: manifest, units: units,
+		prepared: prepared{sc: &scope.Scope{}}, c: c, req: req, jobs: jobs, manifest: manifest, units: units, identities: identities,
 		divided: divided, definitions: definitions, steps: unitSteps(units, e.Caps()),
 	}
 	j.Steps = slices.Clone(j.steps)
@@ -327,7 +330,7 @@ func (j *RestoreJob) run(ctx context.Context, onEvent func(engine.Event)) (*Rest
 	}
 	ran, err := j.c.runSteps(ctx, job.Options{
 		Steps: j.steps, Files: j.dst.loader.Files,
-		Source: &unitSource{rt: rt, dir: j.req.Dir, manifest: j.manifest, units: j.units, definitions: j.definitions}, Sink: j.dst.sink(),
+		Source: &unitSource{rt: rt, dir: j.req.Dir, manifest: j.manifest, units: j.units, identities: j.identities, definitions: j.definitions}, Sink: j.dst.sink(),
 		Jobs: j.jobs, ContinueOnError: j.req.ContinueOnError, ReduceError: j.dst.engine.Planner().ReduceError, OnEvent: onEvent,
 	}, ErrRestoreFailed)
 	return &RestoreResult{
@@ -343,6 +346,8 @@ type unitSource struct {
 	dir      string
 	manifest *archive.Manifest
 	units    []archive.Unit
+	// identities open the units of an encrypted backup.
+	identities []age.Identity
 	// definitions are in place of the content of some units.
 	definitions map[int][]byte
 }
@@ -352,7 +357,7 @@ func (s *unitSource) Input(_ context.Context, u job.Unit) (job.Input, error) {
 	if sql, ok := s.definitions[u.Index]; ok {
 		return job.Input{Reader: bytes.NewReader(sql)}, nil
 	}
-	reader, err := archive.OpenUnit(s.rt, s.dir, s.manifest, s.units[u.Index])
+	reader, err := archive.OpenUnit(s.rt, s.dir, s.manifest, s.units[u.Index], s.identities...)
 	if err != nil {
 		return job.Input{}, err
 	}

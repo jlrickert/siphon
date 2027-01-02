@@ -2,9 +2,12 @@ package conformance
 
 import (
 	"bytes"
+	"context"
 	"path/filepath"
+	"sync"
 	"testing"
 
+	"filippo.io/age"
 	"github.com/jlrickert/siphon"
 	"github.com/jlrickert/siphon/archive"
 	"github.com/jlrickert/siphon/engine"
@@ -212,6 +215,43 @@ func (s *suite) snapshotBackup(t *testing.T) {
 	s.same(t, src, dst)
 }
 
+// key is the private key of the clients under the suite.
+var key = sync.OnceValues(age.GenerateHybridIdentity)
+
+// Identities is for the siphon.Options of a client under the suite.
+func Identities(context.Context) ([]age.Identity, error) {
+	id, err := key()
+	return []age.Identity{id}, err
+}
+
+func (s *suite) encryptedBackup(t *testing.T) {
+	id, err := key()
+	require.NoError(t, err)
+	src, dst := s.h.Seeded(t), s.h.Empty(t)
+	dir, result := s.backup(t, siphon.BackupRequest{From: src, EncryptFor: []age.Recipient{id.Recipient()}})
+	require.True(t, result.Manifest.Encrypted)
+	for _, unit := range result.Manifest.Units {
+		require.Regexp(t, `^units/\d{4}\.age$`, filepath.ToSlash(unit.File))
+	}
+	verified, err := s.h.Client.VerifyBackup(s.ctx, dir)
+	require.NoError(t, err)
+	require.Equal(t, result.Manifest, verified)
+	var sql bytes.Buffer
+	_, err = s.h.Client.ExtractBackup(s.ctx, dir, &sql)
+	require.NoError(t, err)
+	require.Contains(t, sql.String(), s.h.DumpNeedle)
+	s.restore(t, siphon.RestoreRequest{Dir: dir, To: dst})
+	s.same(t, src, dst)
+
+	// Some of it, whose definitions an engine may have to take apart.
+	step(t, "some tables", func(t *testing.T) {
+		part := s.h.Seeded(t)
+		s.query(t, part, "DELETE FROM order_items WHERE id > 7")
+		s.restore(t, siphon.RestoreRequest{Dir: dir, To: part, Force: true, Selection: siphon.Objects{Tables: []string{"orders", "order_items"}}})
+		s.same(t, src, part)
+	})
+}
+
 func (s *suite) tamperedBackup(t *testing.T) {
 	src, dst := s.h.Seeded(t), s.h.Empty(t)
 	dir, result := s.backup(t, siphon.BackupRequest{From: src})
@@ -319,6 +359,9 @@ func (s *suite) recoverSeeded(t *testing.T, src engine.Target) {
 	req := whole(src, dst)
 	req.Selection = siphon.Objects{Tables: []string{"orders", "order_items"}}
 	req.RecoveryDir = recovery
+	id, err := key()
+	require.NoError(t, err)
+	req.EncryptFor = []age.Recipient{id.Recipient()}
 	job, err := s.h.Client.PrepareTransfer(s.ctx, req)
 	require.NoError(t, err)
 	require.NotNil(t, job.Recovery)
@@ -330,6 +373,7 @@ func (s *suite) recoverSeeded(t *testing.T, src engine.Target) {
 	result := s.transfer(t, req)
 	require.NotNil(t, result.Recovery)
 	require.NotNil(t, result.Recovery.Manifest)
+	require.True(t, result.Recovery.Manifest.Encrypted)
 	var tables []string
 	for _, table := range result.Recovery.Manifest.Tables {
 		tables = append(tables, table.String())

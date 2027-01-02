@@ -30,7 +30,7 @@ func TestConformance_FakeServer(t *testing.T) {
 
 	e := fakeengine.New(fakeengine.Options{})
 	client, err := siphon.New(siphon.Options{
-		Runtime: rt, Engines: []engine.Engine{e}, Connector: connect.Direct(rt), LookPath: fakeengine.LookPath,
+		Runtime: rt, Engines: []engine.Engine{e}, Connector: connect.Direct(rt), LookPath: fakeengine.LookPath, Identities: conformance.Identities,
 	})
 	require.NoError(t, err)
 	target := func(name string) engine.Target {
@@ -61,7 +61,7 @@ func TestConformance_FakeFiles(t *testing.T) {
 	rt := sb.Runtime()
 	e := fakeengine.New(fakeengine.Options{Files: true, NoDefiners: true, NoSnapshot: true})
 	client, err := siphon.New(siphon.Options{
-		Runtime: rt, Engines: []engine.Engine{e}, Connector: connect.Direct(rt), LookPath: fakeengine.LookPath,
+		Runtime: rt, Engines: []engine.Engine{e}, Connector: connect.Direct(rt), LookPath: fakeengine.LookPath, Identities: conformance.Identities,
 	})
 	require.NoError(t, err)
 	file := func(t *testing.T, name string, db *fakeengine.DB) engine.Target {

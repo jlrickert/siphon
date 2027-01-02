@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"filippo.io/age"
+	"github.com/jlrickert/siphon/archive"
 	"github.com/jlrickert/siphon/engine"
 )
 
@@ -158,6 +160,14 @@ func checkRead(read engine.Read, caps engine.Caps, from engine.Target, rows Rows
 func checkJobs(jobs int) error {
 	if jobs < 0 {
 		return fmt.Errorf("%w: jobs must not be negative", ErrInvalidRequest)
+	}
+	return nil
+}
+
+// checkRecipients refuses keys a backup cannot be encrypted for.
+func checkRecipients(recipients []age.Recipient) error {
+	if err := archive.CheckRecipients(recipients...); err != nil {
+		return fmt.Errorf("%w: encrypting the backup: %w", ErrInvalidRequest, err)
 	}
 	return nil
 }

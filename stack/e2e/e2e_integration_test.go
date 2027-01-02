@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"filippo.io/age"
 	"github.com/jlrickert/cli-toolkit/toolkit"
 	"github.com/jlrickert/siphon"
 	"github.com/jlrickert/siphon/engine"
@@ -113,10 +114,16 @@ func TestEndToEnd(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(keep) })
 	secret := filepath.Join(keep, "password")
 	require.NoError(t, os.WriteFile(secret, []byte(password+"\n"), 0o600))
+	id, err := age.GenerateHybridIdentity()
+	require.NoError(t, err)
+	identity := filepath.Join(keep, "identity")
+	require.NoError(t, os.WriteFile(identity, []byte(id.String()+"\n"), 0o600))
 	dir := t.TempDir()
 	config := filepath.Join(dir, "config.yaml")
 	server := fmt.Sprintf("user: %s, password_command: [cat, %s]", user, secret)
 	require.NoError(t, os.WriteFile(config, fmt.Appendf(nil, `backup_dir: %[2]s/backups
+encrypt_for: [%[4]s]
+identity_command: [cat, %[5]s]
 connections:
   maria-src: {engine: mariadb, host: maria-src, database: shop, readonly: true, %[1]s}
   maria-dst: {engine: mariadb, host: maria-dst, %[1]s}
@@ -125,7 +132,7 @@ connections:
   lite-src: {engine: sqlite, path: %[3]s/sqlite/shop.db, readonly: true}
   lite-copy: {engine: sqlite, path: %[2]s/copy.db}
   lite-restored: {engine: sqlite, path: %[2]s/restored.db}
-`, server, dir, stacktest.State(t)), 0o600))
+`, server, dir, stacktest.State(t), id.Recipient(), identity), 0o600))
 	s := siphonOn{rt: stacktest.Runtime(t), config: config, secret: password}
 
 	w := watch(password)
@@ -173,7 +180,7 @@ func everyCommand(t *testing.T, s siphonOn, src, copied, restored string) {
 
 	name := src + "-whole"
 	s.ok(t, "backup", "create", "--from", copied, "--name", name)
-	require.Contains(t, s.ok(t, "backup", "list"), name)
+	require.Regexp(t, name+".* encrypted\n", s.ok(t, "backup", "list"))
 	s.ok(t, "backup", "verify", name)
 	restore := []string{"restore", "--from", name, "--to", restored}
 	s.ok(t, append(restore, "--create-database")...)

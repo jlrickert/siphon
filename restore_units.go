@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 
+	"filippo.io/age"
 	"github.com/jlrickert/cli-toolkit/toolkit"
 	"github.com/jlrickert/siphon/archive"
 	"github.com/jlrickert/siphon/engine"
@@ -136,7 +137,7 @@ func dividedTables(m *archive.Manifest, units []archive.Unit, sel Selection) (ma
 // divide takes the definitions apart that units have together, to load only
 // those of the tables chosen and what else s takes. It returns the content of
 // each such unit, by its index in units.
-func (c *Client) divide(dir string, m *archive.Manifest, units []archive.Unit, chosen map[engine.Object]bool, s Objects, e engine.Engine) (map[int][]byte, []engine.Notice, error) {
+func (c *Client) divide(dir string, m *archive.Manifest, identities []age.Identity, units []archive.Unit, chosen map[engine.Object]bool, s Objects, e engine.Engine) (map[int][]byte, []engine.Notice, error) {
 	divider, ok := e.Planner().(engine.Divider)
 	if !ok {
 		return nil, nil, fmt.Errorf("%w: it keeps the definitions of all it holds together, as %s dumps them", ErrRestoreWhole, m.Engine)
@@ -167,7 +168,7 @@ func (c *Client) divide(dir string, m *archive.Manifest, units []archive.Unit, c
 		if unit.Covers.Kind != engine.CoverAll {
 			continue
 		}
-		sql, err := readUnit(c.rt, dir, m, unit)
+		sql, err := readUnit(c.rt, dir, m, unit, identities)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -184,8 +185,8 @@ func (c *Client) divide(dir string, m *archive.Manifest, units []archive.Unit, c
 	return out, append(division.Notices, excludesNothing(s.Exclude, named)...), nil
 }
 
-func readUnit(rt *toolkit.Runtime, dir string, m *archive.Manifest, unit archive.Unit) ([]byte, error) {
-	reader, err := archive.OpenUnit(rt, dir, m, unit)
+func readUnit(rt *toolkit.Runtime, dir string, m *archive.Manifest, unit archive.Unit, identities []age.Identity) ([]byte, error) {
+	reader, err := archive.OpenUnit(rt, dir, m, unit, identities...)
 	if err != nil {
 		return nil, err
 	}

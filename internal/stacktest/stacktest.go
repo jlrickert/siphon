@@ -22,6 +22,7 @@ import (
 	"github.com/jlrickert/siphon"
 	"github.com/jlrickert/siphon/connect"
 	"github.com/jlrickert/siphon/engine"
+	"github.com/jlrickert/siphon/internal/conformance"
 	"github.com/stretchr/testify/require"
 )
 
@@ -102,7 +103,7 @@ func Client(t *testing.T, e engine.Engine) *siphon.Client {
 func ClientOn(t *testing.T, rt *toolkit.Runtime, e engine.Engine, connector engine.Connector) *siphon.Client {
 	t.Helper()
 	client, err := siphon.New(siphon.Options{
-		Runtime: rt, Engines: []engine.Engine{e}, Connector: connector, LookPath: exec.LookPath,
+		Runtime: rt, Engines: []engine.Engine{e}, Connector: connector, LookPath: exec.LookPath, Identities: conformance.Identities,
 	})
 	require.NoError(t, err)
 	return client

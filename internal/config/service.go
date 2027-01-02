@@ -196,12 +196,18 @@ func (s *Service) BackupRoot(cfg *Config) string {
 	if cfg.BackupDir == nil {
 		return filepath.Join(s.Paths.DataRoot, "backups")
 	}
+	return s.Path(*cfg.BackupDir)
+}
+
+// Path is a path of the configuration: with a leading ~ expanded, and a
+// relative one taken from the project root.
+func (s *Service) Path(p string) string {
 	home, _ := s.Runtime.GetHome()
-	dir := ExpandPath(*cfg.BackupDir, home)
-	if !filepath.IsAbs(dir) {
-		dir = filepath.Join(s.Paths.Root, dir)
+	p = ExpandPath(p, home)
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(s.Paths.Root, p)
 	}
-	return dir
+	return p
 }
 
 // EditTier reads one tier's file, applies edit to it and writes it back, so

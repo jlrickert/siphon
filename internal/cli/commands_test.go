@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"filippo.io/age"
 	"github.com/jlrickert/siphon/internal/cli"
 	"github.com/jlrickert/siphon/internal/fakeengine"
 	"github.com/jlrickert/siphon/internal/ops"
@@ -300,4 +301,31 @@ func TestCompletion(t *testing.T) {
 		out, _ := h.ok(append([]string{"__complete"}, args...)...)
 		require.Contains(t, lines(out), want, args)
 	}
+}
+
+func TestBackup_EncryptedOnTheCommandLine(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	h.Server.Put("shop", fakeengine.Shop())
+	id, err := age.GenerateHybridIdentity()
+	require.NoError(t, err)
+	h.Write("mine.txt", id.String())
+	h.Write("mine.pub", id.Recipient().String())
+
+	out, _ := h.ok("backup", "create", "--from", "dev:shop", "--name", "one", "--encrypt-for", "mine.pub", "-n")
+	require.Contains(t, out, ", encrypted.")
+	out, _ = h.ok("backup", "create", "--from", "dev:shop", "--name", "one", "--encrypt-for", "mine.pub")
+	require.Contains(t, out, ", encrypted: ")
+	out, errOut := h.ok("backup", "list")
+	require.Regexp(t, `(?m)^one +locked$`, out)
+	require.Contains(t, errOut, "needs a private key")
+	out, errOut = h.ok("backup", "list", "--identity", "mine.txt")
+	require.Regexp(t, `(?m)^one .* encrypted$`, out)
+	require.Empty(t, errOut)
+	h.ok("backup", "verify", "one", "--identity", "mine.txt")
+	out, _ = h.ok("backup", "extract", "one", "--identity", "mine.txt")
+	require.Contains(t, out, "orders")
+	h.Server.Put("restored", fakeengine.NewDB())
+	h.ok("restore", "--from", "one", "--to", "dst:restored", "--identity", "mine.txt")
+	require.Equal(t, 400, h.Rows("restored", "orders"))
 }

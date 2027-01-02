@@ -57,8 +57,19 @@ type Config struct {
 	BackupDir *string `yaml:"backup_dir,omitempty" json:"backup_dir,omitempty" jsonschema:"where backups are written and looked up by name: relative to the project root, ~ for the home directory; by default backups in siphon's data directory"`
 	// BackupNameFormat is how a new backup's directory is named. Naming is
 	// not config's: it is passed on as written.
-	BackupNameFormat *string                `yaml:"backup_name_format,omitempty" json:"backup_name_format,omitempty" jsonschema:"a Go template for a new backup's name, of .Connection, .Database, .Engine, .Date and .Time; by default {{.Connection}}-{{.Database}}-{{.Date}}-{{.Time}}"`
-	TableGroups      map[string]*TableGroup `yaml:"table_groups,omitempty" json:"table_groups,omitempty" jsonschema:"named sets of tables, which a transfer or a backup takes by name"`
+	BackupNameFormat *string `yaml:"backup_name_format,omitempty" json:"backup_name_format,omitempty" jsonschema:"a Go template for a new backup's name, of .Connection, .Database, .Engine, .Date and .Time; by default {{.Connection}}-{{.Database}}-{{.Date}}-{{.Time}}"`
+	// EncryptFor are the age public keys backups are encrypted for. An entry
+	// that is no key is a file of them (Service.Path).
+	EncryptFor []string `yaml:"encrypt_for,omitempty" json:"encrypt_for,omitempty" jsonschema:"encrypt backups for these age public keys, any of whose private keys opens them: keys (age1pq1... or age1...), or files of them, relative to the project root"`
+	// IdentityFile, IdentityEnv and IdentityCommand are where the age private
+	// key is that opens encrypted backups: one of the three.
+	IdentityFile *string `yaml:"identity_file,omitempty" json:"identity_file,omitempty" jsonschema:"the file with the age private key that opens encrypted backups: relative to the project root, ~ for the home directory"`
+	IdentityEnv  *string `yaml:"identity_env,omitempty" json:"identity_env,omitempty" jsonschema:"the environment variable that holds the age private key that opens encrypted backups"`
+	// IdentityCommand is a program and its arguments, run without a shell when
+	// an encrypted backup is read, that prints the private key.
+	IdentityCommand []string `yaml:"identity_command,omitempty" json:"identity_command,omitempty" jsonschema:"a program and its arguments, run without a shell, that prints the age private key that opens encrypted backups"`
+
+	TableGroups map[string]*TableGroup `yaml:"table_groups,omitempty" json:"table_groups,omitempty" jsonschema:"named sets of tables, which a transfer or a backup takes by name"`
 	// Transfers are transfer profiles by name, kept as written: the transfer
 	// request they decode into is not config's (Profile.Decode).
 	Transfers map[string]*Profile `yaml:"transfers,omitempty" json:"transfers,omitempty" jsonschema:"transfer profiles by name: the settings of a transfer, which the command line overrides"`
@@ -127,6 +138,21 @@ type TableGroup struct {
 	Tables  []string `yaml:"tables,omitempty" json:"tables,omitempty" jsonschema:"table names and globs"`
 	Match   *string  `yaml:"match,omitempty" json:"match,omitempty" jsonschema:"a regular expression that table names match"`
 	Exclude []string `yaml:"exclude,omitempty" json:"exclude,omitempty" jsonschema:"tables to leave out: names and globs"`
+}
+
+// identityForms lists the ways the private key is given, by key.
+func (c *Config) identityForms() []string {
+	var set []string
+	if c.IdentityFile != nil {
+		set = append(set, "identity_file")
+	}
+	if c.IdentityEnv != nil {
+		set = append(set, "identity_env")
+	}
+	if c.IdentityCommand != nil {
+		set = append(set, "identity_command")
+	}
+	return set
 }
 
 // addressFields lists the address fields the connection sets, by key.

@@ -48,7 +48,7 @@ what is in the tree.
 | --- | --- |
 | `*.go` | The library, package `siphon`: `Client` with ping, inspect, query, execute, transfer, backup and restore. |
 | `engine/` | The contracts between the library and an engine: targets and links, sessions and planners, the move model. No behaviour. |
-| `archive/` | The backup format: a directory of compressed files, one per step, and a manifest; and all compression. |
+| `archive/` | The backup format: a directory of compressed files, one per step, and a manifest; their encryption with age; and all compression. |
 | `connect/` | The connector that goes to a target itself, straight or through an SSH host, and runs its password command. |
 | `login/` | Logs in to a MariaDB or PostgreSQL server for a client that holds no password: `Serve` on a listener. |
 | `engine/sqlite/` | SQLite: the Go driver, and the `sqlite3` shell to dump and load. |

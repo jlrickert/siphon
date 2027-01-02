@@ -27,27 +27,46 @@ type BackupRequest struct {
 
 	Selection
 
-	Compress    string `json:"compress,omitempty" jsonschema:"compression of the backup's files: zstd (the default), gzip or none"`
-	KeepDefiner bool   `json:"keep_definer,omitempty" jsonschema:"keep each object's definer; a restore then needs the right to set it"`
-	Snapshot    bool   `json:"snapshot,omitempty" jsonschema:"read the source in one transaction: no row filters, restored only whole"`
-	Lock        bool   `json:"lock,omitempty" jsonschema:"lock each table while it is read"`
-	Jobs        int    `json:"jobs,omitempty" short:"j" jsonschema:"steps to read at once; 0 chooses"`
-	ChunkRows   int64  `json:"chunk_rows,omitempty" jsonschema:"split tables larger than this many rows; 0 is 100000, -1 never"`
-	DryRun      bool   `json:"dry_run,omitempty" short:"n" jsonschema:"plan it and say what would be done, and do nothing"`
+	Compress string `json:"compress,omitempty" jsonschema:"compression of the backup's files: zstd (the default), gzip or none"`
+	// EncryptFor and NoEncrypt are instead of the configuration's keys.
+	EncryptFor  []string `json:"encrypt_for,omitempty" jsonschema:"encrypt for these age public keys, or files of them, instead of the configuration's encrypt_for"`
+	NoEncrypt   bool     `json:"no_encrypt,omitempty" jsonschema:"do not encrypt, whatever encrypt_for says"`
+	KeepDefiner bool     `json:"keep_definer,omitempty" jsonschema:"keep each object's definer; a restore then needs the right to set it"`
+	Snapshot    bool     `json:"snapshot,omitempty" jsonschema:"read the source in one transaction: no row filters, restored only whole"`
+	Lock        bool     `json:"lock,omitempty" jsonschema:"lock each table while it is read"`
+	Jobs        int      `json:"jobs,omitempty" short:"j" jsonschema:"steps to read at once; 0 chooses"`
+	ChunkRows   int64    `json:"chunk_rows,omitempty" jsonschema:"split tables larger than this many rows; 0 is 100000, -1 never"`
+	DryRun      bool     `json:"dry_run,omitempty" short:"n" jsonschema:"plan it and say what would be done, and do nothing"`
 }
 
 // BackupResult is what a backup did, or in a dry run would do.
 type BackupResult struct {
 	From string `json:"from"`
 	Dir  string `json:"dir"`
+	// Encrypted: the backup is encrypted, or in a dry run would be.
+	Encrypted bool `json:"encrypted"`
 	Report
 	// Backup describes the finished backup; nil in a dry run or when it
 	// failed.
 	Backup *BackupSummary `json:"backup,omitempty"`
 }
 
+// What is the matter with a backup in a list.
+const (
+	// BackupLocked: it is encrypted, and no private key that fits was given.
+	BackupLocked = "locked"
+	// BackupDamaged: its manifest cannot be read.
+	BackupDamaged = "damaged"
+)
+
 // BackupSummary is a backup as a list shows it.
 type BackupSummary struct {
+	// State is empty for a backup that can be read, and otherwise BackupLocked
+	// or BackupDamaged. Problem then says why, and but for these, Name and Dir
+	// nothing is known.
+	State   string `json:"state,omitempty"`
+	Problem string `json:"problem,omitempty"`
+
 	Name      string      `json:"name"`
 	Dir       string      `json:"dir"`
 	CreatedAt time.Time   `json:"created_at"`
@@ -61,13 +80,28 @@ type BackupSummary struct {
 	Bytes    int64 `json:"bytes"`
 	Snapshot bool  `json:"snapshot"`
 	Partial  bool  `json:"partial"`
+
+	Encrypted bool `json:"encrypted"`
 }
 
 func summary(dir string, m *archive.Manifest) *BackupSummary {
 	return &BackupSummary{
 		Name: m.Name, Dir: dir, CreatedAt: m.CreatedAt, Engine: m.Engine, Source: m.Source, Database: m.Database,
 		Tables: len(m.Tables), Files: len(m.Units), Size: m.Size(), Bytes: m.Bytes(), Snapshot: m.Snapshot, Partial: m.Partial,
+		Encrypted: m.Encrypted,
 	}
+}
+
+// listed is a backup as a list found it.
+func listed(e archive.Entry) BackupSummary {
+	if e.Manifest != nil {
+		return *summary(e.Dir, e.Manifest)
+	}
+	out := BackupSummary{Name: filepath.Base(e.Dir), Dir: e.Dir, State: BackupDamaged, Problem: e.Err.Error()}
+	if errors.Is(e.Err, siphon.ErrNeedsKey) || errors.Is(e.Err, siphon.ErrWrongKey) {
+		out.State, out.Encrypted = BackupLocked, true
+	}
+	return out
 }
 
 // Backup backs up a database into a new directory: in the backup directory by
@@ -87,7 +121,7 @@ func (o *Ops) Backup(ctx context.Context, req BackupRequest, onEvent func(engine
 		return nil, err
 	}
 	defer func() { _ = job.Close() }()
-	result := &BackupResult{From: job.From, Dir: job.Dir, Report: newReport(req.DryRun, job.Jobs, job.Steps, job.Notices, nil)}
+	result := &BackupResult{From: job.From, Dir: job.Dir, Encrypted: len(lib.EncryptFor) > 0, Report: newReport(req.DryRun, job.Jobs, job.Steps, job.Notices, nil)}
 	if req.DryRun {
 		return result, nil
 	}
@@ -121,6 +155,9 @@ func (c *call) backupRequest(req BackupRequest) (lib siphon.BackupRequest, err e
 	if lib.Selection, lib.Rows, err = c.selection(req.Selection); err != nil {
 		return lib, err
 	}
+	if lib.EncryptFor, err = c.encryptFor(req.EncryptFor, req.NoEncrypt); err != nil {
+		return lib, err
+	}
 	lib.KeepDefiner, lib.Jobs = req.KeepDefiner, req.Jobs
 	switch {
 	case req.Dir != "" && req.Name != "":
@@ -140,9 +177,11 @@ func (c *call) backupRequest(req BackupRequest) (lib siphon.BackupRequest, err e
 // BackupListRequest lists the backups in a directory.
 type BackupListRequest struct {
 	Dir string `json:"dir,omitempty" flag:"-" jsonschema:"the directory to list; empty is the backup directory"`
+	Unlock
 }
 
-// BackupListResult is the finished backups in a directory, newest first.
+// BackupListResult is the finished backups in a directory, newest first, and
+// after them those that cannot be read.
 type BackupListResult struct {
 	Dir     string          `json:"dir"`
 	Backups []BackupSummary `json:"backups"`
@@ -153,7 +192,7 @@ type BackupListResult struct {
 // which must.
 func (o *Ops) BackupList(ctx context.Context, req BackupListRequest) (_ *BackupListResult, err error) {
 	defer classify(OpBackupList, &err)
-	c, err := o.begin()
+	c, err := o.beginReading(req.Unlock)
 	if err != nil {
 		return nil, err
 	}
@@ -170,7 +209,7 @@ func (o *Ops) BackupList(ctx context.Context, req BackupListRequest) (_ *BackupL
 	}
 	result := &BackupListResult{Dir: dir, Backups: []BackupSummary{}}
 	for _, entry := range entries {
-		result.Backups = append(result.Backups, *summary(entry.Dir, entry.Manifest))
+		result.Backups = append(result.Backups, listed(entry))
 	}
 	return result, nil
 }
@@ -178,6 +217,7 @@ func (o *Ops) BackupList(ctx context.Context, req BackupListRequest) (_ *BackupL
 // BackupVerifyRequest checks a backup's files against its manifest.
 type BackupVerifyRequest struct {
 	Backup string `json:"backup" flag:"-" jsonschema:"the backup: its name in the backup directory, or its directory (a path with a /)"`
+	Unlock
 }
 
 // BackupVerifyResult is a backup that was checked and is whole.
@@ -189,7 +229,7 @@ type BackupVerifyResult struct {
 // manifest records.
 func (o *Ops) BackupVerify(ctx context.Context, req BackupVerifyRequest) (_ *BackupVerifyResult, err error) {
 	defer classify(OpBackupVerify, &err)
-	c, err := o.begin()
+	c, err := o.beginReading(req.Unlock)
 	if err != nil {
 		return nil, err
 	}
@@ -199,7 +239,7 @@ func (o *Ops) BackupVerify(ctx context.Context, req BackupVerifyRequest) (_ *Bac
 	}
 	m, err := c.client.VerifyBackup(ctx, dir)
 	if err != nil {
-		return nil, err
+		return nil, withKeyHint(err)
 	}
 	return &BackupVerifyResult{*summary(dir, m)}, nil
 }
@@ -207,6 +247,7 @@ func (o *Ops) BackupVerify(ctx context.Context, req BackupVerifyRequest) (_ *Bac
 // BackupExtractRequest writes a backup's SQL out.
 type BackupExtractRequest struct {
 	Backup string `json:"backup" flag:"-" jsonschema:"the backup: its name in the backup directory, or its directory (a path with a /)"`
+	Unlock
 	// Output is a file to write; empty writes to the writer given.
 	Output string `json:"output,omitempty" short:"o" jsonschema:"the file to write; empty writes to standard output"`
 }
@@ -223,7 +264,7 @@ type BackupExtractResult struct {
 // first, so nothing is written of one that is corrupt.
 func (o *Ops) BackupExtract(ctx context.Context, req BackupExtractRequest, w io.Writer) (_ *BackupExtractResult, err error) {
 	defer classify(OpBackupExtract, &err)
-	c, err := o.begin()
+	c, err := o.beginReading(req.Unlock)
 	if err != nil {
 		return nil, err
 	}
@@ -234,10 +275,10 @@ func (o *Ops) BackupExtract(ctx context.Context, req BackupExtractRequest, w io.
 	result := &BackupExtractResult{Dir: dir, Output: req.Output}
 	if req.Output == "" {
 		result.Bytes, err = c.client.ExtractBackup(ctx, dir, w)
-		return result, err
+		return result, withKeyHint(err)
 	}
 	result.Bytes, err = c.extractInto(ctx, dir, o.path(req.Output))
-	return result, err
+	return result, withKeyHint(err)
 }
 
 // extractInto writes the SQL of the backup in dir to the file at path. What the

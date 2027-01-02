@@ -3,6 +3,7 @@ module github.com/jlrickert/siphon
 go 1.27.5
 
 require (
+	filippo.io/age v1.4.0
 	filippo.io/edwards25519 v1.2.0
 	github.com/creack/pty v1.1.25
 	github.com/go-sql-driver/mysql v1.11.0
@@ -20,6 +21,7 @@ require (
 )
 
 require (
+	filippo.io/hpke v0.4.0 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect

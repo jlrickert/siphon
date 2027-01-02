@@ -7,13 +7,17 @@
 // The manifest is written last, so a directory without one is a backup
 // that did not finish, and is not a backup.
 //
+// A backup can be encrypted with age (https://age-encryption.org): for one or
+// more public keys, any of whose private keys opens it. Each of its files is
+// then an age file, the manifest is manifest.json.age, and units are named by
+// number alone, as a table's name says something too. What is encrypted is
+// what a plain backup stores, so the age program gives that back.
+//
 // A unit file can be larger than memory, and the runtime reads a file only
-// whole, so unit files are read as streams: through the runtime's file system
-// if it is an Opener, and otherwise through rt.HostPath and the os package,
-// an exception to the rule that all I/O goes through the runtime. Everything
-// else (the manifest, making directories, writing units) goes through it.
-// So a caller whose file system changes what it writes, by encrypting it say,
-// makes it an Opener too.
+// whole, so unit files are read as streams through rt.HostPath and the os
+// package, an exception to the rule that all I/O goes through the runtime.
+// Everything else (the manifest, making directories, writing units) goes
+// through it.
 //
 // Things to keep true:
 //
@@ -27,9 +31,14 @@
 //     leads out of the backup through a link or is not a regular file.
 //   - A format other than FormatVersion is refused, not read. Backups of
 //     format 2 exist: what it says on disk does not change.
+//   - A checksum is of a file as stored, so Verify needs no key but the
+//     manifest's. Anyone can encrypt for a public key: that a backup opens does
+//     not say who made it. Manifest.Checksum is for a caller that has to know.
+//   - No error quotes a key.
 package archive
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -45,8 +54,10 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
+	"filippo.io/age"
 	"github.com/jlrickert/cli-toolkit/toolkit"
 	"github.com/jlrickert/siphon/engine"
 	"github.com/jlrickert/siphon/internal/pool"
@@ -55,6 +66,9 @@ import (
 const (
 	// ManifestName is the manifest's file name inside a backup directory.
 	ManifestName = "manifest.json"
+	// EncryptedExt is what the files of an encrypted backup end in, its
+	// manifest (manifest.json.age) too.
+	EncryptedExt = ".age"
 	// FormatVersion is the manifest format this package writes and reads.
 	// Format 1 was an earlier build's, with stages instead of coverage, and
 	// is refused.
@@ -100,6 +114,8 @@ type Manifest struct {
 	// Partial: the backup does not hold the whole database, as objects were
 	// left out or rows filtered.
 	Partial bool `json:"partial"`
+	// Encrypted: each of the backup's files is encrypted.
+	Encrypted bool `json:"encrypted,omitempty"`
 	// Tables are the tables in the backup. Filters says, by each table's
 	// Object.String, how the rows of those not taken whole were narrowed.
 	Tables  []engine.Object   `json:"tables"`
@@ -112,6 +128,10 @@ type Manifest struct {
 
 	// Units are the backup's files, in the order they are restored.
 	Units []Unit `json:"units"`
+
+	// Checksum is the SHA-256 of the manifest's own file as stored. As the
+	// manifest has every other file's, it stands for the whole backup.
+	Checksum string `json:"-"`
 }
 
 // Filter records how a table's rows were narrowed (engine.RowFilter).
@@ -272,35 +292,120 @@ func Create(rt *toolkit.Runtime, dir string) error {
 }
 
 // WriteManifest writes the manifest into dir, which marks the backup
-// finished. It is written whole or not at all.
-func WriteManifest(rt *toolkit.Runtime, dir string, m *Manifest) error {
+// finished, and sets its Checksum. It is written whole or not at all:
+// encrypted for recipients, which are those of the units, when there are any.
+func WriteManifest(rt *toolkit.Runtime, dir string, m *Manifest, recipients ...age.Recipient) error {
+	if m.Encrypted != (len(recipients) > 0) {
+		return errors.New("a manifest is encrypted when its backup is")
+	}
 	data, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return err
 	}
-	return rt.AtomicWriteFile(filepath.Join(dir, ManifestName), append(data, '\n'), 0o600)
+	data = append(data, '\n')
+	if m.Encrypted {
+		var sealed bytes.Buffer
+		w, err := age.Encrypt(&sealed, recipients...)
+		if err != nil {
+			return err
+		}
+		if _, err := w.Write(data); err != nil {
+			return err
+		}
+		if err := w.Close(); err != nil {
+			return err
+		}
+		data = sealed.Bytes()
+	}
+	m.Checksum = checksum(data)
+	return rt.AtomicWriteFile(filepath.Join(dir, manifestFile(m.Encrypted)), data, 0o600)
+}
+
+func manifestFile(encrypted bool) string {
+	if encrypted {
+		return ManifestName + EncryptedExt
+	}
+	return ManifestName
+}
+
+func checksum(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// IsEncrypted reports whether the backup in dir is encrypted. Without a
+// manifest of either kind it is ErrNotBackup, and with both ErrCorrupt.
+func IsEncrypted(rt *toolkit.Runtime, dir string) (bool, error) {
+	has := func(name string) (bool, error) {
+		_, err := rt.Stat(filepath.Join(dir, name), false)
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return err == nil, err
+	}
+	plain, err := has(manifestFile(false))
+	if err != nil {
+		return false, err
+	}
+	encrypted, err := has(manifestFile(true))
+	switch {
+	case err != nil:
+		return false, err
+	case plain && encrypted:
+		return false, fmt.Errorf("%s: %w: it has a manifest that is encrypted and one that is not", dir, ErrCorrupt)
+	case !plain && !encrypted:
+		return false, fmt.Errorf("%s: %w (it has no %s)", dir, ErrNotBackup, ManifestName)
+	}
+	return encrypted, nil
 }
 
 // ReadManifest reads the manifest of the backup in dir, and checks it: its
 // format, its compression, and that every unit file it names is inside the
-// backup's directory of units, named once, and covers a kind there is.
-func ReadManifest(rt *toolkit.Runtime, dir string) (*Manifest, error) {
-	data, err := rt.ReadFile(filepath.Join(dir, ManifestName))
+// backup's directory of units, named once, and covers a kind there is. That of
+// an encrypted backup is opened with identities: ErrNeedsKey without any, and
+// ErrWrongKey when none of them fits.
+func ReadManifest(rt *toolkit.Runtime, dir string, identities ...age.Identity) (*Manifest, error) {
+	encrypted, err := IsEncrypted(rt, dir)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, fmt.Errorf("%s: %w (it has no %s)", dir, ErrNotBackup, ManifestName)
-		}
 		return nil, err
 	}
+	stored, err := rt.ReadFile(filepath.Join(dir, manifestFile(encrypted)))
+	if err != nil {
+		return nil, err
+	}
+	data := stored
+	if encrypted {
+		plain, err := decrypt(bytes.NewReader(stored), identities)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", dir, err)
+		}
+		if data, err = io.ReadAll(plain); err != nil {
+			return nil, fmt.Errorf("%s: %w: reading the manifest: %w", dir, ErrCorrupt, err)
+		}
+	}
+	m, err := ParseManifest(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", dir, err)
+	}
+	if m.Encrypted != encrypted {
+		return nil, fmt.Errorf("%s: %w: its manifest does not say rightly whether it is encrypted", dir, ErrCorrupt)
+	}
+	m.Checksum = checksum(stored)
+	return m, nil
+}
+
+// ParseManifest reads a manifest from what its file holds, decrypted, and
+// checks it as ReadManifest does, which sets its Checksum besides.
+func ParseManifest(data []byte) (*Manifest, error) {
 	var m Manifest
 	if err := json.Unmarshal(data, &m); err != nil {
-		return nil, fmt.Errorf("%s: %w: reading the manifest: %w", dir, ErrCorrupt, err)
+		return nil, fmt.Errorf("%w: reading the manifest: %w", ErrCorrupt, err)
 	}
 	if m.Format != FormatVersion {
-		return nil, fmt.Errorf("%s: backup format %d is not supported (this version reads format %d)", dir, m.Format, FormatVersion)
+		return nil, fmt.Errorf("backup format %d is not supported (this version reads format %d)", m.Format, FormatVersion)
 	}
 	if err := m.check(); err != nil {
-		return nil, fmt.Errorf("%s: %w: %w", dir, ErrCorrupt, err)
+		return nil, fmt.Errorf("%w: %w", ErrCorrupt, err)
 	}
 	m.resolveTables()
 	return &m, nil
@@ -379,8 +484,11 @@ func safeName(name string, limit int) string {
 
 // unitFile names the file of the index-th unit. The index keeps names
 // unique whatever the unit covers; the rest is for people looking at the
-// directory.
-func unitFile(index int, unit Unit, compression Compression) string {
+// directory, and left out of an encrypted backup, where it would tell.
+func unitFile(index int, unit Unit, compression Compression, encrypted bool) string {
+	if encrypted {
+		return filepath.Join(UnitsDir, fmt.Sprintf("%04d%s", index+1, EncryptedExt))
+	}
 	name := fmt.Sprintf("%04d-%s", index+1, safeName(string(unit.Phase), 40))
 	if !unit.Covers.Table.IsZero() {
 		name += "-" + safeName(unit.Covers.Table.String(), 80)
@@ -397,6 +505,7 @@ type UnitWriter struct {
 	entry      Unit
 	file       io.WriteCloser
 	stored     *countingWriter
+	encryptor  io.WriteCloser
 	compressor io.WriteCloser
 	sum        hash.Hash
 	closed     bool
@@ -405,9 +514,22 @@ type UnitWriter struct {
 // CreateUnit creates the file of the index-th unit of the backup in dir,
 // which Create made. unit's Phase, Covers, Chunk, Parallel and Cleanup are
 // kept; the writer fills in the rest. A file that is there already is not
-// overwritten.
-func CreateUnit(rt *toolkit.Runtime, dir string, index int, unit Unit, compression Compression) (*UnitWriter, error) {
-	unit.File = unitFile(index, unit, compression)
+// overwritten. With recipients the file is encrypted for them.
+func CreateUnit(rt *toolkit.Runtime, dir string, index int, unit Unit, compression Compression, recipients ...age.Recipient) (*UnitWriter, error) {
+	w, err := createUnit(rt, dir, index, unit, compression, recipients)
+	if err != nil {
+		return nil, err
+	}
+	if w.compressor, err = compression.Writer(w.encryptor); err != nil {
+		_ = w.file.Close()
+		return nil, err
+	}
+	return w, nil
+}
+
+// createUnit is CreateUnit, without what compresses.
+func createUnit(rt *toolkit.Runtime, dir string, index int, unit Unit, compression Compression, recipients []age.Recipient) (*UnitWriter, error) {
+	unit.File = unitFile(index, unit, compression, len(recipients) > 0)
 	unit.Bytes, unit.Size, unit.SHA256 = 0, 0, ""
 	w := &UnitWriter{entry: unit, sum: sha256.New()}
 	file, err := rt.OpenFile(filepath.Join(dir, unit.File), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
@@ -416,9 +538,12 @@ func CreateUnit(rt *toolkit.Runtime, dir string, index int, unit Unit, compressi
 	}
 	w.file = file
 	w.stored = &countingWriter{w: io.MultiWriter(file, w.sum)}
-	if w.compressor, err = compression.Writer(w.stored); err != nil {
-		_ = file.Close()
-		return nil, err
+	w.encryptor = nopWriteCloser{w.stored}
+	if len(recipients) > 0 {
+		if w.encryptor, err = age.Encrypt(w.stored, recipients...); err != nil {
+			_ = file.Close()
+			return nil, err
+		}
 	}
 	return w, nil
 }
@@ -436,7 +561,7 @@ func (w *UnitWriter) Close() error {
 		return nil
 	}
 	w.closed = true
-	err := errors.Join(w.compressor.Close(), w.file.Close())
+	err := errors.Join(w.compressor.Close(), w.encryptor.Close(), w.file.Close())
 	w.entry.Size = w.stored.n
 	w.entry.SHA256 = hex.EncodeToString(w.sum.Sum(nil))
 	return err
@@ -445,21 +570,12 @@ func (w *UnitWriter) Close() error {
 // Entry returns the unit's manifest entry. It is complete after Close.
 func (w *UnitWriter) Entry() Unit { return w.entry }
 
-// Opener is a runtime's file system that can also read a file as a stream.
-// Unit files are read through it where there is one.
-type Opener interface {
-	// Open opens the file at path, which is absolute, on the host, and leads
-	// through no link.
-	Open(path string) (io.ReadCloser, error)
-}
-
 // openFile opens a unit file of the backup in dir for reading, refusing one
 // that is not a regular file inside the backup's directory once links are
 // followed.
 //
 // The runtime can only read a file whole, and a unit may be larger than
-// memory, so this opens the file's host path: with the runtime's file system
-// if that is an Opener, and otherwise with the os package.
+// memory, so this opens the file's host path.
 func openFile(rt *toolkit.Runtime, dir, file string) (io.ReadCloser, error) {
 	if !unitPath(file) {
 		return nil, fmt.Errorf("%w: unit file %q is not in the backup's %s directory", ErrCorrupt, file, UnitsDir)
@@ -488,32 +604,144 @@ func openFile(rt *toolkit.Runtime, dir, file string) (io.ReadCloser, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("%w: unit file %s is not a regular file", ErrCorrupt, file)
 	}
-	if fsys, ok := rt.FS().(Opener); ok {
-		return fsys.Open(real)
-	}
 	return os.Open(real)
 }
 
-// OpenUnit opens a unit's content, decompressed.
-func OpenUnit(rt *toolkit.Runtime, dir string, m *Manifest, unit Unit) (io.ReadCloser, error) {
+// OpenUnit opens a unit's content, decrypted with identities when the backup
+// is encrypted, and decompressed. Reading to its end checks the file's size and
+// checksum once more: one that changed after Verify ends in ErrCorrupt.
+func OpenUnit(rt *toolkit.Runtime, dir string, m *Manifest, unit Unit, identities ...age.Identity) (io.ReadCloser, error) {
 	file, err := openFile(rt, dir, unit.File)
 	if err != nil {
 		return nil, err
 	}
-	reader, err := m.Compression.Reader(file)
+	stored := checked(file, unit)
+	opened := io.Reader(stored)
+	if m.Encrypted {
+		if opened, err = decrypt(stored, identities); err != nil {
+			_ = file.Close()
+			return nil, fmt.Errorf("%s: %w", unit.File, err)
+		}
+	}
+	reader, err := m.Compression.Reader(opened)
 	if err != nil {
 		_ = file.Close()
 		return nil, fmt.Errorf("%s: %w", unit.File, err)
 	}
-	return &unitReader{Reader: reader, close: func() error { return errors.Join(reader.Close(), file.Close()) }}, nil
+	return &unitReader{content: reader, stored: stored, close: func() error { return errors.Join(reader.Close(), file.Close()) }}, nil
+}
+
+// checkedReader reads a unit's file as stored, and knows whether it was what
+// the manifest says.
+type checkedReader struct {
+	r    io.Reader
+	unit Unit
+	sum  hash.Hash
+	n    int64
+}
+
+func checked(r io.Reader, unit Unit) *checkedReader {
+	return &checkedReader{r: r, unit: unit, sum: sha256.New()}
+}
+
+func (c *checkedReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	_, _ = c.sum.Write(p[:n])
+	return n, err
+}
+
+// finish reads what is left, and says what is wrong with the whole.
+func (c *checkedReader) finish() error {
+	if _, err := io.Copy(io.Discard, c); err != nil {
+		return err
+	}
+	if c.n != c.unit.Size {
+		return fmt.Errorf("is %d bytes, the manifest says %d", c.n, c.unit.Size)
+	}
+	if hex.EncodeToString(c.sum.Sum(nil)) != c.unit.SHA256 {
+		return errors.New("checksum does not match")
+	}
+	return nil
 }
 
 type unitReader struct {
-	io.Reader
-	close func() error
+	content io.Reader
+	stored  *checkedReader
+	done    bool
+	close   func() error
+}
+
+func (r *unitReader) Read(p []byte) (int, error) {
+	n, err := r.content.Read(p)
+	if err == io.EOF && !r.done {
+		if bad := r.stored.finish(); bad != nil {
+			return n, fmt.Errorf("%w: %s: %w", ErrCorrupt, r.stored.unit.File, bad)
+		}
+		r.done = true
+	}
+	return n, err
 }
 
 func (r *unitReader) Close() error { return r.close() }
+
+// Encrypt makes an encrypted backup in dir, which must not exist, of one that
+// is not: the backup m describes, whose unit files as stored open gives. It
+// reads each once, and none of it is written but encrypted for recipients.
+// Every file is checked against m, and one that does not match is ErrCorrupt.
+// A failure leaves nothing behind. It returns the new backup's manifest, which
+// is m's but for the files.
+func Encrypt(ctx context.Context, rt *toolkit.Runtime, m *Manifest, open func(Unit) (io.ReadCloser, error), dir string, recipients ...age.Recipient) (_ *Manifest, err error) {
+	if len(recipients) == 0 {
+		return nil, errors.New("encrypting a backup needs a key")
+	}
+	if m.Encrypted {
+		return nil, errors.New("the backup is encrypted already")
+	}
+	if err := Create(rt, dir); err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			_ = rt.Remove(dir, true)
+		}
+	}()
+	out := *m
+	out.Encrypted, out.Units = true, make([]Unit, len(m.Units))
+	for i, unit := range m.Units {
+		if out.Units[i], err = encryptUnit(ctx, rt, dir, i, unit, m.Compression, open, recipients); err != nil {
+			return nil, fmt.Errorf("%s: %w", unit.File, err)
+		}
+	}
+	if err := WriteManifest(rt, dir, &out, recipients...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func encryptUnit(ctx context.Context, rt *toolkit.Runtime, dir string, index int, unit Unit, compression Compression, open func(Unit) (io.ReadCloser, error), recipients []age.Recipient) (_ Unit, err error) {
+	file, err := open(unit)
+	if err != nil {
+		return Unit{}, err
+	}
+	defer func() { err = errors.Join(err, file.Close()) }()
+	w, err := createUnit(rt, dir, index, unit, compression, recipients)
+	if err != nil {
+		return Unit{}, err
+	}
+	w.compressor = nopWriteCloser{io.Discard} // the file is compressed already
+	stored := checked(contextReader{ctx, file}, unit)
+	_, err = io.Copy(w.encryptor, stored)
+	if err = errors.Join(err, w.Close()); err != nil {
+		return Unit{}, err
+	}
+	if err := stored.finish(); err != nil {
+		return Unit{}, fmt.Errorf("%w: %w", ErrCorrupt, err)
+	}
+	done := w.Entry()
+	done.Bytes = unit.Bytes
+	return done, nil
+}
 
 // Verify checks every unit file of the backup in dir against the manifest:
 // that it is there, of the recorded size, and has the recorded checksum.
@@ -549,30 +777,19 @@ func verifyUnit(ctx context.Context, rt *toolkit.Runtime, dir string, unit Unit)
 		return err
 	}
 	defer func() { _ = file.Close() }()
-	sum := sha256.New()
-	size, err := io.Copy(sum, contextReader{ctx, file})
-	if err != nil {
-		return err
-	}
-	if size != unit.Size {
-		return fmt.Errorf("is %d bytes, the manifest says %d", size, unit.Size)
-	}
-	if got := hex.EncodeToString(sum.Sum(nil)); got != unit.SHA256 {
-		return errors.New("checksum does not match")
-	}
-	return nil
+	return checked(contextReader{ctx, file}, unit).finish()
 }
 
 // Extract writes the content of the backup's units to w, decompressed, in
 // the order a restore loads them, and returns how many bytes it wrote. It
 // does not verify the backup first; Verify does.
-func Extract(ctx context.Context, rt *toolkit.Runtime, dir string, m *Manifest, w io.Writer) (int64, error) {
+func Extract(ctx context.Context, rt *toolkit.Runtime, dir string, m *Manifest, w io.Writer, identities ...age.Identity) (int64, error) {
 	var written int64
 	for _, unit := range m.Units {
 		if err := ctx.Err(); err != nil {
 			return written, err
 		}
-		reader, err := OpenUnit(rt, dir, m, unit)
+		reader, err := OpenUnit(rt, dir, m, unit, identities...)
 		if err != nil {
 			return written, err
 		}
@@ -588,14 +805,20 @@ func Extract(ctx context.Context, rt *toolkit.Runtime, dir string, m *Manifest, 
 // Entry is a backup found in a directory of backups.
 type Entry struct {
 	// Dir is the backup's directory.
-	Dir      string    `json:"dir"`
-	Manifest *Manifest `json:"manifest"`
+	Dir string
+	// Manifest is nil when it could not be read, and Err says why:
+	// ErrNeedsKey or ErrWrongKey when it is encrypted, and otherwise what is
+	// wrong with it.
+	Manifest *Manifest
+	Err      error
 }
 
-// List returns the finished backups directly inside root, newest first. A
-// directory that does not exist yet holds none. What is not a finished
-// backup (no manifest, one that cannot be read, a stray file) is left out.
-func List(rt *toolkit.Runtime, root string) ([]Entry, error) {
+// List returns the finished backups directly inside root, newest first, and
+// those whose manifest cannot be read after them, by name. A directory that
+// does not exist yet holds none. What has no manifest is no finished backup,
+// and left out, as is a stray file. Encrypted ones are opened with what
+// identities gives, which is called only when there is one.
+func List(rt *toolkit.Runtime, root string, identities func() []age.Identity) ([]Entry, error) {
 	children, err := rt.ReadDir(root)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -603,19 +826,38 @@ func List(rt *toolkit.Runtime, root string) ([]Entry, error) {
 		}
 		return nil, err
 	}
+	if identities == nil {
+		identities = func() []age.Identity { return nil }
+	}
+	identities = sync.OnceValue(identities)
 	entries := []Entry{}
 	for _, child := range children {
 		if !child.IsDir() {
 			continue
 		}
-		dir := filepath.Join(root, child.Name())
-		manifest, err := ReadManifest(rt, dir)
-		if err != nil {
+		entry := Entry{Dir: filepath.Join(root, child.Name())}
+		encrypted, err := IsEncrypted(rt, entry.Dir)
+		switch {
+		case errors.Is(err, ErrNotBackup):
 			continue
+		case err != nil:
+			entry.Err = err
+		case encrypted:
+			entry.Manifest, entry.Err = ReadManifest(rt, entry.Dir, identities()...)
+		default:
+			entry.Manifest, entry.Err = ReadManifest(rt, entry.Dir)
 		}
-		entries = append(entries, Entry{Dir: dir, Manifest: manifest})
+		entries = append(entries, entry)
 	}
 	slices.SortStableFunc(entries, func(a, b Entry) int {
+		switch {
+		case a.Manifest == nil && b.Manifest == nil:
+			return strings.Compare(a.Dir, b.Dir)
+		case a.Manifest == nil:
+			return 1
+		case b.Manifest == nil:
+			return -1
+		}
 		if c := b.Manifest.CreatedAt.Compare(a.Manifest.CreatedAt); c != 0 {
 			return c
 		}

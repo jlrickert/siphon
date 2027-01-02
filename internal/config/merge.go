@@ -6,7 +6,8 @@ import (
 )
 
 // MergeConfig returns overlay merged over base, neither of which it
-// changes. Scalars set in overlay win. Connections merge key by key (see
+// changes. Scalars set in overlay win, and so do the keys of backups, as a list
+// and as one of the three ways to give the private one. Connections merge key by key (see
 // mergeConnection); table groups and transfer profiles are replaced whole
 // per key.
 func MergeConfig(base, overlay *Config) *Config {
@@ -20,6 +21,13 @@ func MergeConfig(base, overlay *Config) *Config {
 	merged.DefaultConnection = pick(base.DefaultConnection, overlay.DefaultConnection)
 	merged.BackupDir = pick(base.BackupDir, overlay.BackupDir)
 	merged.BackupNameFormat = pick(base.BackupNameFormat, overlay.BackupNameFormat)
+	if overlay.EncryptFor != nil {
+		// Replaced whole, so that an empty list encrypts nothing.
+		merged.EncryptFor = overlay.EncryptFor
+	}
+	if len(overlay.identityForms()) > 0 {
+		merged.IdentityFile, merged.IdentityEnv, merged.IdentityCommand = overlay.IdentityFile, overlay.IdentityEnv, overlay.IdentityCommand
+	}
 	merged.Connections = mergeEntries(base.Connections, overlay.Connections, mergeConnection)
 	merged.TableGroups = mergeEntries(base.TableGroups, overlay.TableGroups,
 		func(_, ov *TableGroup) *TableGroup { return ov })

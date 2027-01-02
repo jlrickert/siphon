@@ -13,6 +13,7 @@ import (
 	"text/template"
 	"time"
 
+	"github.com/jlrickert/siphon/archive"
 	"github.com/jlrickert/siphon/engine"
 	"github.com/jlrickert/siphon/internal/config"
 )
@@ -147,15 +148,20 @@ func (o *Ops) names(of func(*config.Config) []string) []string {
 	return of(cfg)
 }
 
-// BackupNames lists the backups in the backup directory, for completion.
-func (o *Ops) BackupNames(ctx context.Context) []string {
-	list, err := o.BackupList(ctx, BackupListRequest{})
+// BackupNames lists the backups in the backup directory, for completion. No
+// key is asked for: an encrypted backup is named as its directory is.
+func (o *Ops) BackupNames(context.Context) []string {
+	c, err := o.begin()
 	if err != nil {
 		return nil
 	}
-	names := make([]string, 0, len(list.Backups))
-	for _, b := range list.Backups {
-		names = append(names, filepath.Base(b.Dir))
+	entries, err := archive.List(o.rt, c.backups, nil)
+	if err != nil {
+		return nil
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, filepath.Base(entry.Dir))
 	}
 	return names
 }

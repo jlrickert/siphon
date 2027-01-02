@@ -44,6 +44,9 @@ const (
 	CodeNoSuchBackup       Code = "no-such-backup"
 	CodeNotBackup          Code = "not-a-backup"
 	CodeCorrupt            Code = "corrupt"
+	CodeNeedsKey           Code = "needs-key"
+	CodeWrongKey           Code = "wrong-key"
+	CodeNoIdentity         Code = "no-identity"
 	CodeToolNotFound       Code = "tool-not-found"
 	CodeSomeFailed         Code = "connections-failed"
 	CodeSSH                Code = "ssh"
@@ -81,6 +84,9 @@ var codes = []struct {
 	{siphon.ErrNotEmpty, CodeNotEmpty},
 	{siphon.ErrRestoreWhole, CodeRestoreWhole},
 	{siphon.ErrNotBackup, CodeNotBackup},
+	{ErrNoIdentity, CodeNoIdentity},
+	{siphon.ErrNeedsKey, CodeNeedsKey},
+	{siphon.ErrWrongKey, CodeWrongKey},
 	{siphon.ErrCorrupt, CodeCorrupt},
 	{siphon.ErrToolNotFound, CodeToolNotFound},
 	{engine.ErrUnsupported, CodeUnsupported},

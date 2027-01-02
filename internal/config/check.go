@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/jlrickert/siphon/archive"
 	"github.com/jlrickert/siphon/engine"
 	"go.yaml.in/yaml/v4"
 )
@@ -71,6 +72,7 @@ func (c *Config) problems(complete bool) []Problem {
 		}
 	}
 	f.empty(setting{"backup_dir", c.BackupDir}, setting{"backup_name_format", c.BackupNameFormat})
+	c.checkKeys(f)
 
 	for _, name := range sortedKeys(c.Connections) {
 		f.problems = append(f.problems, c.Connections[name].problems(name, complete)...)
@@ -91,6 +93,37 @@ func (c *Config) problems(complete bool) []Problem {
 	}
 	return f.problems
 }
+
+// checkKeys checks the keys of backups: public ones to encrypt for, and one way
+// to give the private one.
+func (c *Config) checkKeys(f *faults) {
+	for _, key := range c.EncryptFor {
+		switch {
+		case key == "":
+			f.add("encrypt_for", "a key is empty")
+		case IsPublicKey(key):
+			if _, err := archive.ParseRecipient(key); err != nil {
+				f.add("encrypt_for", "%s", err)
+			}
+		case strings.HasPrefix(strings.ToUpper(key), "AGE-SECRET-KEY"):
+			f.add("encrypt_for", "holds a private key: give its public key, and the private one with identity_file, identity_env or identity_command")
+		}
+	}
+	if forms := c.identityForms(); len(forms) > 1 {
+		f.add(forms[1], "the private key is given more than one way (%s): keep one", strings.Join(forms, ", "))
+	}
+	f.empty(setting{"identity_file", c.IdentityFile})
+	if c.IdentityEnv != nil && *c.IdentityEnv == "" {
+		f.add("identity_env", "names no environment variable")
+	}
+	if c.IdentityCommand != nil && (len(c.IdentityCommand) == 0 || c.IdentityCommand[0] == "") {
+		f.add("identity_command", "names no program")
+	}
+}
+
+// IsPublicKey reports whether an entry of encrypt_for is a key, rather than a
+// file of keys.
+func IsPublicKey(entry string) bool { return strings.HasPrefix(entry, "age1") }
 
 // faults collects the problems of what is under one key.
 type faults struct {

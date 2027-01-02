@@ -31,14 +31,18 @@
 //   - A restore verifies every file of the backup before it connects to
 //     anything, and again when it runs, since a dry run or an approval may
 //     come between.
+//   - Whoever makes a backup needs public keys alone. The private ones are asked
+//     for (Options.Identities) when an encrypted backup is read, and not before.
 //   - A recovery backup that fails stops its transfer before anything is
 //     written. It reads over the connection the transfer already has.
 package siphon
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
+	"filippo.io/age"
 	"github.com/jlrickert/cli-toolkit/toolkit"
 	"github.com/jlrickert/siphon/engine"
 	"github.com/jlrickert/siphon/internal/proc"
@@ -50,6 +54,8 @@ type Client struct {
 	engines   map[engine.Kind]engine.Engine
 	connector engine.Connector
 	lookPath  proc.LookFunc
+	// identities is never nil.
+	identities func(context.Context) ([]age.Identity, error)
 }
 
 // Options configures a Client.
@@ -64,6 +70,10 @@ type Options struct {
 	// LookPath finds a client program by its name. Nil looks on the
 	// runtime's PATH.
 	LookPath func(name string) (string, error)
+	// Identities gives the private keys that encrypted backups are opened with.
+	// It is called when an operation reads a backup that is encrypted, once for
+	// each. Nil is none: such a backup is then ErrNeedsKey.
+	Identities func(context.Context) ([]age.Identity, error)
 }
 
 // New makes a Client.
@@ -85,7 +95,11 @@ func New(opts Options) (*Client, error) {
 	if look == nil {
 		look = proc.LookPath(rt)
 	}
-	c := &Client{rt: rt, engines: map[engine.Kind]engine.Engine{}, connector: opts.Connector, lookPath: look}
+	identities := opts.Identities
+	if identities == nil {
+		identities = func(context.Context) ([]age.Identity, error) { return nil, nil }
+	}
+	c := &Client{rt: rt, engines: map[engine.Kind]engine.Engine{}, connector: opts.Connector, lookPath: look, identities: identities}
 	for _, e := range opts.Engines {
 		if e == nil {
 			return nil, errors.New("siphon: a nil engine")

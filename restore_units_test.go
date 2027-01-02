@@ -187,7 +187,7 @@ func TestRestoreUnits_WholeOnly(t *testing.T) {
 		divided, err := dividedTables(m, units, sel)
 		require.NoError(t, err)
 		require.Equal(t, slices.Contains(sel.Exclude, "events") || len(sel.Tables) > 0, !divided[object("events")])
-		_, _, err = c.divide("/nowhere", m, units, divided, sel, fake)
+		_, _, err = c.divide("/nowhere", m, nil, units, divided, sel, fake)
 		require.ErrorIs(t, err, ErrRestoreWhole, "%#v", sel)
 	}
 	_, _, err = restoreUnits(m, Only{Kinds: []ObjectKind{KindViews}})

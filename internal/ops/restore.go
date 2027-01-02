@@ -21,11 +21,12 @@ type RestoreRequest struct {
 	Skip    []string `json:"skip,omitempty" jsonschema:"leave these out: views, routines, events, triggers"`
 	Only    []string `json:"only,omitempty" jsonschema:"restore just these and no tables: views, routines, events, triggers"`
 
-	Force          bool   `json:"force,omitempty" jsonschema:"restore into a database that is not empty; what the backup holds replaces what is there of the same name"`
-	CreateDatabase bool   `json:"create_database,omitempty" jsonschema:"create the database when its server does not have it"`
-	Jobs           int    `json:"jobs,omitempty" short:"j" jsonschema:"steps to load at once; 0 chooses"`
-	OnError        string `json:"on_error,omitempty" jsonschema:"after a step fails: stop (the default) or continue"`
-	DryRun         bool   `json:"dry_run,omitempty" short:"n" jsonschema:"verify the backup, plan it and say what would be done, and do nothing"`
+	Force          bool `json:"force,omitempty" jsonschema:"restore into a database that is not empty; what the backup holds replaces what is there of the same name"`
+	CreateDatabase bool `json:"create_database,omitempty" jsonschema:"create the database when its server does not have it"`
+	Jobs           int  `json:"jobs,omitempty" short:"j" jsonschema:"steps to load at once; 0 chooses"`
+	Unlock
+	OnError string `json:"on_error,omitempty" jsonschema:"after a step fails: stop (the default) or continue"`
+	DryRun  bool   `json:"dry_run,omitempty" short:"n" jsonschema:"verify the backup, plan it and say what would be done, and do nothing"`
 }
 
 // RestoreResult is what a restore did, or in a dry run would do.
@@ -41,7 +42,7 @@ type RestoreResult struct {
 // backup is checked before anything connects.
 func (o *Ops) Restore(ctx context.Context, req RestoreRequest, onEvent func(engine.Event)) (_ *RestoreResult, err error) {
 	defer classify(OpRestore, &err)
-	c, err := o.begin()
+	c, err := o.beginReading(req.Unlock)
 	if err != nil {
 		return nil, err
 	}
@@ -54,7 +55,7 @@ func (o *Ops) Restore(ctx context.Context, req RestoreRequest, onEvent func(engi
 		return nil, fmt.Errorf("%w (--force)", err)
 	}
 	if err != nil {
-		return nil, err
+		return nil, withKeyHint(err)
 	}
 	defer func() { _ = job.Close() }()
 	result := &RestoreResult{

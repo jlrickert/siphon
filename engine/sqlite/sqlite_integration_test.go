@@ -43,7 +43,7 @@ func newHarness(t *testing.T) *harness {
 	sb := sandbox.NewSandbox(t, nil)
 	rt := sb.Runtime()
 	require.NoError(t, rt.Mkdir("/data", 0o755, true))
-	client, err := siphon.New(siphon.Options{Runtime: rt, Engines: []engine.Engine{sqlite.New()}, Connector: connect.Direct(rt), LookPath: exec.LookPath})
+	client, err := siphon.New(siphon.Options{Runtime: rt, Engines: []engine.Engine{sqlite.New()}, Connector: connect.Direct(rt), LookPath: exec.LookPath, Identities: conformance.Identities})
 	require.NoError(t, err)
 	return &harness{t: t, rt: rt, client: client}
 }

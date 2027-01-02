@@ -156,6 +156,9 @@ func (c *call) transferRequest(req TransferRequest) (lib siphon.TransferRequest,
 	}
 	lib.To = siphon.ToDatabase{Target: to, CreateDatabase: req.CreateDatabase}
 	if !req.NoBackup && lib.Content != engine.ContentDataAppend {
+		if lib.EncryptFor, err = c.encryptFor(nil, false); err != nil {
+			return lib, err
+		}
 		lib.RecoveryDir, err = c.newBackupDir("recovery-", to)
 	}
 	return lib, err
