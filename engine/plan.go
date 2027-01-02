@@ -121,6 +121,11 @@ type Loader struct {
 	// Files are as DumpPlan.Files.
 	Files   map[string]string
 	Notices []Notice
+	// Restrict has the command take nothing but SQL from what goes through it,
+	// for a program that obeys commands of its own too. What a backup holds
+	// goes through it, as somebody else may have written that. It is nil where
+	// Call alone sees to it.
+	Restrict Rewrite
 }
 
 // Notice is something a person should know: a warning about a plan, a

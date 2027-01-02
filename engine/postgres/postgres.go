@@ -38,8 +38,10 @@
 //   - Every load is one transaction that stops at its first error, so a step
 //     that fails leaves nothing of itself.
 //   - pg_dump 17 and later open with a setting older servers reject; every
-//     rewrite replaces it, at the top of a dump only. \restrict lines need psql
-//     17.6 or later to load.
+//     rewrite replaces it, at the top of a dump only.
+//   - A backup loads through restrict, so that psql runs none of its own
+//     commands in it. That, like the \restrict lines of newer dumps, needs psql
+//     17.6 or a release of other series from then on.
 package postgres
 
 import (

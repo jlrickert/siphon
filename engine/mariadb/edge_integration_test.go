@@ -4,6 +4,7 @@ package mariadb_test
 
 import (
 	"database/sql"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -168,4 +169,32 @@ func TestTransfer_AFailedAppendLeavesNothing(t *testing.T) {
 		Read: engine.PerTable{ChunkRows: 50000}, Content: engine.ContentDataAppend})
 	require.ErrorIs(t, err, siphon.ErrTransferFailed)
 	require.EqualValues(t, 1, queryInt(t, to.db, "SELECT count(*) FROM a"))
+}
+
+// A backup is data: the client runs no program in one that somebody else
+// wrote, and sends the server none of this machine's files.
+func TestRestore_RunsNoProgramAndReadsNoFile(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	ran, file := filepath.Join(dir, "ran"), filepath.Join(dir, "file")
+	require.NoError(t, os.WriteFile(file, []byte("private\n"), 0o600))
+	for name, c := range map[string]struct{ sql, cleanup string }{
+		"a program":    {sql: "\\! touch " + ran + "\n;\n"},
+		"system":       {sql: "system touch " + ran + "\n;\n"},
+		"a file":       {sql: "LOAD DATA LOCAL INFILE '" + file + "' INTO TABLE a;\n"},
+		"source":       {sql: "source " + file + "\n;\n"},
+		"to clean up":  {sql: "SELECT nothing;\n", cleanup: "\\! touch " + ran + "\n"},
+		"its own file": {sql: "SELECT nothing;\n", cleanup: "LOAD DATA LOCAL INFILE '" + file + "' INTO TABLE a;\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			to := newSide(t, dst, "dst", "CREATE TABLE a (b text)")
+			j, err := newClient(t).PrepareRestore(stacktest.Context(t), siphon.RestoreRequest{Dir: stacktest.Forge(t, engine.MariaDB, c.sql, c.cleanup), To: to.Target, Force: true})
+			require.NoError(t, err)
+			defer func() { _ = j.Close() }()
+			_, err = j.Run(stacktest.Context(t), nil)
+			require.ErrorIs(t, err, siphon.ErrRestoreFailed)
+			require.NoFileExists(t, ran)
+			require.Zero(t, queryInt(t, to.db, "SELECT count(*) FROM a"))
+		})
+	}
 }

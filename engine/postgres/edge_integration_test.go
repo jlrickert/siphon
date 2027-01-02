@@ -339,3 +339,33 @@ func TestSession_QueryRefusesCopy(t *testing.T) {
 		require.ErrorIs(t, err, engine.ErrUnsupported)
 	}
 }
+
+// A backup is data: psql runs none of its own commands in one that somebody
+// else wrote, which could run any program.
+func TestRestore_RunsNoProgram(t *testing.T) {
+	t.Parallel()
+	ran := filepath.Join(t.TempDir(), "ran")
+	run := `\! touch ` + ran + "\n"
+	for name, c := range map[string]struct{ sql, cleanup string }{
+		"bare":                     {sql: run},
+		"let out by its own key":   {sql: "\\restrict k\nCREATE TABLE a ();\n\\unrestrict k\n" + run + "\\unrestrict k\n"},
+		"inside a statement":       {sql: "SELECT 1 " + run + ";\n"},
+		"as the argument":          {sql: "\\unrestrict `touch " + ran + "`\n"},
+		"after rows":               {sql: "CREATE TABLE a (b text);\nCOPY a FROM stdin;\nx\n\\.\n" + run},
+		"output":                   {sql: "\\o |touch " + ran + "\nSELECT 1;\n"},
+		"a program's rows":         {sql: "CREATE TABLE a (b text);\n\\copy a from program 'touch " + ran + "'\n"},
+		"to clean up":              {sql: "SELECT 1/0;\n", cleanup: run},
+		"to clean up, with a lock": {sql: "SELECT 1/0;\n", cleanup: "\\restrict k\n\\unrestrict k\n" + run},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dst := newDatabase(t, pgDst, "dst")
+			j, err := newClient(t).PrepareRestore(stacktest.Context(t), siphon.RestoreRequest{Dir: stacktest.Forge(t, engine.PostgreSQL, c.sql, c.cleanup), To: dst})
+			require.NoError(t, err)
+			defer func() { _ = j.Close() }()
+			_, err = j.Run(stacktest.Context(t), nil)
+			require.ErrorIs(t, err, siphon.ErrRestoreFailed)
+			require.NoFileExists(t, ran)
+			require.Zero(t, number(t, dst, "SELECT count(*) FROM pg_class WHERE relname = 'a'"))
+		})
+	}
+}

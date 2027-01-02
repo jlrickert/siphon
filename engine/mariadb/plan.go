@@ -112,7 +112,8 @@ var optionEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\r", 
 
 // Loader plans the load into dst. --comments: without it the client takes
 // the comments out of a routine's or trigger's body before the server sees
-// them.
+// them. --binary-mode turns off the client's own commands, and --local-infile=0
+// LOAD DATA LOCAL, which would send files of this machine to the server.
 func (planner) Loader(dst engine.ToolAccess) (*engine.Loader, error) {
 	if dst.Database == "" {
 		return nil, errors.New("mariadb: the destination names no database")
@@ -122,7 +123,7 @@ func (planner) Loader(dst engine.ToolAccess) (*engine.Loader, error) {
 	if err != nil {
 		return nil, err
 	}
-	args = append(args, "--binary-mode", "--comments", "--max-allowed-packet=1G", "--", dst.Database)
+	args = append(args, "--binary-mode", "--local-infile=0", "--comments", "--max-allowed-packet=1G", "--", dst.Database)
 	loader.Call = engine.ToolCall{Tool: LoadTool, Aliases: loadAliases, Args: args}
 	return loader, nil
 }

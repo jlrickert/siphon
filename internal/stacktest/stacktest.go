@@ -11,6 +11,7 @@ package stacktest
 
 import (
 	"context"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/jlrickert/cli-toolkit/toolkit"
 	"github.com/jlrickert/siphon"
+	"github.com/jlrickert/siphon/archive"
 	"github.com/jlrickert/siphon/connect"
 	"github.com/jlrickert/siphon/engine"
 	"github.com/jlrickert/siphon/internal/conformance"
@@ -135,4 +137,23 @@ func Codes(notices []engine.Notice) []string {
 		codes = append(codes, n.Code)
 	}
 	return codes
+}
+
+// Forge writes a backup with sql as its one file, as somebody else could, and
+// returns its directory. cleanup is what its manifest has a restore do when
+// that did not load.
+func Forge(t *testing.T, kind engine.Kind, sql, cleanup string) string {
+	t.Helper()
+	rt, dir := Runtime(t), filepath.Join(t.TempDir(), "backup")
+	require.NoError(t, archive.Create(rt, dir))
+	table := engine.Object{Name: "a"}
+	w, err := archive.CreateUnit(rt, dir, 1, archive.Unit{Phase: "schema", Covers: engine.Coverage{Kind: engine.CoverTable, Table: table}, Cleanup: cleanup}, archive.None)
+	require.NoError(t, err)
+	_, err = io.WriteString(w, sql)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	require.NoError(t, archive.WriteManifest(rt, dir, &archive.Manifest{
+		Format: archive.FormatVersion, Engine: kind, Database: "a", Compression: archive.None, Tables: []engine.Object{table}, Units: []archive.Unit{w.Entry()},
+	}))
+	return dir
 }

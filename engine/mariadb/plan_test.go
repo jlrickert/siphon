@@ -175,7 +175,7 @@ func TestDump_LoggedInAlready(t *testing.T) {
 	require.Empty(t, loader.Files)
 	require.Equal(t, []string{
 		"--no-defaults", "--skip-ssl", "--protocol=socket", "--socket=/tmp/siphon-session-2/s.sock", "--default-character-set=utf8mb4",
-		"--binary-mode", "--comments", "--max-allowed-packet=1G", "--", "copy",
+		"--binary-mode", "--local-infile=0", "--comments", "--max-allowed-packet=1G", "--", "copy",
 	}, loader.Call.Args)
 	require.NotContains(t, strings.Join(loader.Call.Args, " "), "never used")
 }
@@ -409,7 +409,7 @@ func TestLoader(t *testing.T) {
 	require.Equal(t, engine.ToolCall{Tool: LoadTool, Aliases: []string{"mysql"}, Args: []string{
 		"--defaults-file=" + engine.FileRef("destination.cnf"),
 		"--protocol=socket", "--socket=/tmp/siphon-x/mysql.sock", "--user=root", "--default-character-set=utf8mb4",
-		"--binary-mode", "--comments", "--max-allowed-packet=1G", "--", "copy",
+		"--binary-mode", "--local-infile=0", "--comments", "--max-allowed-packet=1G", "--", "copy",
 	}}, loader.Call)
 	require.Equal(t, map[string]string{"destination.cnf": "[client]\nloose-ssl-verify-server-cert=OFF\npassword=\"s3cret\"\n"}, loader.Files)
 

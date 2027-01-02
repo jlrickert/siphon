@@ -328,15 +328,39 @@ func (j *RestoreJob) run(ctx context.Context, onEvent func(engine.Event)) (*Rest
 	if err != nil {
 		return nil, err
 	}
+	steps, err := restricted(j.steps, j.dst.loader.Restrict)
+	if err != nil {
+		return nil, err
+	}
 	ran, err := j.c.runSteps(ctx, job.Options{
-		Steps: j.steps, Files: j.dst.loader.Files,
-		Source: &unitSource{rt: rt, dir: j.req.Dir, manifest: j.manifest, units: j.units, identities: j.identities, definitions: j.definitions}, Sink: j.dst.sink(),
+		Steps: steps, Files: j.dst.loader.Files,
+		Source: &unitSource{rt: rt, dir: j.req.Dir, manifest: j.manifest, units: j.units, identities: j.identities, definitions: j.definitions, restrict: j.dst.loader.Restrict}, Sink: j.dst.sink(),
 		Jobs: j.jobs, ContinueOnError: j.req.ContinueOnError, ReduceError: j.dst.engine.Planner().ReduceError, OnEvent: onEvent,
 	}, ErrRestoreFailed)
 	return &RestoreResult{
 		From: j.From, To: j.To, Jobs: j.jobs, Steps: ran.Steps, Bytes: ran.Bytes,
 		Notices: append(slices.Clone(j.Notices), created...), Elapsed: rt.Clock().Now().Sub(start),
 	}, err
+}
+
+// restricted are steps whose Cleanup, which is the backup's too, goes through
+// restrict.
+func restricted(steps []engine.Step, restrict engine.Rewrite) ([]engine.Step, error) {
+	if restrict == nil {
+		return steps, nil
+	}
+	out := slices.Clone(steps)
+	for i := range out {
+		if out[i].Cleanup == "" {
+			continue
+		}
+		var sql strings.Builder
+		if err := restrict(strings.NewReader(out[i].Cleanup), &sql); err != nil {
+			return nil, err
+		}
+		out[i].Cleanup = sql.String()
+	}
+	return out, nil
 }
 
 // unitSource is where a restore's steps come from: each step's stream is
@@ -350,16 +374,18 @@ type unitSource struct {
 	identities []age.Identity
 	// definitions are in place of the content of some units.
 	definitions map[int][]byte
+	// restrict keeps the load from obeying what is not SQL (engine.Loader).
+	restrict engine.Rewrite
 }
 
 // Input opens the step's unit.
 func (s *unitSource) Input(_ context.Context, u job.Unit) (job.Input, error) {
 	if sql, ok := s.definitions[u.Index]; ok {
-		return job.Input{Reader: bytes.NewReader(sql)}, nil
+		return job.Input{Reader: bytes.NewReader(sql), Rewrite: s.restrict}, nil
 	}
 	reader, err := archive.OpenUnit(s.rt, s.dir, s.manifest, s.units[u.Index], s.identities...)
 	if err != nil {
 		return job.Input{}, err
 	}
-	return job.Input{Reader: reader, Done: func(error) error { return reader.Close() }}, nil
+	return job.Input{Reader: reader, Rewrite: s.restrict, Done: func(error) error { return reader.Close() }}, nil
 }

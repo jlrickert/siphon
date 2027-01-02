@@ -107,7 +107,7 @@ func (planner) Loader(dst engine.ToolAccess) (*engine.Loader, error) {
 		return nil, err
 	}
 	args = append(args, "--no-psqlrc", "--quiet", "--set=ON_ERROR_STOP=1", "--single-transaction")
-	return &engine.Loader{Call: engine.ToolCall{Tool: LoadTool, Args: args, Env: env}, Files: files}, nil
+	return &engine.Loader{Call: engine.ToolCall{Tool: LoadTool, Args: args, Env: env}, Files: files, Restrict: restrict}, nil
 }
 
 var messagePrefix = regexp.MustCompile(`^psql:[^ ]*:\d+: `)
