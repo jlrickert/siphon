@@ -221,7 +221,13 @@ func TestDump_LockAndKeepDefiner(t *testing.T) {
 	require.Contains(t, data, "--lock-tables")
 	require.NotContains(t, data, "--single-transaction")
 	for _, s := range plan.Steps {
-		require.Nil(t, s.Rewrite, "%s keeps its definer", s.Phase)
+		if s.Rewrite == nil {
+			continue
+		}
+		var out bytes.Buffer
+		line := "CREATE DEFINER=`root`@`%` VIEW v\n"
+		require.NoError(t, s.Rewrite(strings.NewReader(line), &out))
+		require.Equal(t, line, out.String(), "%s keeps its definer", s.Phase)
 	}
 }
 
@@ -528,6 +534,7 @@ func TestStripDefiner(t *testing.T) {
 		"CREATE ALGORITHM=UNDEFINED DEFINER=`app``x`@`%` SQL SECURITY DEFINER VIEW `v` AS select 1",
 		"/*!50017 DEFINER=`root`@`localhost`*/ /*!50003 TRIGGER t BEFORE INSERT ON x",
 		"/*!50013 DEFINER=root@localhost SQL SECURITY DEFINER */",
+		"CREATE DEFINER=\"go\"\"ne\"@\"10.0.0.%\" PROCEDURE \"ansi\"()",
 		"CREATE TABLE `t` (`definer` int)",
 		"  SET @x = 'CREATE DEFINER=`a`@`b` in a body';",
 		"INSERT INTO `t` VALUES ('CREATE DEFINER=`root`@`%` PROCEDURE'),",
@@ -539,6 +546,7 @@ func TestStripDefiner(t *testing.T) {
 		"CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `v` AS select 1",
 		"/*!50017*/ /*!50003 TRIGGER t BEFORE INSERT ON x",
 		"/*!50013 SQL SECURITY DEFINER */",
+		"CREATE PROCEDURE \"ansi\"()",
 		"CREATE TABLE `t` (`definer` int)",
 		"  SET @x = 'CREATE DEFINER=`a`@`b` in a body';",
 		"INSERT INTO `t` VALUES ('CREATE DEFINER=`root`@`%` PROCEDURE'),",
@@ -563,6 +571,18 @@ func TestLocalSequences(t *testing.T) {
 		require.Equal(t, line, string(change([]byte(line))))
 	}
 	require.Nil(t, eachLine(nil, nil))
+}
+
+func TestLocalViews(t *testing.T) {
+	t.Parallel()
+	change := localViews("sh`op")
+	require.Equal(t, "/*!50001 VIEW `big` AS select `orders`.`id` AS `id`,'it\\'s `sh``op`.' AS `it's`,`f`(1),`other`.`t`.`a` from `orders` */;\n",
+		string(change([]byte("/*!50001 VIEW `big` AS select `sh``op`.`orders`.`id` AS `id`,'it\\'s `sh``op`.' AS `it's`,`sh``op`.`f`(1),`other`.`t`.`a` from `orders` */;\n"))))
+	require.Equal(t, "CREATE ALGORITHM=UNDEFINED DEFINER=`a`@`%` SQL SECURITY DEFINER VIEW `v` AS select `t`.`id` AS `id` from `t`;\n",
+		string(change([]byte("CREATE ALGORITHM=UNDEFINED DEFINER=`a`@`%` SQL SECURITY DEFINER VIEW `v` AS select `sh``op`.`t`.`id` AS `id` from `t`;\n"))))
+	for _, line := range []string{"CREATE PROCEDURE `p`() SELECT `sh``op`.`t`.`id` FROM t ;;\n", "INSERT INTO `a` VALUES ('`sh``op`.`t`');\n", "/*!50001 VIEW `big` AS select 1 AS `a` */;\n"} {
+		require.Equal(t, line, string(change([]byte(line))))
+	}
 }
 
 func TestDump_Sequences(t *testing.T) {

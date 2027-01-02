@@ -48,9 +48,13 @@ func eachLine(changes ...lineRewrite) engine.Rewrite {
 	}
 }
 
-// definerClause matches a DEFINER clause as the server writes it, with the
-// space before it: DEFINER=`user`@`host`, or a bare word for each part.
-var definerClause = regexp.MustCompile("\\s+DEFINER\\s*=\\s*(`(?:[^`]|``)*`|'(?:[^']|'')*'|[\\w%.-]+)(@(`(?:[^`]|``)*`|'(?:[^']|'')*'|[\\w%.-]+))?")
+// account is a user's or a host's name as the server writes it in a DEFINER
+// clause: in backticks, in the double quotes of a routine made with
+// ANSI_QUOTES, or bare.
+const account = "(?:`(?:[^`]|``)*`|\"(?:[^\"]|\"\")*\"|'(?:[^']|'')*'|[\\w%.-]+)"
+
+// definerClause matches a DEFINER clause, with the space before it.
+var definerClause = regexp.MustCompile(`\s+DEFINER\s*=\s*` + account + `(?:@` + account + `)?`)
 
 var (
 	prefixCreate  = []byte("CREATE")
@@ -87,6 +91,30 @@ func localSequences(database string) lineRewrite {
 			return named.ReplaceAll(line, []byte("$1"))
 		}
 		return line
+	}
+}
+
+// viewLine begins the line that makes a view: whole, or as older releases of
+// the tool write it, the last of three versioned comments.
+var viewLine = regexp.MustCompile("^(?:CREATE (?:ALGORITHM=\\w+ )?(?:DEFINER=" + account + "(?:@" + account + ")? )?(?:SQL SECURITY \\w+ )?|/\\*!\\d+ )VIEW `")
+
+// localViews takes the name of the source's database off what a view uses. The
+// server leaves it out by itself, but not for a view whose owner is gone: that
+// one names its columns with it (`db`.`orders`.`id`), and would only load into
+// a database of the same name. Strings and other names are passed over whole.
+func localViews(database string) lineRewrite {
+	quoted := quoteIdent(database) + "."
+	token := regexp.MustCompile(`'(?:[^'\\]|\\.|'')*'|` + regexp.QuoteMeta(quoted) + "|`(?:[^`]|``)*`")
+	return func(line []byte) []byte {
+		if !bytes.Contains(line, []byte(quoted)) || !viewLine.Match(line) {
+			return line
+		}
+		return token.ReplaceAllFunc(line, func(found []byte) []byte {
+			if string(found) == quoted {
+				return nil
+			}
+			return found
+		})
 	}
 }
 

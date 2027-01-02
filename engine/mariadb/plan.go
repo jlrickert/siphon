@@ -204,8 +204,9 @@ type plan struct {
 	conn  []string
 	db    string
 	// definers and sequences change what defines views, triggers, routines
-	// and events, and what defines tables. Nil changes nothing.
-	definers, sequences lineRewrite
+	// and events, and what defines tables, and views what defines views. Nil
+	// changes nothing.
+	definers, sequences, views lineRewrite
 }
 
 // Dump plans reading spec from the source src reaches. facts are what the
@@ -229,6 +230,7 @@ func (planner) Dump(spec engine.Spec, facts engine.Facts, src engine.ToolAccess)
 		return cmp.Compare(known.order(a.Table), known.order(b.Table))
 	})
 	p := &plan{spec: spec, facts: known, out: &engine.DumpPlan{Files: map[string]string{}}, db: src.Database}
+	p.views = localViews(src.Database)
 	if p.conn, err = connection(src, sourceOptionFile, p.out.Files); err != nil {
 		return nil, err
 	}
@@ -391,7 +393,7 @@ func (p *plan) perTable(read engine.PerTable) error {
 	// so views that use each other load in any order.
 	if len(spec.Views) > 0 {
 		p.add(engine.Step{
-			Phase: PhaseViews, Covers: engine.Coverage{Kind: engine.CoverViews}, Rewrite: eachLine(p.definers),
+			Phase: PhaseViews, Covers: engine.Coverage{Kind: engine.CoverViews}, Rewrite: eachLine(p.definers, p.views),
 			Dump:    p.dump([]string{"--no-data", "--skip-triggers", "--add-drop-table"}, objectNames(spec.Views)...),
 			Cleanup: dropStandIns(spec.Views),
 		})
@@ -497,7 +499,7 @@ func (p *plan) snapshot() error {
 	}
 
 	step := engine.Step{
-		Phase: PhaseSnapshot, Covers: engine.Coverage{Kind: engine.CoverAll}, Rewrite: eachLine(p.sequences, p.definers),
+		Phase: PhaseSnapshot, Covers: engine.Coverage{Kind: engine.CoverAll}, Rewrite: eachLine(p.sequences, p.definers, p.views),
 		Dump: p.dump(options, objects...), Estimate: bytes, Cleanup: dropStandIns(spec.Views),
 	}
 	if spec.Content == engine.ContentDataReplace {
