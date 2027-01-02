@@ -37,7 +37,7 @@ func TestSchema_Shape(t *testing.T) {
 		require.Contains(t, profile, key)
 	}
 	// What only the command line gives is no profile's.
-	for _, key := range []string{"dry_run", "no_backup", "profile", "from_ssh"} {
+	for _, key := range []string{"dry_run", "backup_first", "profile", "from_ssh"} {
 		require.NotContains(t, profile, key)
 	}
 	require.Contains(t, schema.Defs, "ConnectionConfig")

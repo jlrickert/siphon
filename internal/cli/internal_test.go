@@ -64,7 +64,7 @@ func TestBindRequest_Transfer(t *testing.T) {
 	for _, name := range []string{
 		"from", "to", "from-ssh", "to-password-env", "profile", "table", "exclude", "group",
 		"include", "skip", "only", "limit", "since", "until", "time-column", "where", "structure-only", "data-only",
-		"append", "keep-definer", "snapshot", "lock", "create-database", "no-backup", "jobs", "chunk-rows",
+		"append", "keep-definer", "snapshot", "lock", "create-database", "backup-first", "jobs", "chunk-rows",
 		"on-error", "dry-run",
 	} {
 		require.NotNil(t, fs.Lookup(name), name)

@@ -137,12 +137,14 @@ func TestTransfer(t *testing.T) {
 	require.Contains(t, errOut, "orders")
 	require.Equal(t, 400, h.Rows("copy", "orders"))
 
-	// Again: what copy held is backed up first, and shown as it is.
+	// Again: what copy held is gone, or backed up first when asked for.
 	_, errOut = h.ok(append(transfer, "-t", "orders")...)
+	require.NotContains(t, errOut, "backup")
+	_, errOut = h.ok(append(transfer, "-t", "orders", "--backup-first")...)
 	require.Contains(t, errOut, "backup [1/")
 	require.Contains(t, errOut, "What dst held is backed up in ")
 
-	env := h.json(append(transfer, "-t", "orders")...)
+	env := h.json(append(transfer, "-t", "orders", "--backup-first")...)
 	var result struct {
 		Recovery struct {
 			Dir   string `json:"dir"`
@@ -183,7 +185,7 @@ func TestTransfer_ProfileAndFlags(t *testing.T) {
 	require.Contains(t, h.fails("transfer", "--profile", "nope", "-n"), "nightly")
 
 	// A condition is TABLE=SQL.
-	h.ok("transfer", "--from", "dev:shop", "--to", "dst:copy", "-t", "orders", "--where", "orders=id <= 3", "--no-backup")
+	h.ok("transfer", "--from", "dev:shop", "--to", "dst:copy", "-t", "orders", "--where", "orders=id <= 3")
 	require.Equal(t, 3, h.Rows("copy", "orders"))
 }
 
@@ -276,7 +278,7 @@ func TestFailedTransfer_NamesItsRecoveryBackup(t *testing.T) {
 	h.Server.Put("shop", fakeengine.Shop())
 	h.Server.Put("copy", fakeengine.Shop())
 	h.options = append(h.options, cli.WithOps(loadsFail))
-	args := []string{"transfer", "--from", "dev:shop", "--to", "dst:copy"}
+	args := []string{"transfer", "--from", "dev:shop", "--to", "dst:copy", "--backup-first"}
 	out, errOut, err := h.run(args...)
 	require.Error(t, err)
 	require.Empty(t, out)

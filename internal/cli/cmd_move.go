@@ -15,8 +15,8 @@ func newTransferCmd(app *App) *cobra.Command {
 		Short: "Copy a database, or part of one, into another",
 		Long: "Copy tables, views, triggers, routines and events from one database into\n" +
 			"another of the same engine, with the engine's own client tools. Each table\n" +
-			"taken is replaced in the destination, after what it held is backed up into\n" +
-			"the backup directory (--no-backup does not).\n\n" +
+			"taken is replaced in the destination, and what it held is gone. --backup-first\n" +
+			"backs that up into the backup directory first.\n\n" +
 			"--to may instead name a file ending in .sql, .sql.gz or .sql.zst, which is\n" +
 			"written, and no destination database is needed.\n\n" +
 			"Naming tables narrows the transfer to them: views are taken only when a\n" +

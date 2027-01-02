@@ -152,7 +152,7 @@ func TestTransfer_EncryptsItsRecoveryBackup(t *testing.T) {
 	key := newKey(t)
 	h.Write("mine.txt", key.String())
 	h.Configure("encrypt_for: [" + key.Recipient().String() + "]\nidentity_file: mine.txt\n")
-	r, err := h.Transfer(ctx(t), ops.TransferRequest{From: "dev:shop", To: "dst:copy"}, nil)
+	r, err := h.Transfer(ctx(t), ops.TransferRequest{From: "dev:shop", To: "dst:copy", BackupFirst: true}, nil)
 	require.NoError(t, err)
 	require.True(t, r.Recovery.Taken)
 	v, err := h.BackupVerify(ctx(t), ops.BackupVerifyRequest{Backup: filepath.Base(r.Recovery.Dir)})

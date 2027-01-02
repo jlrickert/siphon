@@ -35,7 +35,7 @@ type TransferRequest struct {
 	Snapshot       bool   `json:"snapshot,omitempty" yaml:"snapshot,omitempty" jsonschema:"read the source in one transaction: no row filters, one step"`
 	Lock           bool   `json:"lock,omitempty" yaml:"lock,omitempty" jsonschema:"lock each table while it is read"`
 	CreateDatabase bool   `json:"create_database,omitempty" yaml:"create_database,omitempty" jsonschema:"create the destination database when its server does not have it"`
-	NoBackup       bool   `json:"no_backup,omitempty" yaml:"-" jsonschema:"do not back up first what the destination would lose"`
+	BackupFirst    bool   `json:"backup_first,omitempty" yaml:"-" jsonschema:"back up first what the destination would lose, into the backup directory"`
 	Jobs           int    `json:"jobs,omitempty" yaml:"jobs,omitempty" short:"j" jsonschema:"steps to run at once; 0 chooses"`
 	ChunkRows      int64  `json:"chunk_rows,omitempty" yaml:"chunk_rows,omitempty" jsonschema:"split tables larger than this many rows; 0 is 100000, -1 never"`
 	OnError        string `json:"on_error,omitempty" yaml:"on_error,omitempty" jsonschema:"after a step fails: stop (the default) or continue with the steps that can still succeed"`
@@ -53,7 +53,7 @@ type TransferResult struct {
 	To   string `json:"to"`
 	Report
 	// Recovery is the backup taken first of what the destination would lose;
-	// nil when there is nothing to lose or no_backup.
+	// nil without backup_first, or when there is nothing to lose.
 	Recovery *Recovery `json:"recovery,omitempty"`
 }
 
@@ -67,7 +67,7 @@ type Recovery struct {
 	Bytes int64 `json:"bytes,omitempty"`
 }
 
-// Transfer copies a database, or part of one. Unless no_backup, what the
+// Transfer copies a database, or part of one. With backup_first, what the
 // destination would lose is backed up first into a new directory in the backup
 // directory.
 func (o *Ops) Transfer(ctx context.Context, req TransferRequest, onEvent func(engine.Event)) (_ *TransferResult, err error) {
@@ -155,7 +155,7 @@ func (c *call) transferRequest(req TransferRequest) (lib siphon.TransferRequest,
 		}
 	}
 	lib.To = siphon.ToDatabase{Target: to, CreateDatabase: req.CreateDatabase}
-	if !req.NoBackup && lib.Content != engine.ContentDataAppend {
+	if req.BackupFirst && lib.Content != engine.ContentDataAppend {
 		if lib.EncryptFor, err = c.encryptFor(nil, false); err != nil {
 			return lib, err
 		}

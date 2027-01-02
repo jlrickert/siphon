@@ -179,15 +179,24 @@ func TestTransfer(t *testing.T) {
 	require.NotEmpty(t, events)
 	require.Equal(t, 400, h.Rows("copy", "orders"))
 
-	// Again: what copy holds is backed up first, into the backup directory.
+	// Again: what copy holds is replaced, and not backed up.
 	again := ops.TransferRequest{From: "dev:shop", To: "dst:copy", Selection: ops.Selection{Tables: []string{"orders"}}}
+	r, err = h.Transfer(ctx(t), again, onEvent)
+	require.NoError(t, err)
+	require.Nil(t, r.Recovery)
+	list, err := h.BackupList(ctx(t), ops.BackupListRequest{})
+	require.NoError(t, err)
+	require.Empty(t, list.Backups)
+
+	// Asked for, a backup goes into the backup directory first.
+	again.BackupFirst = true
 	r, err = h.Transfer(ctx(t), again, onEvent)
 	require.NoError(t, err)
 	require.NotNil(t, r.Recovery)
 	require.True(t, r.Recovery.Taken)
 	root := filepath.Join(h.Paths.DataRoot, "backups")
 	require.Equal(t, filepath.Join(root, "recovery-dst-copy-2026-12-21-10-30-15"), r.Recovery.Dir)
-	list, err := h.BackupList(ctx(t), ops.BackupListRequest{})
+	list, err = h.BackupList(ctx(t), ops.BackupListRequest{})
 	require.NoError(t, err)
 	require.Len(t, list.Backups, 1)
 	require.Equal(t, 1, list.Backups[0].Tables)
@@ -197,8 +206,8 @@ func TestTransfer(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, filepath.Join(root, "recovery-dst-copy-2026-12-21-10-30-15-2"), r.Recovery.Dir)
 
-	// None when asked for none, or when rows are only added.
-	again.NoBackup = true
+	// Rows that are only added replace nothing.
+	again.Append, again.DryRun = true, true
 	r, err = h.Transfer(ctx(t), again, nil)
 	require.NoError(t, err)
 	require.Nil(t, r.Recovery)
@@ -286,7 +295,7 @@ func TestTransfer_Options(t *testing.T) {
 
 	// Rows since a date, by a time column.
 	r, err := h.Transfer(ctx(t), ops.TransferRequest{
-		From: "dev:shop", To: "dst:copy", NoBackup: true,
+		From: "dev:shop", To: "dst:copy",
 		Selection: ops.Selection{Tables: []string{"orders"}, Since: "2025-12-01", TimeColumn: []string{"orders=created_at"}},
 	}, nil)
 	require.NoError(t, err)

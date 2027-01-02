@@ -174,7 +174,7 @@ func everyCommand(t *testing.T, s siphonOn, src, copied, restored string) {
 	require.Contains(t, s.ok(t, append(transfer, "--create-database")...), "Copied")
 	require.Equal(t, rows, count(copied))
 	// Again: what the copy held is backed up first, but for a file's.
-	_, errOut, err := s.run(t, append(transfer, "-t", "orders,order_items")...)
+	_, errOut, err := s.run(t, append(transfer, "-t", "orders,order_items", "--backup-first")...)
 	require.NoError(t, err, errOut)
 	require.Equal(t, rows, count(copied))
 
