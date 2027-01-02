@@ -692,6 +692,40 @@ func TestTransfer_RecoveryBackupFailing(t *testing.T) {
 	require.Len(t, dst.Tables["orders"].Rows, 5, "nothing was written")
 }
 
+// A caller that keeps a record of its backups hears of this one while the
+// destination is as it was, and can still stop the transfer.
+func TestTransfer_OnRecovery(t *testing.T) {
+	t.Parallel()
+	for _, refused := range []error{nil, errors.New("no room for the record")} {
+		s := newStack(t)
+		s.server.Put("src", fakeengine.Shop())
+		old := fakeengine.Shop()
+		old.Tables["orders"].Rows = old.Tables["orders"].Rows[:5]
+		s.server.Put("dst", old)
+		ctx := context.Background()
+		calls := 0
+		job, err := s.client.PrepareTransfer(ctx, siphon.TransferRequest{
+			From: s.target("src", "src"), To: siphon.ToDatabase{Target: s.target("dst", "dst")}, RecoveryDir: "/backups/r",
+			OnRecovery: func(b *siphon.BackupResult) error {
+				calls++
+				require.NotEmpty(t, b.Manifest.Checksum)
+				dst, _ := s.server.Get("dst")
+				require.Len(t, dst.Tables["orders"].Rows, 5, "something was written before")
+				return refused
+			},
+		})
+		require.NoError(t, err)
+		result, err := job.Run(ctx, nil)
+		require.NoError(t, job.Close())
+		require.ErrorIs(t, err, refused)
+		require.Equal(t, 1, calls)
+		require.NotNil(t, result.Recovery)
+		if dst, _ := s.server.Get("dst"); refused != nil {
+			require.Len(t, dst.Tables["orders"].Rows, 5, "nothing was written")
+		}
+	}
+}
+
 // A view that is replaced takes its triggers with it, so they are in the
 // recovery backup too; and its steps are told apart from the transfer's.
 func TestTransfer_RecoveryBackupOfAViewsTriggers(t *testing.T) {

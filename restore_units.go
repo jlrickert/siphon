@@ -168,7 +168,7 @@ func (c *Client) divide(dir string, m *archive.Manifest, identities []age.Identi
 		if unit.Covers.Kind != engine.CoverAll {
 			continue
 		}
-		sql, err := readUnit(c.rt, dir, m, unit, identities)
+		sql, err := readUnit(c.rt, dir, m, unit, identities, maxHeld)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -185,12 +185,20 @@ func (c *Client) divide(dir string, m *archive.Manifest, identities []age.Identi
 	return out, append(division.Notices, excludesNothing(s.Exclude, named)...), nil
 }
 
-func readUnit(rt *toolkit.Runtime, dir string, m *archive.Manifest, unit archive.Unit, identities []age.Identity) ([]byte, error) {
+// maxHeld bounds the definitions a restore of part of a backup holds in memory
+// to divide them. A few bytes of somebody else's backup can unpack to any
+// length.
+const maxHeld = 256 << 20
+
+func readUnit(rt *toolkit.Runtime, dir string, m *archive.Manifest, unit archive.Unit, identities []age.Identity, most int64) ([]byte, error) {
 	reader, err := archive.OpenUnit(rt, dir, m, unit, identities...)
 	if err != nil {
 		return nil, err
 	}
-	sql, err := io.ReadAll(reader)
+	sql, err := io.ReadAll(io.LimitReader(reader, most+1))
+	if err == nil && int64(len(sql)) > most {
+		err = fmt.Errorf("%w: its definitions in %s are longer than %d bytes", ErrRestoreWhole, unit.File, most)
+	}
 	return sql, errors.Join(err, reader.Close())
 }
 

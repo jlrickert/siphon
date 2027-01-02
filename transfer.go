@@ -76,6 +76,10 @@ type TransferRequest struct {
 	// looked at, when there is nothing to lose: the destination holds none
 	// of them, it is missing, it is a dump file, or rows are only appended.
 	RecoveryDir string
+	// OnRecovery, when set, is given that backup once it is finished and
+	// before anything is written to the destination, for a caller that keeps
+	// its own record of backups. An error stops the transfer there.
+	OnRecovery func(*BackupResult) error
 	// EncryptFor are the public keys that backup is encrypted for, as
 	// BackupRequest.EncryptFor. What moves is not encrypted.
 	EncryptFor []age.Recipient
@@ -359,6 +363,11 @@ func (j *Job) move(ctx context.Context, result *TransferResult, onEvent func(eng
 			return fmt.Errorf("backing up what %s would lose, before anything is written: %w", j.To, err)
 		}
 		result.Recovery = recovery
+		if j.req.OnRecovery != nil {
+			if err := j.req.OnRecovery(recovery); err != nil {
+				return fmt.Errorf("keeping the backup of what %s would lose, before anything is written: %w", j.To, err)
+			}
+		}
 	}
 	planner := j.src.engine.Planner()
 	opts := job.Options{
