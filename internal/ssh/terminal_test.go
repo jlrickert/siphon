@@ -141,8 +141,20 @@ func TestOpen_InterruptedAtThePrompt(t *testing.T) {
 	terminal, wait := startAtTerminal(t, f)
 	shown := bufio.NewReader(terminal)
 	readUntil(t, shown, "Enter passphrase for key")
-	_, err := terminal.Write([]byte{3})
-	require.NoError(t, err)
+	// ssh misses one that comes between its prompt and its reading the answer,
+	// so it is pressed until it is heard.
+	heard := make(chan struct{})
+	defer close(heard)
+	go func() {
+		for {
+			_, _ = terminal.Write([]byte{3})
+			select {
+			case <-heard:
+				return
+			case <-time.After(time.Second):
+			}
+		}
+	}()
 	readUntil(t, shown, "failed: ssh hop: ")
 	require.Error(t, wait())
 	requireEmpty(t, f.root)
