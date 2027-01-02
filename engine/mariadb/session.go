@@ -28,6 +28,7 @@ type session struct {
 var (
 	_ engine.Session     = (*session)(nil)
 	_ engine.BrokenViews = (*session)(nil)
+	_ engine.LoadChecker = (*session)(nil)
 	_ engine.Executor    = (*session)(nil)
 )
 
@@ -400,6 +401,9 @@ func (s *session) Inventory(ctx context.Context, _ engine.InventoryOptions) (*en
 	if err != nil {
 		return nil, err
 	}
+	if inv.Unseen, err = s.unseen(ctx, conn, inv.Tables); err != nil {
+		return nil, err
+	}
 	return inv, nil
 }
 
@@ -519,19 +523,25 @@ func (s *session) DropDatabase(ctx context.Context, name string) error {
 	return nil
 }
 
-// viewInvalid is ER_VIEW_INVALID: a table, column or function a view uses is
-// not there, or not for its definer.
-const viewInvalid = 1356
+// The server's errors for a view it can no longer read: a table, column or
+// function it uses is not there, or not for its definer; or its definer is not.
+const (
+	viewInvalid   = 1356
+	noSuchDefiner = 1449
+)
 
 // BrokenViews asks for the columns of each view, as the dump tool does. No
 // list the server has of its views says which it can no longer read.
-func (s *session) BrokenViews(ctx context.Context, views []engine.Object) ([]engine.Object, error) {
-	var broken []engine.Object
+func (s *session) BrokenViews(ctx context.Context, views []engine.Object) ([]engine.BrokenView, error) {
+	var broken []engine.BrokenView
 	for _, view := range views {
 		err := each(ctx, s.db, "reading view "+view.Name, "SHOW FIELDS FROM "+quoteIdent(view.Name), func(*sql.Rows) error { return nil })
-		if serverError(err, viewInvalid) {
-			broken = append(broken, view)
-		} else if err != nil {
+		switch {
+		case serverError(err, viewInvalid):
+			broken = append(broken, engine.BrokenView{Object: view, Why: "something it uses is gone"})
+		case serverError(err, noSuchDefiner):
+			broken = append(broken, engine.BrokenView{Object: view, Why: "the user that owns it, or a function it uses, is gone; make that again as one that exists"})
+		case err != nil:
 			return nil, err
 		}
 	}

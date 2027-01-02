@@ -391,7 +391,7 @@ func TestTransfer_RecoveryBackupOfWhatIsBroken(t *testing.T) {
 				require.True(t, left.Manifest.Partial, name)
 				i := slices.IndexFunc(left.Notices, func(n engine.Notice) bool { return n.Code == siphon.NoticeBrokenViews })
 				require.GreaterOrEqual(t, i, 0, name)
-				require.Contains(t, left.Notices[i].Text, "totals, twice", name)
+				require.Equal(t, "totals, twice", left.Notices[i].Subject, name)
 				require.NotContains(t, left.Notices[i].Text, "ofu", name)
 			}
 

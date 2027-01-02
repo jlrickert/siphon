@@ -9,6 +9,8 @@ container (`mise run shell`, `stack/stack.sh run CMD...`).
 | --- | --- | --- |
 | `maria-src` | `maria-src:3306` | MariaDB 13.1, source |
 | `maria-dst` | `maria-dst:3306` | MariaDB 11.8, destination |
+| `maria-old` | `maria-old:3306` | MariaDB 10.3, source: what people move away from |
+| `maria-log` | `maria-log:3306` | MariaDB 11.8 with a binary log, destination |
 | `pg-src` | `pg-src:5432` | PostgreSQL 19, source |
 | `pg-dst` | `pg-dst:5432` | PostgreSQL 18, destination |
 | `remote` | `remote:22` (SSH only) | forwarding-only sshd; a MariaDB on its `localhost:3306` and a PostgreSQL on its `localhost:5432` are reachable only through it |
@@ -22,7 +24,8 @@ Things to keep true:
   host.
 - Sources run the newest release of their engine and destinations an older
   supported one, marked `older on purpose`, so a move always crosses
-  versions. The client tools come from each project's own package
+  versions. `maria-old` is a source of a release out of support, for moves
+  onto a newer server. The client tools come from each project's own package
   repository, at the sources' release.
 - `tools` is behind a compose profile: it is not started with the stack but
   run for one command, with the working tree it was called from at `/src`.

@@ -165,6 +165,9 @@ const (
 	// NoticeExcludesNothing: a pattern to exclude matches nothing, so what
 	// it was meant to leave out may be taken.
 	NoticeExcludesNothing = "excludes-nothing"
+	// NoticeUnseen: the user may not see every routine, trigger or event of
+	// the source, which says nothing of those it leaves out.
+	NoticeUnseen = "unseen"
 )
 
 // matcher is one compiled pattern.

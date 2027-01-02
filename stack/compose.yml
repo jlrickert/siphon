@@ -6,7 +6,8 @@
 # network.
 #
 # The sources run the newest release and the destinations an older one that
-# is still supported, so a move always crosses versions.
+# is still supported, so a move always crosses versions. maria-old is a source
+# of a release long out of support, for moves onto a newer server.
 name: ${SIPHON_STACK:-siphon-dev}
 
 x-maria-env: &maria-env
@@ -40,6 +41,27 @@ services:
 
   maria-dst:
     image: mariadb:11.8 # older on purpose
+    environment: *maria-env
+    healthcheck: *maria-health
+
+  # What people move away from. Its image has neither healthcheck.sh nor the
+  # MARIADB_ names of the variables.
+  maria-old:
+    image: mariadb:10.3 # older on purpose
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpass
+      MYSQL_DATABASE: shop
+      MYSQL_USER: siphon
+      MYSQL_PASSWORD: siphonpass
+    healthcheck:
+      <<: *maria-health
+      test: ["CMD-SHELL", "mysqladmin ping --silent --host=127.0.0.1 --user=siphon --password=siphonpass"]
+
+  # A server that writes a binary log refuses triggers and functions of a
+  # login without SUPER.
+  maria-log:
+    image: mariadb:11.8 # older on purpose
+    command: ["--log-bin", "--server-id=1"]
     environment: *maria-env
     healthcheck: *maria-health
 

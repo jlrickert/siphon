@@ -36,6 +36,10 @@ type Facts struct {
 	// Counters are the next AUTO_INCREMENT values, for a move that replaces
 	// rows.
 	Counters map[string]uint64
+	// Views are all of the source's views, for a move of routines or events.
+	// A dump of those reads every table and view unless it is told not to, and
+	// one of them may no longer work.
+	Views []string
 	// NamesSequences is whether a column takes its values from a sequence.
 	NamesSequences bool
 }
@@ -60,7 +64,8 @@ func chunkKey(spec engine.Spec, work engine.TableWork) (string, bool) {
 
 // Facts gathers what planning spec needs: the key ranges of the tables it
 // splits, the functions called by views that move without routines, and,
-// for a move of rows only, which tables have triggers.
+// for a move of rows only, which tables have triggers. It refuses routines
+// whose code the user may not read (engine.ErrCodeHidden).
 func (s *session) Facts(ctx context.Context, spec engine.Spec) (engine.Facts, error) {
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
@@ -69,6 +74,26 @@ func (s *session) Facts(ctx context.Context, spec engine.Spec) (engine.Facts, er
 	defer func() { _ = conn.Close() }()
 
 	facts := Facts{}
+	if len(spec.Routines) > 0 {
+		if err := s.readableCode(ctx, conn); err != nil {
+			return nil, err
+		}
+	}
+	if len(spec.Routines)+len(spec.Events) > 0 {
+		err := each(ctx, conn, "listing views", `
+			SELECT TABLE_NAME FROM information_schema.TABLES
+			WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'VIEW' ORDER BY TABLE_NAME`, func(rows *sql.Rows) error {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				return err
+			}
+			facts.Views = append(facts.Views, name)
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
 	if _, snapshot := spec.Read.(engine.Snapshot); !snapshot {
 		for _, work := range spec.Tables {
 			key, ok := chunkKey(spec, work)

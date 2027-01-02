@@ -34,6 +34,8 @@ const (
 	CodeSameDatabase       Code = "same-database"
 	CodeDestinationChanged Code = "destination-changed"
 	CodePartLeftOut        Code = "part-left-out"
+	CodeCodeHidden         Code = "code-hidden"
+	CodeWouldRefuse        Code = "would-refuse"
 	CodeNoSuchObject       Code = "no-such-object"
 	CodeNotEmpty           Code = "not-empty"
 	CodeRestoreWhole       Code = "restore-whole"
@@ -79,6 +81,8 @@ var codes = []struct {
 	{siphon.ErrSameDatabase, CodeSameDatabase},
 	{siphon.ErrDestinationChanged, CodeDestinationChanged},
 	{siphon.ErrPartLeftOut, CodePartLeftOut},
+	{siphon.ErrCodeHidden, CodeCodeHidden},
+	{siphon.ErrWouldRefuse, CodeWouldRefuse},
 	{siphon.ErrNoSuchObject, CodeNoSuchObject},
 	{siphon.ErrBackupExists, CodeBackupExists},
 	{siphon.ErrNotEmpty, CodeNotEmpty},

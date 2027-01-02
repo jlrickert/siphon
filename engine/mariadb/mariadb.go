@@ -24,10 +24,18 @@
 //     are written only with --add-drop-table. A snapshot of triggers, routines
 //     or events without tables names only the tables of its triggers: naming
 //     none dumps every table, and with --triggers every table's triggers.
+//     Older releases of the tool read every view for them too, so the views are
+//     named to be ignored.
 //   - Triggers, routines, events and views load with the client's --force, so
 //     that one the server refuses does not take the others with it. The client
 //     then exits with 0 whatever happened: only its error output says so
 //     (Loader.Refused).
+//   - What the server does not show a user it also does not mention. Inventory
+//     goes by SHOW GRANTS to say of what there may be more (Unseen), and Facts
+//     refuses routines whose code the user may not read.
+//   - A destination has the code that moves read before anything does
+//     (CheckLoad), by preparing it: from 10.6 on that parses a CREATE PROCEDURE
+//     and the like, and neither makes anything nor takes a privilege.
 //   - The first chunk of a split table loads before its others: a server that
 //     finds a table empty loads it in bulk under a table lock, and chunks that
 //     all find it empty deadlock.

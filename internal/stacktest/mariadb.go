@@ -30,9 +30,13 @@ type Maria struct {
 }
 
 // MariaSource runs the newest release and MariaDestination an older one.
+// MariaOld is a source of a release out of support, and MariaLogging a
+// destination that writes a binary log.
 var (
 	MariaSource      = Maria{Host: "maria-src"}
 	MariaDestination = Maria{Host: "maria-dst"}
+	MariaOld         = Maria{Host: "maria-old"}
+	MariaLogging     = Maria{Host: "maria-log"}
 )
 
 // Target is a database of the server, as the stack's user.

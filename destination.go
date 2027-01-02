@@ -155,6 +155,32 @@ func (d *destination) create(ctx context.Context, c *Client, sc *scope.Scope, li
 	return notices, nil
 }
 
+// obstacles asks the database written to what it would refuse of spec, read
+// by from (nil for a backup). What blocks is an error, unless goOn is set;
+// the rest, and with goOn all of it, is said.
+func (d *destination) obstacles(ctx context.Context, from engine.Session, spec engine.Spec, goOn bool) ([]engine.Notice, error) {
+	session := d.session
+	if session == nil {
+		session = d.server
+	}
+	asks, ok := session.(engine.LoadChecker)
+	if !ok {
+		return nil, nil
+	}
+	found, err := asks.CheckLoad(ctx, from, spec)
+	if err != nil {
+		return nil, err
+	}
+	var notices []engine.Notice
+	for _, o := range found {
+		if o.Blocks && !goOn {
+			return nil, fmt.Errorf("%w: %s", ErrWouldRefuse, o.Text)
+		}
+		notices = append(notices, o.Notice)
+	}
+	return notices, nil
+}
+
 // requireTables refuses a move of rows into a destination that lacks a
 // table it would fill.
 func (d *destination) requireTables(spec engine.Spec) error {

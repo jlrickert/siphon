@@ -18,7 +18,8 @@ func resolveSpec(inv *engine.Inventory, sel Selection, rows Rows, content engine
 	}
 	switch s := sel.(type) {
 	case Only:
-		return spec, excludesNothing(s.Exclude, tablesAndViews(inv)), resolveOnly(&spec, inv, s, caps)
+		notices, err := resolveOnly(&spec, inv, s, caps)
+		return spec, append(excludesNothing(s.Exclude, tablesAndViews(inv)), notices...), err
 	case exactly:
 		resolveExactly(&spec, inv, s, caps)
 		return spec, nil, nil
@@ -37,6 +38,7 @@ func resolveSpec(inv *engine.Inventory, sel Selection, rows Rows, content engine
 		}
 	}
 	// Definitions other than tables only move with structure.
+	var wanted []engine.CoverKind
 	if content.Structure() {
 		for _, view := range inv.Views {
 			switch {
@@ -48,6 +50,7 @@ func resolveSpec(inv *engine.Inventory, sel Selection, rows Rows, content engine
 			}
 		}
 		if objects.Triggers != IncludeNo {
+			wanted = append(wanted, engine.CoverTriggers)
 			// A trigger may be on a view (INSTEAD OF), and follows it too.
 			on := maps.Clone(selected)
 			for _, view := range spec.Views {
@@ -60,10 +63,12 @@ func resolveSpec(inv *engine.Inventory, sel Selection, rows Rows, content engine
 			}
 		}
 		if objects.Routines == IncludeYes || (objects.Routines == IncludeAuto && !scoped) {
+			wanted = append(wanted, engine.CoverRoutines)
 			spec.Routines = inv.Routines
 			spec.Others = caps.Others
 		}
 		if objects.Events == IncludeYes || (objects.Events == IncludeAuto && !scoped) {
+			wanted = append(wanted, engine.CoverEvents)
 			spec.Events = inv.Events
 		}
 	}
@@ -76,15 +81,30 @@ func resolveSpec(inv *engine.Inventory, sel Selection, rows Rows, content engine
 		}
 	}
 	notices, err := resolveRows(&spec, rows)
-	return spec, append(excludesNothing(objects.Exclude, tablesAndViews(inv)), notices...), err
+	notices = append(excludesNothing(objects.Exclude, tablesAndViews(inv)), notices...)
+	return spec, append(notices, unseen(inv, wanted...)...), err
+}
+
+// unseen says which of the kinds wanted the user may not see all of.
+func unseen(inv *engine.Inventory, wanted ...engine.CoverKind) []engine.Notice {
+	var notices []engine.Notice
+	for _, u := range inv.Unseen {
+		if slices.Contains(wanted, u.Kind) {
+			notices = append(notices, engine.Notice{Code: NoticeUnseen, Subject: string(u.Kind), Text: fmt.Sprintf(
+				"the source does not show this login all of its %s, so some may be missing from what is taken; on that server, run: %s", u.Kind, u.Grant)})
+		}
+	}
+	return notices
 }
 
 // resolveOnly fills spec for a selection that takes kinds of object and no
-// tables.
-func resolveOnly(spec *engine.Spec, inv *engine.Inventory, only Only, caps engine.Caps) error {
+// tables. The notices say of which the source may not have shown every one.
+func resolveOnly(spec *engine.Spec, inv *engine.Inventory, only Only, caps engine.Caps) ([]engine.Notice, error) {
 	kinds := map[ObjectKind]bool{}
+	wanted := make([]engine.CoverKind, 0, len(only.Kinds))
 	for _, kind := range only.Kinds {
 		kinds[kind] = true
+		wanted = append(wanted, engine.CoverKind(kind))
 	}
 	exclude, _ := compilePatterns(only.Exclude)
 	if kinds[KindViews] {
@@ -112,14 +132,19 @@ func resolveOnly(spec *engine.Spec, inv *engine.Inventory, only Only, caps engin
 	if kinds[KindEvents] {
 		spec.Events = inv.Events
 	}
+	notices := unseen(inv, wanted...)
 	if len(spec.Views)+len(spec.Triggers)+len(spec.Routines)+len(spec.Events) == 0 && !spec.Others {
 		names := make([]string, len(only.Kinds))
 		for i, kind := range only.Kinds {
 			names[i] = string(kind)
 		}
-		return fmt.Errorf("%w: the source has none of: %s", ErrNoSuchObject, strings.Join(names, ", "))
+		err := fmt.Errorf("%w: the source has none of: %s", ErrNoSuchObject, strings.Join(names, ", "))
+		for _, notice := range notices {
+			err = fmt.Errorf("%w; %s", err, notice.Text)
+		}
+		return nil, err
 	}
-	return nil
+	return notices, nil
 }
 
 // resolveRows gives each table of spec the filter rows amount to for it. The

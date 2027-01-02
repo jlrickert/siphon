@@ -85,10 +85,12 @@ type TransferRequest struct {
 	EncryptFor []age.Recipient
 	// Guard, when set, may refuse what the selection came to.
 	Guard Guard
+	// SkipBroken is as BackupRequest.SkipBroken.
+	SkipBroken bool
 }
 
 func (r TransferRequest) reading() reading {
-	return reading{selection: r.Selection, rows: r.Rows, content: r.Content, read: r.Read, keepDefiner: r.KeepDefiner, guard: r.Guard}
+	return reading{selection: r.Selection, rows: r.Rows, content: r.Content, read: r.Read, keepDefiner: r.KeepDefiner, guard: r.Guard, skipBroken: r.SkipBroken}
 }
 
 // recovers reports whether r may take a recovery backup: it names a
@@ -212,6 +214,13 @@ func (c *Client) prepareTransfer(ctx context.Context, req TransferRequest) (_ *J
 	}
 	if err := c.planSource(ctx, j.src); err != nil {
 		return nil, err
+	}
+	if j.dst != nil {
+		obstacles, err := j.dst.obstacles(ctx, j.src.session, j.src.spec, req.ContinueOnError)
+		if err != nil {
+			return nil, err
+		}
+		j.src.notices = append(j.src.notices, obstacles...)
 	}
 	j.Steps, j.Notices, j.files = cloneSteps(j.src.plan.Steps), j.src.notices, j.src.plan.Files
 	if j.jobs = jobCount(req.Jobs, e.Caps(), req.Read); j.dst == nil {

@@ -19,6 +19,10 @@ var ErrReadOnly = errors.New("read-only")
 // ErrInvalidFilter: a condition given for rows is not one condition.
 var ErrInvalidFilter = errors.New("invalid row filter")
 
+// ErrCodeHidden: the user may see that there are routines, and not what they
+// are made of, so they cannot be dumped.
+var ErrCodeHidden = errors.New("the code of routines may not be read")
+
 // Engine is one database engine. The library is given its engines
 // (siphon.Options.Engines); there is no registry.
 type Engine interface {
@@ -76,9 +80,34 @@ type Session interface {
 }
 
 // BrokenViews is a Session that can tell which views no longer work, because
-// something they use is gone. The dump tool of such a server fails on one.
+// something they use or the user that owns them is gone. The dump tool of such
+// a server fails on one.
 type BrokenViews interface {
-	BrokenViews(ctx context.Context, views []Object) ([]Object, error)
+	BrokenViews(ctx context.Context, views []Object) ([]BrokenView, error)
+}
+
+// BrokenView is a view that no longer works, and why.
+type BrokenView struct {
+	Object
+	Why string
+}
+
+// LoadChecker is a Session that can tell, without writing anything, what of a
+// move its server would refuse. It may be on the server alone, when the
+// database is still to be made.
+type LoadChecker interface {
+	// CheckLoad looks at what of spec is not tables or rows. from is the
+	// session spec is read from. It is nil for a backup, of which is known
+	// only that it may hold routines, and which tables it has triggers of.
+	CheckLoad(ctx context.Context, from Session, spec Spec) ([]Obstacle, error)
+}
+
+// Obstacle is something in the way of a move.
+type Obstacle struct {
+	Notice
+	// Blocks is set when a whole kind of object is certain to be refused, and
+	// something other than the objects has to be changed first.
+	Blocks bool
 }
 
 // Facts is what an engine's session gathered for its planner. Only that

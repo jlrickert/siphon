@@ -94,13 +94,15 @@ func leaveBroken(ctx context.Context, session engine.Session, spec *engine.Spec)
 	if err != nil || len(broken) == 0 {
 		return nil, err
 	}
-	spec.Views = slices.DeleteFunc(slices.Clone(spec.Views), func(v engine.Object) bool { return slices.Contains(broken, v) })
-	names := make([]string, len(broken))
+	spec.Views = slices.DeleteFunc(slices.Clone(spec.Views), func(v engine.Object) bool {
+		return slices.ContainsFunc(broken, func(b engine.BrokenView) bool { return b.Object == v })
+	})
+	names, why := make([]string, len(broken)), make([]string, len(broken))
 	for i, v := range broken {
-		names[i] = v.String()
+		names[i], why[i] = v.String(), v.String()+" ("+v.Why+")"
 	}
-	return []engine.Notice{{Code: NoticeBrokenViews,
-		Text: "these views no longer work, because something they use is gone, and are not in the backup: " + strings.Join(names, ", ")}}, nil
+	return []engine.Notice{{Code: NoticeBrokenViews, Subject: strings.Join(names, ", "),
+		Text: "these views no longer work where they are, and are left out: " + strings.Join(why, ", ")}}, nil
 }
 
 // planSource gathers the facts the planner needs, plans reading the source,

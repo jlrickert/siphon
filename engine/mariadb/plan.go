@@ -376,17 +376,23 @@ func (p *plan) perTable(read engine.PerTable) error {
 
 	// Routines and events can only be dumped all together, and their DROP
 	// statements are written only with --add-drop-table. With no table
-	// named nothing else is written: views are part of the create-info.
+	// named nothing else is written: views are part of the create-info. Older
+	// releases of the tool read the columns of every view all the same, which
+	// fails on one that no longer works, so they are named to be left alone.
+	alone := make([]string, len(p.facts.Views))
+	for i, view := range p.facts.Views {
+		alone[i] = "--ignore-table=" + p.db + "." + view
+	}
 	if len(spec.Routines) > 0 {
 		p.add(engine.Step{
 			Phase: PhaseRoutines, Covers: engine.Coverage{Kind: engine.CoverRoutines}, Rewrite: eachLine(p.definers),
-			Dump: p.dump([]string{"--routines", "--no-create-info", "--no-data", "--skip-triggers", "--add-drop-table"}),
+			Dump: p.dump(append([]string{"--routines", "--no-create-info", "--no-data", "--skip-triggers", "--add-drop-table"}, alone...)),
 		})
 	}
 	if len(spec.Events) > 0 {
 		p.add(engine.Step{
 			Phase: PhaseEvents, Covers: engine.Coverage{Kind: engine.CoverEvents}, Rewrite: eachLine(p.definers),
-			Dump: p.dump([]string{"--events", "--no-create-info", "--no-data", "--skip-triggers", "--add-drop-table"}),
+			Dump: p.dump(append([]string{"--events", "--no-create-info", "--no-data", "--skip-triggers", "--add-drop-table"}, alone...)),
 		})
 	}
 	// One step for every view: the dump first creates a stand-in for each,

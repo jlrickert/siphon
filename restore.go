@@ -197,6 +197,11 @@ func (c *Client) prepareRestore(ctx context.Context, req RestoreRequest) (_ *Res
 	if err := j.requireRoom(); err != nil {
 		return nil, err
 	}
+	obstacles, err := j.dst.obstacles(ctx, nil, unitSpec(units), req.ContinueOnError)
+	if err != nil {
+		return nil, err
+	}
+	j.Notices = append(j.Notices, obstacles...)
 	j.Pending = j.dst.pending()
 	if manifest.Partial {
 		j.Notices = append(j.Notices, engine.Notice{Code: NoticeBackupPartial, Text: partialText(manifest)})
@@ -216,6 +221,21 @@ func unitSteps(units []archive.Unit, caps engine.Caps) []engine.Step {
 		}
 	}
 	return steps
+}
+
+// unitSpec is what is known of what units hold besides tables and rows, for
+// engine.LoadChecker. A unit of everything may hold routines.
+func unitSpec(units []archive.Unit) engine.Spec {
+	var spec engine.Spec
+	for _, unit := range units {
+		switch unit.Covers.Kind {
+		case engine.CoverTriggers:
+			spec.Triggers = append(spec.Triggers, engine.Trigger{Table: unit.Covers.Table})
+		case engine.CoverRoutines, engine.CoverAll:
+			spec.Routines = append(spec.Routines, engine.Routine{})
+		}
+	}
+	return spec
 }
 
 // requireRoom refuses a destination the restore would take something from that

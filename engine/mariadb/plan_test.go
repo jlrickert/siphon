@@ -515,6 +515,27 @@ func TestLoader_Onward(t *testing.T) {
 	require.Equal(t, loader.Call.Args[len(loader.Call.Args)-2:], loader.Onward.Args[len(loader.Onward.Args)-2:])
 }
 
+func TestDump_ViewsAreLeftAlone(t *testing.T) {
+	t.Parallel()
+	spec := engine.Spec{Routines: []engine.Routine{{Object: engine.Object{Name: "p"}}}, Events: []engine.Object{{Name: "e"}}}
+	for _, step := range planFor(t, spec, Facts{Views: []string{"big", "old"}}).Steps {
+		require.Contains(t, step.Dump.Args, "--ignore-table=shop.big", step.Phase)
+		require.Contains(t, step.Dump.Args, "--ignore-table=shop.old", step.Phase)
+	}
+}
+
+func TestCodeGrant(t *testing.T) {
+	t.Parallel()
+	for version, want := range map[string]string{
+		"10.3.39-MariaDB-1:10.3.39+maria~ubu2004": "GRANT SELECT ON `mysql`.`proc` TO 'a@b'@'%'",
+		"11.8.10-MariaDB-ubu2404-log":             "GRANT SHOW CREATE ROUTINE ON `shop`.* TO 'a@b'@'%'",
+		"8.4.3":                                   "GRANT SHOW_ROUTINE ON *.* TO 'a@b'@'%'",
+		"5.7.44-log":                              "GRANT SELECT ON `mysql`.`proc` TO 'a@b'@'%'",
+	} {
+		require.Equal(t, want, login{account: "a@b@%", database: "shop", version: version}.codeGrant(), version)
+	}
+}
+
 func TestDropStandIns(t *testing.T) {
 	t.Parallel()
 	sql := dropStandIns([]engine.Object{{Name: "order_totals"}, {Name: "it's `odd`"}})

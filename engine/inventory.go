@@ -7,6 +7,17 @@ type Inventory struct {
 	Routines []Routine `json:"routines"`
 	Triggers []Trigger `json:"triggers"`
 	Events   []Object  `json:"events"`
+	// Unseen are the kinds of object the user may not see all of, so some
+	// may be missing above: the server says nothing of those it leaves out.
+	Unseen []Unseen `json:"unseen,omitempty"`
+}
+
+// Unseen is a kind of object of which the user may not see every one.
+type Unseen struct {
+	// Kind is CoverRoutines, CoverTriggers or CoverEvents.
+	Kind CoverKind `json:"kind"`
+	// Grant is the statement that lets the user see them, and dump them.
+	Grant string `json:"grant"`
 }
 
 // InventoryOptions says what an inventory is for.

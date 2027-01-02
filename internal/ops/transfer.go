@@ -133,7 +133,7 @@ func (c *call) transferRequest(req TransferRequest) (lib siphon.TransferRequest,
 	if lib.ContinueOnError, err = continueOnError(req.OnError); err != nil {
 		return lib, err
 	}
-	lib.KeepDefiner, lib.Jobs = req.KeepDefiner, req.Jobs
+	lib.KeepDefiner, lib.Jobs, lib.SkipBroken = req.KeepDefiner, req.Jobs, true
 
 	if isSQLFile(req.To) {
 		if req.ToSSH != "" || req.ToPasswordEnv != "" || req.CreateDatabase {

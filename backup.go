@@ -45,7 +45,7 @@ type BackupRequest struct {
 	// Guard, when set, may refuse what the selection came to.
 	Guard Guard
 	// SkipBroken leaves out the views that no longer work, because something
-	// they use is gone, and names them in a notice (NoticeBrokenViews). Without
+	// they use or their owner is gone, and names them in a notice (NoticeBrokenViews). Without
 	// it such a view fails the backup where the dump tool cannot read it. A
 	// transfer's recovery backup always leaves them out: what is about to be
 	// replaced may well be what is broken.

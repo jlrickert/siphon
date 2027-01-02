@@ -568,3 +568,31 @@ func TestResolveSpec_PartitionsComeWithTheirTable(t *testing.T) {
 	require.Equal(t, map[string]engine.RowFilter{"ev": paid, "ev_1": few, "ev_1a": few, "ev_2": paid, "x": none},
 		filters(nil, Rows{Where: map[string]string{"ev": "paid", "ev_1": "few"}, Limits: map[string]int{"ev_1": 3}}))
 }
+
+func TestResolveSpec_Unseen(t *testing.T) {
+	t.Parallel()
+	inv := &engine.Inventory{
+		Tables: []engine.Table{{Object: engine.Object{Name: "orders"}}},
+		Unseen: []engine.Unseen{{Kind: engine.CoverRoutines, Grant: "GRANT A"}, {Kind: engine.CoverEvents, Grant: "GRANT B"}},
+	}
+	kinds := func(sel Selection, content engine.Content) []string {
+		_, notices, err := resolveSpec(inv, sel, Rows{}, content, engine.Caps{})
+		require.NoError(t, err)
+		var kinds []string
+		for _, notice := range notices {
+			require.Equal(t, NoticeUnseen, notice.Code)
+			kinds = append(kinds, notice.Subject)
+		}
+		return kinds
+	}
+	require.Equal(t, []string{"routines", "events"}, kinds(nil, engine.ContentAll))
+	require.Equal(t, []string{"events"}, kinds(Objects{Routines: IncludeNo}, engine.ContentAll))
+	// Nothing is said of what was not asked for.
+	require.Empty(t, kinds(Objects{Tables: []string{"orders"}}, engine.ContentAll))
+	require.Empty(t, kinds(nil, engine.ContentDataReplace))
+
+	_, _, err := resolveSpec(inv, Only{Kinds: []ObjectKind{KindRoutines}}, Rows{}, engine.ContentAll, engine.Caps{})
+	require.ErrorIs(t, err, ErrNoSuchObject)
+	require.ErrorContains(t, err, "GRANT A")
+	require.NotContains(t, err.Error(), "GRANT B")
+}

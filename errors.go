@@ -46,6 +46,14 @@ var (
 	// ErrNoSuchObject: a selection names a table or view the source does
 	// not have, or a move of rows a table the destination does not have.
 	ErrNoSuchObject = errors.New("no such object")
+	// ErrCodeHidden: the user of a database may see that there are routines,
+	// and not read their code, so they cannot be moved. The message names them
+	// and says what to grant.
+	ErrCodeHidden = engine.ErrCodeHidden
+	// ErrWouldRefuse: the destination's server would refuse part of a move
+	// until something there is changed, which the message says. Nothing was
+	// written.
+	ErrWouldRefuse = errors.New("the destination would refuse part of the move")
 	// ErrTransferFailed: a transfer ran and steps of it failed. The error
 	// also wraps a *Failure that names them.
 	ErrTransferFailed = errors.New("transfer failed")
